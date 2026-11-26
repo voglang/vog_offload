@@ -1,0 +1,66 @@
+# Remote jobs for Vog development
+
+The unit of work is a job with a stable identity. A submitter sends a
+specific snapshot to a named worker and later retrieves declared results.
+The eval harness owns arm order, model prompts, grading and operator alerts.
+It should be possible to replace the submitter process between any two
+job operations.
+
+## Configuration and ownership
+
+Version the wire protocol, field definitions, validation and synthetic
+fixtures with the implementation. Put each deployment's inventory, SSH
+aliases, allowed execution profiles, sandbox policy bindings, toolchain
+locations and broker routes in externally managed configuration. The
+submitter owns its inventory; the worker administrator owns the execution
+policy. Job input cannot select an arbitrary policy file or credential.
+SSH keys and provider tokens stay with SSH and the credential broker.
+Use a distinct state directory for job identities, receipts, logs and
+collections. A deployment may manage its configuration in a separate
+private repository. A checkout must work in tests with temporary fixtures.
+
+## Lessons to carry forward
+
+- Give each request a durable identity before network transmission.
+  Repeating a request after a lost reply must return the existing
+  operation. Keep worker exit, transfer failure and unknown execution
+  distinguishable.
+- Keep ownership and isolation per job. Concurrent sessions should be able
+  to use a large worker. A sibling's unreadable source and credentials
+  must be demonstrated on the deployed worker before blind evals share it.
+- Distinguish the last worker observation from actual task progress.
+  Expose output growth when observable. A quiet stream is insufficient
+  evidence for a stall; a heartbeat alone establishes liveness only.
+- Collect explicitly selected regular files and verify content hashes
+  before cleanup. An incidental symlink in scratch should have no bearing
+  on an unrelated declared output. Preserve failed command evidence.
+- Keep test/build and brokered model execution as distinct worker
+  policies. Record actual versions and capabilities. A successful SSH
+  handshake does not establish that a model credential or toolchain works.
+
+## Deployment acceptance
+
+Qualify a new route on FGX alongside the current service. Exercise a
+standard job, interrupt and reconnect the client, collect and independently
+verify its output, then clear only that job. Repeat with two concurrent
+jobs, and demonstrate isolation of their inputs, outputs and control state.
+Exercise each broker family with a small real request. Point a disposable
+eval replay at the new service only after those checks pass. Keep historical
+Surplex receipts associated with their original transport.
+
+## Choosing an implementation
+
+Start with the worker installation and upgrade story. Which runtimes
+can we count on in a freshly provisioned worker account? What must
+remain available when a submitter disconnects or either binary is
+upgraded during a job? What can the operator use to inspect the last
+receipt when the service itself is unavailable?
+
+Compare candidate implementations against the same small exercise:
+start a command on a worker, terminate the submitter while the command
+runs, reconnect from a fresh process, and retrieve the verified result
+exactly once. Record the dependencies needed on each host, how child
+processes and output streams behave, and how an upgrade affects an
+existing receipt. The client and worker can share a language if that
+simplifies packaging and maintenance. Their protocol should also be
+usable by the eval harness through a separate process.
