@@ -49,6 +49,34 @@ of different workflows. From the authorized operator view, identify who
 requested each and why it is running using the listing alone. Reconnect
 and collect one job, then verify its receipt retains the same attribution.
 
+## Timing-sensitive runs on a shared worker
+
+Proposed: allow a submitter to mark a run `timing-sensitive`. Surface
+that intent in the job list while it runs. Optionally request a bounded
+wait for a quieter start. For example, a benchmark could wait up to two
+minutes for other executions tracked by this worker to finish. A zero
+wait lets the same benchmark start immediately and still record overlap.
+Ordinary jobs continue to share the worker.
+
+The worker should consider executing jobs when deciding to start.
+Queued work, a retained directory and a completed job awaiting collection
+consume no execution slot. Make the admission decision and mark the
+selected job running together so two waiting benchmarks cannot both
+claim the same empty slot. While waiting, show the reason and deadline.
+When the wait expires, start under the ordinary scheduling policy and
+record whether overlap was observed or the observation was unavailable.
+
+Record queue time separately from execution time. Include the number of
+other tracked executions at start and whether any overlapped later, with
+unknown coverage marked explicitly. A zero count covers the worker's own
+registry; independent services and host activity can still affect timing.
+The benchmark owner decides whether to use or repeat a measurement.
+
+Exercise three cases: a busy worker clears before the deadline, the
+deadline expires under load, and another job starts mid-measurement.
+Verify the recorded conditions in each case and include a retained,
+completed job in the first case to catch false waits.
+
 ## Lessons to carry forward
 
 - Give each request a durable identity before network transmission.
