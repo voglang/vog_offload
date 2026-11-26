@@ -108,6 +108,24 @@ other job continues and that the next job starts with a fresh workspace.
 Measure startup, build and cleanup times separately. Qualify brokered
 model access separately from the standard build profile.
 
+### Experiment-specific controls
+
+A trial author should be able to request a named restriction such as
+`blind-review` when submitting a job. A worker administrator sets the
+maximum permissions for that execution mode. A trial can narrow them
+further without installing another worker or acquiring administrator
+access. The experiment can version its portable control definition with
+its protocol; host paths, broker routes and credentials stay external.
+The receipt identifies the requested control and the effective policy
+revision so two arms can be checked for equivalence.
+
+For a blind review, demonstrate that the configured model can answer an
+ordinary prompt and the agent can inspect the supplied fixture. Pair this
+with a denied read of a synthetic answer file and a denied request to a
+controlled lookup endpoint. Account for provider-side search tools as
+well as worker network access when claiming a lookup restriction. If the
+route cannot enforce the requested control, report it before dispatch.
+
 ### Job lifecycle
 
 - Give each request a durable identity before network transmission.
@@ -126,6 +144,16 @@ model access separately from the standard build profile.
 - Keep test/build and brokered model execution as distinct worker
   policies. Record actual versions and capabilities. A successful SSH
   handshake does not establish that a model credential or toolchain works.
+
+## Provisioning a worker
+
+Proposed operator workflow: preview the changes for a role, apply them,
+then check readiness. Run the same workflow again after an interruption
+or an upgrade. A second application on a configured worker should report
+no changes. One entry point should identify which prerequisite needs an
+administrator, which steps already passed, and how to resume. Keep
+provider enrollment optional for a build-only worker. Test first install,
+interruption and repeat application on a disposable worker.
 
 ## Deployment acceptance
 
