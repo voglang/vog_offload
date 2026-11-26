@@ -79,6 +79,37 @@ completed job in the first case to catch false waits.
 
 ## Lessons to carry forward
 
+### Execution isolation
+
+Proposed requirement: every submitted command and its descendants run
+inside a worker-enforced boundary scoped to that job. The trusted worker
+controller owns dispatch, receipts and cleanup outside that boundary.
+The job gets its own writable workspace and scratch space, read access
+to its approved toolchain, and the network or broker access declared by
+its execution profile. The controller records the effective backend and
+policy revision. If it cannot apply the requested profile, it reports
+that condition before starting the workload.
+
+Evaluate two candidates on FGX. A native nono profile can exercise the
+existing macOS toolchain; its grants must be specific to the current job.
+A fresh Linux VM per job supplies a separate guest kernel and a disposable
+workspace; the image, host shares and broker connection are part of its
+boundary. A long-lived VM shared by several jobs still needs an internal
+per-job boundary. Neither backend reserves the physical machine for a
+timing-sensitive run. [nono sandbox model](https://www.nono.sh/os-sandbox)
+· [Apple Virtualization](https://developer.apple.com/documentation/virtualization/running-linux-in-a-virtual-machine)
+
+Use the same qualification fixture on both candidates. Run two synthetic
+jobs at once. Each must complete a real build, use its own scratch files
+and collect its own results. Verify that both the workload and a child
+process are denied access to the sibling's test marker, a synthetic host
+credential and the controller's records. After cleanup, check that the
+other job continues and that the next job starts with a fresh workspace.
+Measure startup, build and cleanup times separately. Qualify brokered
+model access separately from the standard build profile.
+
+### Job lifecycle
+
 - Give each request a durable identity before network transmission.
   Repeating a request after a lost reply must return the existing
   operation. Keep worker exit, transfer failure and unknown execution
