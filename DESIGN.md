@@ -19,6 +19,36 @@ Use a distinct state directory for job identities, receipts, logs and
 collections. A deployment may manage its configuration in a separate
 private repository. A checkout must work in tests with temporary fixtures.
 
+## Identifying jobs on a shared worker
+
+An operator listing active jobs should be able to answer four questions
+without opening any job files.
+
+| Field | Meaning | Example |
+| --- | --- | --- |
+| Submitted by | Identity the worker authenticated when it accepted the job. A deployment can give the identity a readable display name. | `build-service` |
+| Requested by | Human, team or workflow on whose behalf the submitter is working. The caller supplies this label when it differs from the submitter. | `compiler-team / nightly-eval` |
+| Topic | Short, reusable label for the work. | `compiler-replay` |
+| Reason | One line explaining why this particular job is using the worker. | `Verify the close snapshot before publishing the comparison` |
+
+Record these fields at submission and preserve them on the receipt across
+disconnects, collection and cleanup. Require a topic and reason. Show
+the attribution beside the short job ID, worker, state and age in the
+ordinary active-job list. Two sessions sharing a credential can identify
+their work with distinct requester labels. Keep the authenticated
+submitter visible in both rows. Requester labels describe responsibility;
+the worker's access policy governs who can act on a job.
+
+Treat topic, reason and requester as display text for the authorized
+audience of that job listing. Callers choose those values explicitly and
+can use an opaque case label for blind work. Prompts, arguments, local
+paths, conversation identifiers and job contents are private by default.
+
+For acceptance, stage two jobs through the same service account on behalf
+of different workflows. From the authorized operator view, identify who
+requested each and why it is running using the listing alone. Reconnect
+and collect one job, then verify its receipt retains the same attribution.
+
 ## Lessons to carry forward
 
 - Give each request a durable identity before network transmission.
