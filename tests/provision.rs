@@ -1,8 +1,6 @@
 mod common;
 
 use common::run_in_terminal;
-#[cfg(target_os = "macos")]
-use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -51,6 +49,7 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
         help.contains("On the worker as administrator\n  voff worker provision"),
         "{help}"
     );
+    assert!(help.contains("sudo voff worker status"), "{help}");
     assert!(help.contains("To authorize or revoke remotely"), "{help}");
     assert!(
         help.contains("Internal worker endpoint\n  voff worker WORKER.json"),
@@ -66,6 +65,7 @@ fn role_help_lists_subcommands_without_loading_worker_config() {
                 ["worker", flag].as_slice(),
                 [
                     "voff worker provision",
+                    "voff worker status",
                     "voff worker authorize submitter",
                     "voff worker revoke submitter",
                     "--admin-host ALIAS",
@@ -93,6 +93,69 @@ fn role_help_lists_subcommands_without_loading_worker_config() {
             }
         }
     }
+}
+
+#[test]
+fn worker_status_help_runs_without_worker_state_or_credentials() {
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["worker", "status", flag])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let help = String::from_utf8_lossy(&output.stdout);
+        for expected in [
+            "sudo voff worker status",
+            "active, inactive, and uncertain jobs",
+            "for all submitters on this worker",
+            "disk usage by job and path",
+        ] {
+            assert!(help.contains(expected), "{help}");
+        }
+    }
+}
+
+#[test]
+fn worker_status_rejects_config_and_remote_host_arguments() {
+    for args in [
+        ["--config", "fixture.json"].as_slice(),
+        ["--admin-host", "lab"].as_slice(),
+        ["fixture.json"].as_slice(),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["worker", "status"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("voff worker status takes no arguments"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn worker_status_requires_sudo_for_an_ordinary_user() {
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(account.status.success(), "{account:?}");
+    if unsafe { libc::geteuid() } == 0 || account.stdout == b"vogworker\n" {
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args(["worker", "status"])
+        .env_clear()
+        .env("USER", "vogworker")
+        .env("LOGNAME", "vogworker")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("run sudo voff worker status"));
 }
 
 #[test]
@@ -230,26 +293,32 @@ fn worker_apply_requires_sudo_before_prompting() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    let output = run_in_terminal(
-        Command::new(env!("CARGO_BIN_EXE_voff")).args(["worker", "provision"]),
-        b"",
-    );
-    assert!(!output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("requires administrator privileges"),
-        "{error}"
-    );
-    assert!(
-        error.contains("sudo voff worker provision with the same options"),
-        "{error}"
-    );
-    assert!(
-        error.contains("You will review the plan and confirm before any changes are made."),
-        "{error}"
-    );
-    assert!(!error.contains("Worker name:"), "{error}");
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_voff"));
+        command.args(["worker", "provision"]);
+        command
+    };
+    for output in [
+        run_in_terminal(&mut command(), b""),
+        command().stdin(Stdio::null()).output().unwrap(),
+    ] {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("requires administrator privileges"),
+            "{error}"
+        );
+        assert!(
+            error.contains("sudo voff worker provision with the same options"),
+            "{error}"
+        );
+        assert!(
+            error.contains("You will review the plan and confirm before any changes are made."),
+            "{error}"
+        );
+        assert!(!error.contains("Worker name:"), "{error}");
+    }
 }
 
 #[test]
@@ -344,52 +413,5 @@ fn submitter_commands_reject_repeated_preview_and_missing_name_values() {
                 "{error}"
             );
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn previews_worker_provisioning_and_checks_apply_at_eof() {
-    let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args([
-                "worker",
-                "provision",
-                "--name",
-                "synthetic",
-                "--nono",
-                "/usr/bin/true",
-            ])
-            .args(extra)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
-    };
-    let preview = run(&["--preview"]);
-    assert!(preview.status.success(), "{preview:?}");
-    assert!(preview.stderr.is_empty(), "{preview:?}");
-    let plan = String::from_utf8(preview.stdout).unwrap();
-    assert!(plan.contains("Worker synthetic\n"), "{plan}");
-    assert!(plan.contains("vogworker"), "{plan}");
-    let profile_hash = Sha256::digest(include_bytes!("../scripts/lifecycle-profile.json"));
-    assert!(
-        plan.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
-        "{plan}"
-    );
-    assert!(plan.contains("Preview only"), "{plan}");
-    assert!(!plan.contains("Apply this plan?"), "{plan}");
-
-    let apply = run(&[]);
-    if unsafe { libc::geteuid() } == 0 {
-        assert!(apply.status.success(), "{apply:?}");
-        let error = String::from_utf8_lossy(&apply.stderr);
-        assert!(error.contains("review the plan and confirm"), "{error}");
-        let output = String::from_utf8(apply.stdout).unwrap();
-        assert!(output.contains("No changes applied."), "{output}");
-    } else {
-        assert!(!apply.status.success(), "{apply:?}");
-        assert!(apply.stdout.is_empty(), "{apply:?}");
-        let error = String::from_utf8_lossy(&apply.stderr);
-        assert!(error.contains("sudo voff worker provision"), "{error}");
     }
 }

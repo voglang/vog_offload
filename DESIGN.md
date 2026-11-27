@@ -197,6 +197,15 @@ route cannot enforce the requested control, report it before dispatch.
 
 ## Monitoring, failures and completion
 
+On the execution host, `sudo voff worker status` gives the administrator
+a read-only view across submitters. Show which jobs hold a live execution
+lease, which are inactive, and which have an uncertain outcome. Show
+where the worker stores job workspaces and control records, including
+logs, and how much disk space each consumes. Account for storage left
+behind without a matching receipt. A newly provisioned worker with no
+jobs should report an empty snapshot. Submitter-facing `voff status`
+continues to use the authenticated submitter's view.
+
 Keep three timestamps visible: the submitter's last contact with the
 worker, the controller's last observation of the workload process, and
 the last observed work activity with its source. Sources can include

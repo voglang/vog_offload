@@ -5,7 +5,7 @@ mod provision;
 mod worker;
 
 use sha2::{Digest, Sha256};
-use std::{env, ffi::OsString, path::Path, process::ExitCode};
+use std::{env, ffi::OsString, io, mem::MaybeUninit, path::Path, process::ExitCode, ptr};
 
 const USAGE: &str = "\
 Run and inspect Vog development jobs on configured workers.
@@ -20,6 +20,7 @@ On the submitter
 
 On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
+  sudo voff worker status
   voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
   voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 
@@ -48,11 +49,81 @@ Run on the submitter as the regular user.
 const WORKER_USAGE: &str = "\
 Run on the worker as administrator.
   voff worker provision --help
+  voff worker status --help
   voff worker authorize submitter --help
   voff worker revoke submitter --help
 
 To authorize or revoke remotely, pass --admin-host ALIAS for each worker's
 administrative SSH account from an administrator's machine.";
+
+const WORKER_STATUS_USAGE: &str = "\
+List active, inactive, and uncertain jobs for all submitters on this worker.
+Inspect disk usage by job and path.
+  sudo voff worker status";
+
+fn worker_account_ids() -> Result<Option<(libc::uid_t, libc::gid_t)>, String> {
+    let mut account = MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = vec![0; 16_384];
+    let mut result = ptr::null_mut();
+    // The account record, backing buffer, and result pointer remain valid for the call.
+    let lookup = unsafe {
+        libc::getpwnam_r(
+            c"vogworker".as_ptr(),
+            account.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if lookup != 0 {
+        return Err(format!(
+            "look up the vogworker account: {}",
+            io::Error::from_raw_os_error(lookup)
+        ));
+    }
+    if result.is_null() {
+        return Ok(None);
+    }
+    // POSIX reports a found record by returning a pointer to the initialized account.
+    let account = unsafe { account.assume_init() };
+    if account.pw_uid == 0 || account.pw_gid == 0 {
+        return Err("vogworker must have a non-root user and group ID".into());
+    }
+    Ok(Some((account.pw_uid, account.pw_gid)))
+}
+
+fn local_worker_status() -> Result<(), String> {
+    // Credential getters have no preconditions.
+    let effective_uid = unsafe { libc::geteuid() };
+    let account = worker_account_ids()?;
+    if effective_uid == 0 {
+        let (uid, gid) = account
+            .ok_or("vogworker account is missing. Run sudo voff worker provision on this host.")?;
+        // The process is privileged here and gid is a valid one-element array.
+        // On success, setgid and setuid also drop the original saved IDs.
+        if unsafe { libc::setgroups(1, &gid) } != 0
+            || unsafe { libc::setgid(gid) } != 0
+            || unsafe { libc::setuid(uid) } != 0
+        {
+            return Err(format!(
+                "switch to the vogworker account: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // Confirm the credential change before opening any worker state.
+        if unsafe {
+            libc::getuid() != uid
+                || libc::geteuid() != uid
+                || libc::getgid() != gid
+                || libc::getegid() != gid
+        } {
+            return Err("could not confirm the vogworker credentials".into());
+        }
+    } else if !account.is_some_and(|(uid, _)| uid == effective_uid) {
+        return Err("run sudo voff worker status on the worker host".into());
+    }
+    worker::local_status()
+}
 
 pub(crate) fn digest(bytes: &[u8]) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -112,6 +183,15 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [role] if role == "submitter" => println!("{SUBMITTER_USAGE}"),
         [role, flag] if role == "worker" && is_help(flag) => println!("{WORKER_USAGE}"),
         [role, flag] if role == "submitter" && is_help(flag) => println!("{SUBMITTER_USAGE}"),
+        [role, action, opts @ ..] if role == "worker" && action == "status" => match opts {
+            [] => return local_worker_status(),
+            [flag] if is_help(flag) => println!("{WORKER_STATUS_USAGE}"),
+            _ => {
+                return Err(format!(
+                    "voff worker status takes no arguments\n{WORKER_STATUS_USAGE}"
+                ))
+            }
+        },
         [role, action] if role == "worker" && matches!(action.as_str(), "authorize" | "revoke") => {
             return Err(WORKER_USAGE.into());
         }

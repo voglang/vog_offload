@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod status;
+pub(crate) use status::local_status;
+
 const REQUEST_LIMIT: u64 = 8192;
 const ARTIFACT_LIMIT: u64 = 4096;
 const LOG_LIMIT: u64 = 16384;
@@ -101,6 +104,10 @@ fn private_dir(path: &Path, create: bool) -> Result<(), String> {
 
 impl Config {
     fn load(path: &Path) -> Result<Self, String> {
+        Self::load_layout(path, true)
+    }
+
+    fn load_layout(path: &Path, create_layout: bool) -> Result<Self, String> {
         let path = path.canonicalize().map_err(err)?;
         let policy = fs::metadata(&path).map_err(err)?;
         if !policy.is_file() || policy.mode() & 0o022 != 0 {
@@ -127,7 +134,7 @@ impl Config {
         if root.file_name().is_none() || parent.canonicalize().map_err(err)? != parent {
             return Err("worker state_dir parent must be canonical".into());
         }
-        private_dir(&root, true)?;
+        private_dir(&root, create_layout)?;
         if root.canonicalize().map_err(err)? != root {
             return Err("worker state_dir must be canonical".into());
         }
@@ -141,8 +148,10 @@ impl Config {
                 "configured launcher must be executable without shared write permission".into(),
             );
         }
-        private_dir(&root.join("control"), true)?;
-        private_dir(&root.join("workspaces"), true)?;
+        if create_layout {
+            private_dir(&root.join("control"), true)?;
+            private_dir(&root.join("workspaces"), true)?;
+        }
         Ok(Self {
             path,
             root,
@@ -181,7 +190,13 @@ fn controlled_file(path: &Path, create: bool) -> Result<File, String> {
 }
 
 fn lock(file: &File, nonblocking: bool) -> io::Result<()> {
-    let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
+    flock(
+        file,
+        libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 },
+    )
+}
+
+fn flock(file: &File, flags: libc::c_int) -> io::Result<()> {
     loop {
         // The descriptor stays open for the duration of this operation.
         if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
@@ -191,6 +206,15 @@ fn lock(file: &File, nonblocking: bool) -> io::Result<()> {
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
+    }
+}
+
+fn lease_is_live(file: &File) -> io::Result<bool> {
+    // Execution holds an exclusive lease. Observers can share their probes.
+    match flock(file, libc::LOCK_SH | libc::LOCK_NB) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
@@ -269,14 +293,12 @@ fn observe(config: &Config, submitter: &str, id: &str) -> Result<Value, String> 
     if value["state"] == "running" {
         let control = config.control(id);
         let lease = controlled_file(&control.join("lease.lock"), false)?;
-        match lock(&lease, true) {
-            Ok(()) => uncertain(
+        if !lease_is_live(&lease).map_err(err)? {
+            uncertain(
                 &control,
                 &mut value,
                 "accepted execution has no live controller lease",
-            )?,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(err(e)),
+            )?;
         }
     }
     Ok(value)
@@ -874,12 +896,178 @@ mod tests {
     }
 
     #[test]
+    fn local_status_reports_fresh_state_without_creating_layout() {
+        let fixture = Fixture::new();
+        let state = fixture.directory.join("state");
+        private_dir(&state, true).unwrap();
+        let config = Config::load_layout(&fixture.policy, false).unwrap();
+        let output = status::report(&config, None);
+        assert!(output.contains("Worker \"fixture-worker\""), "{output}");
+        assert!(output.contains("Control (0)\n  Workspace (0)"), "{output}");
+        for heading in ["Active jobs (0)", "Inactive jobs (0)", "Uncertain jobs (0)"] {
+            assert!(output.contains(heading), "{output}");
+        }
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn local_status_lists_all_submitters_and_checks_leases_without_publishing() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        fs::remove_file(config.root.join("registry.lock")).unwrap();
+        let running = ID;
+        let stale = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let cleaned = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (id, submitter) in [(stale, "second"), (cleaned, "third")] {
+            stage(&config, submitter, id, &json!({
+                "topic":"another \"sample\"", "reason":"synthetic job", "requested_by":"operator", "input":"alpha\n"
+            })).unwrap();
+        }
+        let mut active = read_receipt(&config, running).unwrap();
+        active["state"] = json!("running");
+        publish(&config.control(running), &active).unwrap();
+        let lease = controlled_file(&config.control(running).join("lease.lock"), true).unwrap();
+        lock(&lease, true).unwrap();
+
+        let mut uncertain = read_receipt(&config, stale).unwrap();
+        uncertain["state"] = json!("running");
+        publish(&config.control(stale), &uncertain).unwrap();
+        let shared_probe =
+            controlled_file(&config.control(stale).join("lease.lock"), true).unwrap();
+        flock(&shared_probe, libc::LOCK_SH | libc::LOCK_NB).unwrap();
+        let receipt_path = config.control(stale).join("receipt.json");
+        let receipt_before = fs::read(&receipt_path).unwrap();
+
+        let mut inactive = read_receipt(&config, cleaned).unwrap();
+        inactive["state"] = json!("cleaned");
+        publish(&config.control(cleaned), &inactive).unwrap();
+        remove_workspace(&config.workspace(cleaned)).unwrap();
+
+        let orphan = "cccccccccccccccccccccccccccccccc";
+        private_dir(&config.control(orphan), true).unwrap();
+        let unmatched_file = config.root.join("control").join("unexpected\npath");
+        fs::write(&unmatched_file, b"outside the registry").unwrap();
+        let orphan_workspace = config.workspace(orphan);
+        private_dir(&orphan_workspace, true).unwrap();
+        fs::write(orphan_workspace.join("orphan"), vec![1; 128 * 1024]).unwrap();
+        let outside = fixture.directory.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("outside"), vec![1; 1024 * 1024]).unwrap();
+        std::os::unix::fs::symlink(&outside, config.workspace(running).join("outside-link"))
+            .unwrap();
+        let install = fixture.directory.join("install");
+        fs::create_dir(&install).unwrap();
+
+        let output = status::report(&config, Some(&install));
+        let active_group = output.split_once("Active jobs (1)").unwrap().1;
+        let (active_group, rest) = active_group.split_once("Inactive jobs (1)").unwrap();
+        let (inactive_group, uncertain_group) = rest.split_once("Uncertain jobs (1)").unwrap();
+        assert!(
+            active_group.contains(running) && active_group.contains("fixture-user"),
+            "{output}"
+        );
+        assert!(
+            inactive_group.contains(cleaned) && inactive_group.contains("workspace absent"),
+            "{output}"
+        );
+        assert!(
+            uncertain_group.contains(stale) && uncertain_group.contains("no live lease"),
+            "{output}"
+        );
+        assert!(
+            uncertain_group.contains("Submitter \"second\"")
+                && uncertain_group.contains("Requested by \"operator\""),
+            "{output}"
+        );
+        assert!(
+            uncertain_group.contains("Topic \"another \\\"sample\\\"\"")
+                && uncertain_group.contains("Reason \"synthetic job\""),
+            "{output}"
+        );
+        assert!(
+            output.contains("Unmatched or unverified entries\n  Control (2)"),
+            "{output}"
+        );
+        assert!(output.contains(&format!("{unmatched_file:?}")), "{output}");
+        let orphan_kib: u64 = output
+            .lines()
+            .find_map(|line| {
+                line.trim_start()
+                    .strip_prefix(&format!("{orphan_workspace:?}: "))
+            })
+            .unwrap()
+            .split_once(" KiB allocated")
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!(orphan_kib >= 128, "{output}");
+        assert!(output.contains("Worker installation at "), "{output}");
+        let usage: u64 = output
+            .lines()
+            .find(|line| line.starts_with("Job state at "))
+            .unwrap()
+            .split_once(": ")
+            .unwrap()
+            .1
+            .split_once(' ')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        assert!((128..1024).contains(&usage), "{output}");
+        assert_eq!(fs::read(receipt_path).unwrap(), receipt_before);
+        assert!(!config.root.join("registry.lock").exists());
+    }
+
+    #[test]
+    fn local_status_marks_malformed_receipts_and_job_symlinks_unverified() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let receipt_path = config.control(ID).join("receipt.json");
+        let receipt = fs::read(&receipt_path).unwrap();
+        fs::write(&receipt_path, b"{}").unwrap();
+        let invalid = status::report(&config, None);
+        assert!(invalid.contains("Inactive jobs (0)"), "{invalid}");
+        assert!(
+            invalid.contains(&format!("{:?}", config.control(ID))),
+            "{invalid}"
+        );
+        assert!(invalid.contains("job is unavailable"), "{invalid}");
+        fs::write(&receipt_path, receipt).unwrap();
+        let workspace = config.workspace(ID);
+        remove_workspace(&workspace).unwrap();
+        std::os::unix::fs::symlink(&fixture.directory, &workspace).unwrap();
+        let linked = status::report(&config, None);
+        assert!(linked.contains("Inactive jobs (1)"), "{linked}");
+        assert!(
+            linked.contains("workspace unavailable (unsafe private directory"),
+            "{linked}"
+        );
+
+        let workspace_root = config.root.join("workspaces");
+        fs::rename(&workspace_root, fixture.directory.join("old-workspaces")).unwrap();
+        std::os::unix::fs::symlink(&fixture.directory, &workspace_root).unwrap();
+        let unsafe_root = status::report(&config, None);
+        assert!(unsafe_root.contains("Inactive jobs (1)"), "{unsafe_root}");
+        assert!(
+            unsafe_root.contains(&format!("Job state at {:?}: unavailable", config.root)),
+            "{unsafe_root}"
+        );
+        assert!(
+            unsafe_root.contains("Workspace entries unavailable"),
+            "{unsafe_root}"
+        );
+    }
+
+    #[test]
     fn accepted_job_without_live_lease_is_uncertain_and_cannot_dispatch_again() {
         let fixture = Fixture::new();
         let config = fixture.stage();
         let mut receipt = read_receipt(&config, ID).unwrap();
         let control = config.control(ID);
-        drop(controlled_file(&control.join("lease.lock"), true).unwrap());
+        let shared_probe = controlled_file(&control.join("lease.lock"), true).unwrap();
+        flock(&shared_probe, libc::LOCK_SH | libc::LOCK_NB).unwrap();
         receipt["state"] = json!("running");
         receipt["token"] = json!(TOKEN);
         receipt["target"] = json!("artifact");

@@ -1,0 +1,318 @@
+use super::{
+    controlled_file, display, err, field, hex, lease_is_live, private_dir, read_receipt, Config,
+};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const INSTALL_DIR: &str = "/Library/VogOffload";
+
+pub(crate) fn local_status() -> Result<(), String> {
+    let install = Path::new(INSTALL_DIR);
+    let policy = install.join("worker.json");
+    for path in [install, &policy] {
+        let metadata = fs::symlink_metadata(path).map_err(err)?;
+        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(format!("unsafe worker installation path: {path:?}"));
+        }
+        if (path == install && !metadata.is_dir()) || (path == policy && !metadata.is_file()) {
+            return Err(format!(
+                "unexpected worker installation path type: {path:?}"
+            ));
+        }
+    }
+    let config = Config::load_layout(&policy, false)?;
+    let report = report(&config, Some(install));
+    io::stdout()
+        .lock()
+        .write_all(report.as_bytes())
+        .map_err(err)
+}
+
+fn exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect {path:?}: {error}")),
+    }
+}
+
+fn entries(path: &Path) -> Result<BTreeSet<OsString>, String> {
+    if !exists(path)? {
+        return Ok(BTreeSet::new());
+    }
+    private_dir(path, false)?;
+    fs::read_dir(path)
+        .map_err(err)?
+        .map(|entry| entry.map(|entry| entry.file_name()).map_err(err))
+        .collect()
+}
+
+fn allocated_kib(path: &Path) -> Result<u64, String> {
+    // BSD and GNU du both report allocated blocks with -k and do not
+    // follow symlinks with -P. -x keeps the measurement on its filesystem.
+    let output = Command::new("/usr/bin/du")
+        .args(["-k", "-P", "-s", "-x"])
+        .arg(path)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot measure {path:?}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("cannot measure {path:?}: du {}", output.status));
+    }
+    // Only parse the count. The pathname in du's output can contain arbitrary bytes.
+    let Some(tab) = output.stdout.iter().position(|&byte| byte == b'\t') else {
+        return Err(format!("invalid disk usage result for {path:?}"));
+    };
+    std::str::from_utf8(&output.stdout[..tab])
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .ok_or_else(|| format!("invalid disk usage result for {path:?}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Active,
+    Inactive,
+    Uncertain,
+}
+
+impl Activity {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Inactive => "Inactive",
+            Self::Uncertain => "Uncertain",
+        }
+    }
+}
+
+struct Job {
+    id: String,
+    submitter: String,
+    requested_by: Option<String>,
+    topic: String,
+    reason: String,
+    state: &'static str,
+    activity: Activity,
+    control_kib: Result<u64, String>,
+    workspace_kib: Result<Option<u64>, String>,
+}
+
+fn usage(result: &Result<u64, String>) -> String {
+    match result {
+        Ok(kib) => format!("{kib} KiB allocated"),
+        Err(error) => format!("unavailable ({error})"),
+    }
+}
+
+fn live_lease(config: &Config, id: &str) -> Result<bool, String> {
+    let path = config.control(id).join("lease.lock");
+    if !exists(&path)? {
+        return Ok(false);
+    }
+    let lease = controlled_file(&path, false)?;
+    lease_is_live(&lease).map_err(err)
+}
+
+fn read_job(
+    config: &Config,
+    id: &str,
+    has_workspace: Result<bool, &String>,
+) -> Result<Job, String> {
+    let mut receipt = read_receipt(config, id)?;
+    let mut running = Ok(false);
+    if receipt["state"] == "running" {
+        running = live_lease(config, id);
+        if !matches!(running, Ok(true)) {
+            // Completion may have been published between the first read and the probe.
+            receipt = read_receipt(config, id)?;
+        }
+    }
+    let (state, activity) = match field(&receipt, "state")? {
+        "running" => match running {
+            Ok(true) => ("running", Activity::Active),
+            Ok(false) => ("running (no live lease)", Activity::Uncertain),
+            Err(_) => ("running (lease could not be verified)", Activity::Uncertain),
+        },
+        "uncertain" => ("uncertain", Activity::Uncertain),
+        "staged" => ("staged", Activity::Inactive),
+        "completed" => ("completed", Activity::Inactive),
+        "cleaning" => ("cleaning", Activity::Inactive),
+        "cleaned" => ("cleaned", Activity::Inactive),
+        _ => return Err("unknown receipt state".into()),
+    };
+    let submitter = display(&receipt, "submitter", 120)?.to_owned();
+    let topic = display(&receipt, "topic", 120)?.to_owned();
+    let reason = display(&receipt, "reason", 480)?.to_owned();
+    let requested_by = match receipt.get("requested_by") {
+        Some(value) if !value.is_null() => Some(display(&receipt, "requested_by", 120)?.to_owned()),
+        _ => None,
+    };
+    let workspace_kib = has_workspace.map_err(Clone::clone).and_then(|present| {
+        if !present {
+            return Ok(None);
+        }
+        let workspace = config.workspace(id);
+        private_dir(&workspace, false).and_then(|()| allocated_kib(&workspace).map(Some))
+    });
+    Ok(Job {
+        id: id.to_owned(),
+        submitter,
+        requested_by,
+        topic,
+        reason,
+        state,
+        activity,
+        control_kib: allocated_kib(&config.control(id)),
+        workspace_kib,
+    })
+}
+
+pub(super) fn report(config: &Config, install: Option<&Path>) -> String {
+    let control_root = config.root.join("control");
+    let workspace_root = config.root.join("workspaces");
+    let controls = entries(&control_root);
+    let mut workspaces = entries(&workspace_root);
+    let mut unmatched_controls = Vec::new();
+    let mut jobs = Vec::new();
+    if let Ok(controls) = &controls {
+        for entry in controls {
+            let control = control_root.join(entry);
+            let Some(id) = entry.to_str().filter(|id| hex(id, 32)) else {
+                unmatched_controls.push((control, "entry has no job ID".into()));
+                continue;
+            };
+            let job = private_dir(&control, false).and_then(|()| {
+                if !exists(&control.join("receipt.json"))? {
+                    return Err("receipt absent".into());
+                }
+                let workspace = workspaces.as_ref().map(|entries| entries.contains(entry));
+                read_job(config, id, workspace)
+            });
+            match job {
+                Ok(job) => {
+                    if let Ok(workspaces) = &mut workspaces {
+                        workspaces.remove(entry);
+                    }
+                    jobs.push(job);
+                }
+                Err(error) => unmatched_controls.push((control, error)),
+            }
+        }
+    }
+    jobs.sort_unstable_by(|left, right| {
+        let size = |job: &Job| {
+            job.control_kib
+                .as_ref()
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(
+                    job.workspace_kib
+                        .as_ref()
+                        .ok()
+                        .copied()
+                        .flatten()
+                        .unwrap_or(0),
+                )
+        };
+        size(right)
+            .cmp(&size(left))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    // Measure the entire state directory independently so it includes orphans,
+    // registry files, and entries that cannot be attributed to a job.
+    let total = match (&controls, &workspaces) {
+        (Err(error), _) | (_, Err(error)) => Err(error.clone()),
+        _ => allocated_kib(&config.root),
+    };
+    let mut output = String::new();
+    writeln!(output, "Worker {:?}", config.worker).unwrap();
+    writeln!(
+        output,
+        "Job state at {:?}: {} (includes unmatched entries)",
+        config.root,
+        usage(&total)
+    )
+    .unwrap();
+    writeln!(output, "  Control root: {control_root:?}").unwrap();
+    writeln!(output, "  Workspace root: {workspace_root:?}").unwrap();
+    if let Some(path) = install {
+        writeln!(
+            output,
+            "Worker installation at {path:?}: {}",
+            usage(&allocated_kib(path))
+        )
+        .unwrap();
+    }
+    writeln!(
+        output,
+        "Measurements are independent, stay on each filesystem, and do not follow symlinks."
+    )
+    .unwrap();
+
+    for activity in [Activity::Active, Activity::Inactive, Activity::Uncertain] {
+        let group: Vec<_> = jobs.iter().filter(|job| job.activity == activity).collect();
+        writeln!(output, "\n{} jobs ({})", activity.heading(), group.len()).unwrap();
+        for job in group {
+            let workspace = match &job.workspace_kib {
+                Ok(None) => "absent".into(),
+                Ok(Some(kib)) => usage(&Ok(*kib)),
+                Err(error) => format!("unavailable ({error})"),
+            };
+            writeln!(
+                output,
+                "  {}  {}  control {}, workspace {workspace}",
+                job.id,
+                job.state,
+                usage(&job.control_kib)
+            )
+            .unwrap();
+            writeln!(
+                output,
+                "    Submitter {:?}  Topic {:?}",
+                job.submitter, job.topic
+            )
+            .unwrap();
+            if let Some(requested_by) = &job.requested_by {
+                writeln!(output, "    Requested by {requested_by:?}").unwrap();
+            }
+            writeln!(output, "    Reason {:?}", job.reason).unwrap();
+        }
+    }
+    writeln!(output, "\nUnmatched or unverified entries").unwrap();
+    match controls {
+        Ok(_) => {
+            writeln!(output, "  Control ({})", unmatched_controls.len()).unwrap();
+            for (path, reason) in unmatched_controls {
+                writeln!(
+                    output,
+                    "    {path:?}: {} ({reason:?})",
+                    usage(&allocated_kib(&path))
+                )
+                .unwrap();
+            }
+        }
+        Err(error) => writeln!(output, "  Control entries unavailable: {error:?}").unwrap(),
+    }
+    match workspaces {
+        Ok(workspaces) => {
+            writeln!(output, "  Workspace ({})", workspaces.len()).unwrap();
+            for entry in workspaces {
+                let path = workspace_root.join(entry);
+                writeln!(output, "    {path:?}: {}", usage(&allocated_kib(&path))).unwrap();
+            }
+        }
+        Err(error) => writeln!(output, "  Workspace entries unavailable: {error:?}").unwrap(),
+    }
+    output
+}

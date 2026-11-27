@@ -3,6 +3,7 @@
 mod common;
 
 use common::run_in_terminal;
+use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -278,6 +279,44 @@ impl Drop for WorkerFixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn worker_provision_previews_and_declines_apply_at_eof() {
+    let fixture = WorkerFixture::new();
+    let run = |extra: &[&str]| {
+        fixture
+            .configured_command()
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["--preview"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(preview.stderr.is_empty(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("Worker FGX-test\n"), "{plan}");
+    assert!(plan.contains("vogworker"), "{plan}");
+    let profile_hash = Sha256::digest(PROFILE);
+    assert!(
+        plan.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
+        "{plan}"
+    );
+    assert!(plan.contains("Preview only"), "{plan}");
+    assert!(!plan.contains("Apply this plan?"), "{plan}");
+
+    let apply = run(&[]);
+    assert!(apply.status.success(), "{apply:?}");
+    let confirmation = String::from_utf8_lossy(&apply.stderr);
+    assert!(
+        confirmation.contains("review the plan and confirm"),
+        "{confirmation}"
+    );
+    let output = String::from_utf8_lossy(&apply.stdout);
+    assert!(output.contains("Apply this plan?"), "{output}");
+    assert!(output.contains("No changes applied."), "{output}");
+    assert!(!fixture.root.join("install").exists());
 }
 
 #[test]

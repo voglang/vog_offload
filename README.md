@@ -28,6 +28,7 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 
 | Run on | Command | Purpose |
 | --- | --- | --- |
+| Worker, as administrator | `sudo voff worker status` | Inspect local jobs across submitters and see where their files use disk space. |
 | Worker, as administrator | `sudo voff worker provision` | Create or verify the local worker account, files and SSH endpoint. |
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
@@ -44,6 +45,19 @@ The lifecycle smoke takes both `--host NAME` and `--config CLIENT.json`.
 The restricted SSH endpoint uses `worker` internally and the controller
 starts `execute` for an accepted job. General workload submission and
 submitter cancellation are planned.
+
+## Inspect the local worker
+
+Run `sudo voff worker status` on the execution host, including a Mac that
+also submits jobs to itself. No pairing is required. The report covers
+all submitters. An active job holds an execution lease. A running
+receipt without a live lease appears as uncertain. Staged and finished
+jobs are inactive and can still occupy disk space.
+
+Use the control and workspace paths to locate receipts, logs and job
+files. Sizes are allocated KiB at the time of the scan. A cleaned job
+can still have a receipt and logs after its workspace is removed.
+The worker installation has a separate disk total.
 
 ## Submitter files
 
