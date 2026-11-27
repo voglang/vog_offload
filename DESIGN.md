@@ -10,7 +10,8 @@ the exercise a second operator can use FGX and keep their job private.
 
 Delivering that workflow requires attribution, durable job identity and
 reconnectable execution, per-job isolation, verified collection, external
-deployment configuration and one repeatable setup path. The first release
+deployment configuration, one repeatable setup path, and a smoke command
+that can check the whole worker or a selected capability. The first release
 records observed contention so benchmark owners can judge their timings.
 The implementation language remains open.
 
@@ -166,6 +167,43 @@ no changes. One entry point should identify which prerequisite needs an
 administrator, which steps already passed, and how to resume. Keep
 provider enrollment optional for a build-only worker. Test first install,
 interruption and repeat application on a disposable worker.
+
+## Full and selective smoke checks
+
+Provide one smoke entry point for a named worker. An operator can run
+the full suite after installation or an upgrade, a group after a policy
+change, or a single provider check after a quota reset. Full and focused
+runs select from the same named checks and use the same pass criteria.
+Illustrative invocations, with final CLI spelling open:
+
+```text
+vog-offload smoke --host FGX all
+vog-offload smoke --host FGX lifecycle isolation
+vog-offload smoke --host FGX providers
+vog-offload smoke --host FGX provider/claude/fable
+```
+
+Include checks for transport and worker identity, a small real build,
+dispatch and reconnect with verified collection and cleanup, concurrent
+job isolation, configured experiment controls, and each configured
+provider route. Each provider check sends a small real request through
+the broker and records the resolved model. Selecting Fable exercises
+that route and its prerequisites without spending a call on Codex or
+GLM. Smoke jobs use synthetic inputs and clean up only their own jobs.
+
+For `all`, take the expected capabilities from the worker's deployment
+configuration. An expected provider with a broken login fails its check;
+a build-only worker lists providers as unconfigured. An explicit request
+for an unconfigured route must report that the request could not run.
+Run independent checks after a failure and identify checks blocked by a
+failed prerequisite. Print a per-check result and save a dated receipt
+with worker identity, selection, duration and diagnostic. Return success
+only when every requested, applicable check passed.
+
+For acceptance, make one provider unavailable in a fixture. The full
+smoke must identify it while reporting the healthy routes. Restore that
+provider and rerun just its named check. Verify that it passes with the
+same assertion and that the other providers receive zero new requests.
 
 ## Deployment acceptance
 
