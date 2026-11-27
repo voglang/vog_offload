@@ -119,6 +119,12 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
         assert!(!help.contains("--profile"), "{help}");
         assert!(help.contains("voff worker authorize submitter"), "{help}");
         assert!(help.contains("--preview"), "{help}");
+        assert!(help.contains("standard macOS Homebrew locations"), "{help}");
+        assert!(help.contains("brew install nono"), "{help}");
+        assert!(
+            help.contains("https://nono.sh/docs/cli/getting_started/installation"),
+            "{help}"
+        );
         assert!(help.contains("sudo voff worker provision"), "{help}");
     }
 }
@@ -206,17 +212,16 @@ fn submitter_commands_ignore_shell_startup_files() {
 }
 
 #[test]
-fn missing_worker_provision_values_report_flags_without_a_terminal() {
+fn worker_provision_rejects_an_explicit_nono_flag_without_a_path() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-        .args(["worker", "provision", "--name", "synthetic", "--preview"])
+        .args(["worker", "provision", "--preview", "--nono"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("--nono"), "{error}");
-    assert!(error.contains("interactive terminal"), "{error}");
+    assert!(error.contains("missing or repeated --nono"), "{error}");
 }
 
 #[test]

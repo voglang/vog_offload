@@ -121,12 +121,16 @@ copy on your path.
 2. On each worker Mac, run `sudo voff worker provision`. Press Return to
    accept the local hostname or use `--name` to choose a worker name.
    Without a terminal, the first run defaults to the local hostname.
-   Reruns keep the saved worker name. Supply the path to the nono
-   executable. The installer includes the standard sandbox policy used
-   by the lifecycle smoke. Review the proposed changes and
-   confirm before provisioning proceeds. To see
-   the plan without applying it, run `voff worker provision --preview`
-   as your regular user. A new worker starts with an empty access list.
+   The installer finds nono in the standard Homebrew locations and shows
+   the selected path in the plan. On a first run with nono installed
+   there, the only questions are the worker name and whether to apply
+   the plan. If nono is missing, install it with `brew install nono`
+   or see the [nono installation guide](https://nono.sh/docs/cli/getting_started/installation).
+   For a custom installation, enter its path when prompted or pass
+   `--nono /absolute/path/to/nono`. Reruns use the saved name and the
+   worker’s installed copy of nono. The standard sandbox policy is
+   bundled. Run `voff worker provision --preview` as your regular user
+   to inspect the plan. A new worker starts with an empty access list.
    Either role can be provisioned first.
 3. As an administrator on the worker, authorize each submitter separately:
 

@@ -36,6 +36,8 @@ impl WorkerFixture {
         let data_dir = "data_dir=/private/var/db/vog-offload";
         let ssh_prefix = "/private/etc/ssh/";
         let user_check = "\"$EUID\"";
+        let arm_homebrew = "/opt/homebrew/bin/nono";
+        let intel_homebrew = "/usr/local/bin/nono";
         // Alter the test copy only. No production arguments or environment
         // variables can select alternate system paths or skip the root check.
         for (literal, count) in [
@@ -44,6 +46,8 @@ impl WorkerFixture {
             (data_dir, 1),
             (ssh_prefix, 4),
             (user_check, 3),
+            (arm_homebrew, 1),
+            (intel_homebrew, 1),
         ] {
             assert_eq!(SCRIPT.matches(literal).count(), count, "{literal}");
         }
@@ -55,6 +59,8 @@ impl WorkerFixture {
             .replace(install_dir, &format!("install_dir={path}/install"))
             .replace(data_dir, &format!("data_dir={path}/data"))
             .replace(ssh_prefix, &format!("{path}/ssh/"))
+            .replace(arm_homebrew, &format!("{path}/arm-homebrew-nono"))
+            .replace(intel_homebrew, &format!("{path}/intel-homebrew-nono"))
             .replace(user_check, "0");
         let fixture = Self { root, script };
         for name in ["commands", "ssh", "ssh/sshd_config.d", "account"] {
@@ -89,6 +95,16 @@ printf '%s\n' "${FIXTURE_LOCAL_HOSTNAME-Fixture-Mac}"
             r#"
 [ "$*" = '-s' ]
 printf '%s\n' "${FIXTURE_SHORT_HOSTNAME-Fixture-Short}"
+"#,
+        );
+        fixture.tool(
+            "uname",
+            r#"
+case "$1" in
+    -s) printf '%s\n' Darwin ;;
+    -m) printf '%s\n' "${FIXTURE_ARCH-arm64}" ;;
+    *) exit 90 ;;
+esac
 "#,
         );
         fixture.tool(
@@ -267,13 +283,37 @@ impl Drop for WorkerFixture {
 #[test]
 fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     let fixture = WorkerFixture::new();
+    let missing = fixture
+        .command()
+        .args(["--name", "FGX-test", "--preview"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(missing.stdout.is_empty(), "{missing:?}");
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("missing --nono PATH") && error.contains("interactive terminal"));
+    assert!(error.contains("brew install nono"), "{error}");
+    assert!(
+        error.contains("https://nono.sh/docs/cli/getting_started/installation"),
+        "{error}"
+    );
+
     let preview = run_in_terminal(
         fixture.command().args(["--name", "FGX-test", "--preview"]),
         b"/usr/bin/true\n",
     );
     assert!(preview.status.success(), "{preview:?}");
     let prompts = String::from_utf8_lossy(&preview.stderr);
-    assert_eq!(prompts, "nono executable (absolute path): ");
+    assert!(
+        prompts.ends_with("\nnono executable (absolute path): "),
+        "{prompts}"
+    );
+    assert!(prompts.contains("brew install nono"), "{prompts}");
+    assert!(
+        prompts.contains("https://nono.sh/docs/cli/getting_started/installation"),
+        "{prompts}"
+    );
     for field in [
         "Worker name:",
         "Submitter name:",
@@ -318,6 +358,53 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     ] {
         assert!(!fixture.root.join(path).exists(), "{path}");
     }
+}
+
+#[test]
+fn worker_discovers_nono_without_skipping_the_first_name_prompt() {
+    let fixture = WorkerFixture::new();
+    let arm = fixture.root.join("arm-homebrew-nono");
+    let intel = fixture.root.join("intel-homebrew-nono");
+    for path in [&arm, &intel] {
+        fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap();
+    }
+    let preview = |arch: &str| {
+        let mut command = fixture.command();
+        command.arg("--preview").env("FIXTURE_ARCH", arch);
+        command
+    };
+
+    let interactive = run_in_terminal(&mut preview("arm64"), b"\n");
+    assert!(interactive.status.success(), "{interactive:?}");
+    assert_eq!(interactive.stderr, b"Worker name [Fixture-Mac]: ");
+    let plan = String::from_utf8_lossy(&interactive.stdout);
+    assert!(
+        plan.contains(&format!("from {}\n", arm.display())),
+        "{plan}"
+    );
+
+    let unattended = preview("x86_64").output().unwrap();
+    assert!(unattended.status.success(), "{unattended:?}");
+    assert!(unattended.stderr.is_empty(), "{unattended:?}");
+    let plan = String::from_utf8_lossy(&unattended.stdout);
+    assert!(
+        plan.contains(&format!("from {}\n", intel.display())),
+        "{plan}"
+    );
+
+    fs::set_permissions(&arm, Permissions::from_mode(0o644)).unwrap();
+    let fallback = preview("arm64").output().unwrap();
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert_eq!(fallback.stdout, unattended.stdout);
+    assert!(fallback.stderr.is_empty(), "{fallback:?}");
+    let explicit = preview("x86_64")
+        .args(["--nono", "/usr/bin/true"])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("from /usr/bin/true\n"));
+    assert!(!fixture.root.join("install").exists());
 }
 
 #[test]
@@ -485,8 +572,12 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
 
     let config = fixture.root.join("install/worker.json");
     let installed = fs::read(&config).unwrap();
+    let installed_nono = fixture.root.join("install/nono");
+    let homebrew_nono = fixture.root.join("arm-homebrew-nono");
+    fs::write(&homebrew_nono, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&homebrew_nono, Permissions::from_mode(0o755)).unwrap();
     let rerun = || {
-        let mut command = fixture.command_with_paths();
+        let mut command = fixture.command();
         command
             .arg("--preview")
             .env("FIXTURE_LOCAL_HOSTNAME", "Renamed-Mac");
@@ -495,7 +586,22 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     let retained = run_in_terminal(&mut rerun(), b"");
     assert!(retained.status.success(), "{retained:?}");
     assert!(retained.stderr.is_empty(), "{retained:?}");
-    assert!(String::from_utf8_lossy(&retained.stdout).contains("Worker FGX-test\n"));
+    let plan = String::from_utf8_lossy(&retained.stdout);
+    assert!(plan.contains("Worker FGX-test\n"), "{plan}");
+    assert!(
+        plan.contains(&format!("from {}\n", installed_nono.display())),
+        "{plan}"
+    );
+
+    let explicit = rerun().arg("--nono").arg(&homebrew_nono).output().unwrap();
+    assert!(!explicit.status.success(), "{explicit:?}");
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains("existing file differs"));
+
+    fs::set_permissions(&installed_nono, Permissions::from_mode(0o775)).unwrap();
+    let untrusted_nono = rerun().output().unwrap();
+    assert!(!untrusted_nono.status.success(), "{untrusted_nono:?}");
+    assert!(String::from_utf8_lossy(&untrusted_nono.stderr).contains("no shared writes"));
+    fs::set_permissions(&installed_nono, Permissions::from_mode(0o755)).unwrap();
 
     let renamed = rerun().args(["--name", "Renamed-Mac"]).output().unwrap();
     assert!(!renamed.status.success(), "{renamed:?}");

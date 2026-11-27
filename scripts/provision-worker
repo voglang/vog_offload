@@ -9,15 +9,6 @@ fail() {
     exit 1
 }
 
-prompt_missing() {
-    local variable=$1 requirement=$2 prompt=$3
-    [[ -z "${!variable}" ]] || return 0
-    [[ -t 0 ]] || fail "$requirement (prompts require an interactive terminal)"
-    printf '%s: ' "$prompt" >&2
-    IFS= read -r "$variable" || fail "provisioning cancelled while reading $prompt"
-    [[ -n "${!variable}" ]] || fail "$requirement"
-}
-
 [ "$#" -ge 3 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
@@ -28,12 +19,16 @@ if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
 Usage: voff worker provision [--name NAME] [--nono PATH] [--preview]
 
-Provision this Mac as a worker for the fixed lifecycle smoke. Supply the absolute
-path to the nono executable. Provisioning installs the bundled nono policy.
-In a terminal, provisioning prompts for omitted inputs. Press Return at the
-worker name prompt to use the local hostname. Without a terminal, the hostname
-is the default. Use --name to choose a different name on first run. Reruns keep
-the installed name.
+Provision this Mac as a worker for the fixed lifecycle smoke. Provisioning
+installs the bundled nono policy. Use --nono PATH to select an executable.
+By default, provisioning uses the installed worker copy or looks in the
+standard macOS Homebrew locations. If neither is available, enter the absolute
+path when prompted or pass --nono PATH when running without a terminal.
+Install with brew install nono or see
+https://nono.sh/docs/cli/getting_started/installation for other options.
+Press Return at the first-run worker name prompt to use the local hostname.
+Without a terminal, the hostname is the default. Use --name to choose a
+different name on first run. Reruns keep the installed name.
 Use --preview to inspect the plan without sudo. To apply, run
 sudo voff worker provision. You will review the plan and confirm before
 any changes are made.
@@ -251,24 +246,19 @@ legacy_installation() {
 choose_worker_name() {
     local saved_name machine_name=''
     [[ -z "$worker" || "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
-    if [ "$platform" = Darwin ] && exists "$install_dir"; then
-        root_path / directory
-        root_path /Library directory
-        directory_status "$install_dir"
-        if exists "$worker_config"; then
-            file_permissions "$worker_config" 644
-            if legacy_worker_config; then fail_legacy_installation; fi
-            # Use the candidate only after validating the entire installer-generated file.
-            saved_name=$(sed -n 's/^  "worker": "\(.*\)",$/\1/p' "$worker_config") ||
-                fail "cannot read the worker name at $worker_config"
-            [[ "$saved_name" =~ $name_pattern ]] ||
-                fail "existing file differs from the requested installation at $worker_config. Expected a valid worker name"
-            file_status "$worker_config" 644 "$(render_config "$saved_name" | digest)"
-            [[ -z "$worker" || "$worker" == "$saved_name" ]] ||
-                fail "the worker name saved at $worker_config is $saved_name. Use the saved name"
-            worker=$saved_name
-            return
-        fi
+    if [ "$platform" = Darwin ] && exists "$worker_config"; then
+        file_permissions "$worker_config" 644
+        if legacy_worker_config; then fail_legacy_installation; fi
+        # Use the candidate only after validating the entire installer-generated file.
+        saved_name=$(sed -n 's/^  "worker": "\(.*\)",$/\1/p' "$worker_config") ||
+            fail "cannot read the worker name at $worker_config"
+        [[ "$saved_name" =~ $name_pattern ]] ||
+            fail "existing file differs from the requested installation at $worker_config. Expected a valid worker name"
+        file_status "$worker_config" 644 "$(render_config "$saved_name" | digest)"
+        [[ -z "$worker" || "$worker" == "$saved_name" ]] ||
+            fail "the worker name saved at $worker_config is $saved_name. Use the saved name"
+        worker=$saved_name
+        return
     fi
 
     [[ -z "$worker" ]] || return 0
@@ -290,6 +280,28 @@ choose_worker_name() {
     worker=${worker:-$machine_name}
     [[ -n "$worker" ]] || fail 'no usable local hostname. Supply --name NAME'
     [[ "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
+}
+
+find_nono() {
+    [ "$platform" = Darwin ] && [ -z "$nono" ] || return 0
+    if exists "$install_dir/nono"; then
+        file_permissions "$install_dir/nono" 755
+        nono=$install_dir/nono
+        return
+    fi
+
+    local arm_homebrew=/opt/homebrew/bin/nono intel_homebrew=/usr/local/bin/nono candidate
+    if [ "$(uname -m)" = arm64 ]; then
+        set -- "$arm_homebrew" "$intel_homebrew"
+    else
+        set -- "$intel_homebrew" "$arm_homebrew"
+    fi
+    for candidate do
+        if [ -f "$candidate" ] && [ -s "$candidate" ] && [ -x "$candidate" ]; then
+            nono=$candidate
+            return
+        fi
+    done
 }
 
 access_status() {
@@ -464,8 +476,20 @@ preflight() {
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
 
+if [ "$platform" = Darwin ] && exists "$install_dir"; then
+    root_path / directory
+    root_path /Library directory
+    directory_status "$install_dir"
+fi
 choose_worker_name
-prompt_missing nono 'missing --nono PATH' 'nono executable (absolute path)'
+find_nono
+if [ -z "$nono" ]; then
+    nono_install_help='Install with brew install nono or see https://nono.sh/docs/cli/getting_started/installation for other options.'
+    [[ -t 0 ]] || fail "missing --nono PATH (prompts require an interactive terminal). $nono_install_help"
+    printf '%s\nnono executable (absolute path): ' "$nono_install_help" >&2
+    IFS= read -r nono || fail 'provisioning cancelled while reading nono executable (absolute path)'
+    [ -n "$nono" ] || fail 'missing --nono PATH'
+fi
 [ "$platform" = Darwin ] || fail 'worker provisioning requires macOS'
 check_inputs
 preflight
