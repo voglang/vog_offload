@@ -1,3 +1,4 @@
+use crate::access;
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -17,7 +18,7 @@ struct Config {
     path: PathBuf,
     root: PathBuf,
     worker: String,
-    submitter: String,
+    configured_submitter: Option<String>,
     account: String,
     launcher: PathBuf,
 }
@@ -146,7 +147,10 @@ impl Config {
             path,
             root,
             worker: display(&raw, "worker", 120)?.to_owned(),
-            submitter: display(&raw, "submitter", 120)?.to_owned(),
+            configured_submitter: raw
+                .get("submitter")
+                .map(|_| display(&raw, "submitter", 120).map(str::to_owned))
+                .transpose()?,
             account: expected.to_owned(),
             launcher,
         })
@@ -227,12 +231,20 @@ fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
         serde_json::from_reader(file).map_err(|e| format!("invalid receipt: {e}"))?;
     if value["id"] != id
         || value["worker"] != config.worker
-        || value["submitter"] != config.submitter
         || value["account"] != config.account
+        || display(&value, "submitter", 120).is_err()
     {
         return Err("job is unavailable to this submitter and worker".into());
     }
     Ok(value)
+}
+
+fn owned_receipt(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
+    let receipt = read_receipt(config, id)?;
+    if receipt["submitter"] != submitter {
+        return Err("job is unavailable to this submitter and worker".into());
+    }
+    Ok(receipt)
 }
 
 fn result(receipt: &Value) -> Value {
@@ -252,8 +264,8 @@ fn uncertain(control: &Path, receipt: &mut Value, why: &str) -> Result<(), Strin
     publish(control, receipt)
 }
 
-fn observe(config: &Config, id: &str) -> Result<Value, String> {
-    let mut value = read_receipt(config, id)?;
+fn observe(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
+    let mut value = owned_receipt(config, submitter, id)?;
     if value["state"] == "running" {
         let control = config.control(id);
         let lease = controlled_file(&control.join("lease.lock"), false)?;
@@ -282,7 +294,7 @@ fn remove_workspace(path: &Path) -> Result<(), String> {
     }
 }
 
-fn stage(config: &Config, id: &str, request: &Value) -> Result<Value, String> {
+fn stage(config: &Config, submitter: &str, id: &str, request: &Value) -> Result<Value, String> {
     let topic = display(request, "topic", 120)?;
     let reason = display(request, "reason", 480)?;
     let requested = if request.get("requested_by").is_some() {
@@ -298,7 +310,7 @@ fn stage(config: &Config, id: &str, request: &Value) -> Result<Value, String> {
     private_dir(&control, true)?;
     match fs::symlink_metadata(control.join("receipt.json")) {
         Ok(_) => {
-            let existing = observe(config, id)?;
+            let existing = observe(config, submitter, id)?;
             if existing["topic"] == topic
                 && existing["reason"] == reason
                 && existing["requested_by"] == json!(requested)
@@ -328,7 +340,7 @@ fn stage(config: &Config, id: &str, request: &Value) -> Result<Value, String> {
     sync_dir(&workspace)?;
     sync_dir(&config.root.join("workspaces"))?;
     let value = json!({
-        "id": id, "worker": config.worker, "submitter": config.submitter, "account": config.account,
+        "id": id, "worker": config.worker, "submitter": submitter, "account": config.account,
         "topic": topic, "reason": reason, "requested_by": requested, "input": input,
         "state": "staged", "staged_ms": millis(), "exit_code": null, "invocations": 0
     });
@@ -486,6 +498,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let mut receipt;
     {
         let _registry = registry(&config)?;
+        // The lease and durable receipt authorize this detached execution.
         receipt = read_receipt(&config, id)?;
         if receipt["state"] != "running" || receipt["claimed"] == true {
             return Err("execution already claimed or unavailable".into());
@@ -548,7 +561,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         stderr.join().ok().and_then(Result::ok),
     ];
     let _registry = registry(&config)?;
-    receipt = read_receipt(&config, id)?;
+    receipt = owned_receipt(&config, field(&receipt, "submitter")?, id)?;
     match native {
         Ok(status) => {
             receipt["state"] = json!("completed");
@@ -633,12 +646,18 @@ fn clean(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Resu
     Ok(result(&receipt))
 }
 
-fn release(config: &Config, id: &str, request: &Value, mut beta: Value) -> Result<Value, String> {
+fn release(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    request: &Value,
+    mut beta: Value,
+) -> Result<Value, String> {
     let primary = field(request, "primary")?;
     if !hex(primary, 32) || primary == id || beta["input"] != "beta\n" {
         return Err("release requires distinct alpha and beta jobs".into());
     }
-    let alpha = read_receipt(config, primary)?;
+    let alpha = owned_receipt(config, submitter, primary)?;
     if alpha["input"] != "alpha\n" || alpha["state"] != "cleaned" {
         return Err("release requires a verified, cleaned alpha job".into());
     }
@@ -694,7 +713,7 @@ fn release(config: &Config, id: &str, request: &Value, mut beta: Value) -> Resul
     Ok(result(&beta))
 }
 
-fn list(config: &Config) -> Result<Value, String> {
+fn list(config: &Config, submitter: &str) -> Result<Value, String> {
     let mut jobs = Vec::new();
     for entry in fs::read_dir(config.root.join("control")).map_err(err)? {
         let name = entry.map_err(err)?.file_name();
@@ -709,8 +728,8 @@ fn list(config: &Config) -> Result<Value, String> {
         }
         let value: Value = serde_json::from_reader(controlled_file(&path, false)?)
             .map_err(|e| format!("invalid receipt: {e}"))?;
-        if value["submitter"] == config.submitter && value["worker"] == config.worker {
-            jobs.push(result(&observe(config, id)?));
+        if value["submitter"] == submitter && value["worker"] == config.worker {
+            jobs.push(result(&observe(config, submitter, id)?));
         }
     }
     jobs.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -722,26 +741,34 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
         return Err("unsupported protocol version".into());
     }
     let op = field(request, "op")?;
+    let authenticated;
+    let submitter = match &config.configured_submitter {
+        Some(configured) => configured,
+        None => {
+            authenticated = access::authenticated_submitter()?;
+            &authenticated
+        }
+    };
     if op == "check" {
         return Ok(
-            json!({"worker": config.worker, "submitter": config.submitter, "account": config.account}),
+            json!({"worker": config.worker, "submitter": submitter, "account": config.account}),
         );
     }
     let _registry = registry(config)?;
     if op == "list" {
-        return list(config);
+        return list(config, submitter);
     }
     let id = job_id(request)?;
     if op == "stage" {
-        return stage(config, id, request);
+        return stage(config, submitter, id, request);
     }
-    let receipt = observe(config, id)?;
+    let receipt = observe(config, submitter, id)?;
     match op {
         "launch" => launch(config, id, request, receipt),
         "status" => Ok(result(&receipt)),
         "collect" => collect(config, id, receipt),
         "clean" => clean(config, id, request, receipt),
-        "release" => release(config, id, request, receipt),
+        "release" => release(config, submitter, id, request, receipt),
         _ => Err("unsupported operation".into()),
     }
 }
@@ -912,6 +939,54 @@ mod tests {
         let visible = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
         assert!(visible["jobs"][0].get("stdout").is_none());
         assert!(visible["jobs"][0].get("input").is_none());
+    }
+
+    #[test]
+    fn submitters_only_see_and_modify_their_own_jobs() {
+        const SECOND_ID: &str = "33333333333333333333333333333333";
+        let fixture = Fixture::new();
+        let first = fixture.completed();
+        let mut second = fixture.config();
+        second.configured_submitter = Some("other-user".into());
+        dispatch(
+            &second,
+            &json!({
+                "v": 1, "op": "stage", "id": SECOND_ID, "topic": "sample",
+                "reason": "test", "input": "beta\n", "submitter": "fixture-user",
+            }),
+        )
+        .unwrap();
+
+        for (config, own_id, foreign_id, foreign_owner, own_owner) in [
+            (&first, ID, SECOND_ID, "other-user", "fixture-user"),
+            (&second, SECOND_ID, ID, "fixture-user", "other-user"),
+        ] {
+            let list = dispatch(
+                config,
+                &json!({"v": 1, "op": "list", "submitter": foreign_owner}),
+            )
+            .unwrap();
+            let jobs = list["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0]["id"], own_id);
+            assert_eq!(jobs[0]["submitter"], own_owner);
+            for op in ["status", "collect", "clean", "launch", "stage"] {
+                let response = dispatch(
+                    config,
+                    &json!({
+                        "v": 1, "op": op, "id": foreign_id, "submitter": foreign_owner,
+                        "topic": "sample", "reason": "test", "input": "alpha\n",
+                        "token": TOKEN, "target": "artifact",
+                    }),
+                );
+                assert_eq!(
+                    response.unwrap_err(),
+                    "job is unavailable to this submitter and worker",
+                    "{op}",
+                );
+            }
+            assert!(config.workspace(foreign_id).exists());
+        }
     }
 
     #[test]

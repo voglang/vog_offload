@@ -25,12 +25,11 @@ shift 2
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff provision worker [--name NAME] [--submitter NAME]
-       [--public-key PATH] [--profile PATH] [--nono PATH] [--preview]
+Usage: voff provision worker [--name NAME] [--profile PATH] [--nono PATH] [--preview]
 
 Provision the dedicated macOS account for the fixed lifecycle smoke.
-Setup needs the worker and submitter names and absolute paths to the
-submitter's single OpenSSH public key, lifecycle profile and nono executable.
+Setup needs the worker name and absolute paths to the lifecycle profile
+and nono executable. Enroll submitters with voff worker authorize submitter.
 In a terminal, setup asks for any required inputs you omit. Supply all
 required inputs when running without a terminal.
 Use --preview to inspect the plan. Apply requires root and confirmation.
@@ -38,14 +37,12 @@ HELP
     exit 0
 fi
 
-worker= submitter= public_key= profile= nono= preview=no
+worker= profile= nono= preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --name|--submitter|--public-key|--profile|--nono)
+        --name|--profile|--nono)
             case "$1" in
                 --name) option=worker ;;
-                --submitter) option=submitter ;;
-                --public-key) option=public_key ;;
                 --profile) option=profile ;;
                 --nono) option=nono ;;
             esac
@@ -55,6 +52,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --worker) fail 'use --name NAME for the worker name' ;;
+        --submitter|--public-key) fail "enroll submitters with voff worker authorize submitter (received $1)" ;;
         --preview)
             [ "$preview" = no ] || fail 'repeated --preview'
             preview=yes
@@ -67,9 +65,6 @@ done
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
 prompt_missing worker 'missing --name NAME' 'Worker name'
 [[ "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
-prompt_missing submitter 'missing --submitter NAME' 'Submitter name'
-[[ "$submitter" =~ $name_pattern ]] || fail 'invalid --submitter name'
-prompt_missing public_key 'missing --public-key PATH' 'Submitter public key (absolute path)'
 prompt_missing profile 'missing --profile PATH' 'Lifecycle profile (absolute path)'
 prompt_missing nono 'missing --nono PATH' 'nono executable (absolute path)'
 [ "$(uname -s)" = Darwin ] || fail 'worker provisioning requires macOS'
@@ -84,6 +79,8 @@ sshd_dir=/private/etc/ssh/sshd_config.d
 sshd_rule=$sshd_dir/000-vog-offload.conf
 entry=$install_dir/ssh-entry
 key_file=$install_dir/authorized_keys
+access_lock=$install_dir/.access.lock
+access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
 
 # Reading as the invoking user prevents an input path from causing root to
@@ -96,26 +93,14 @@ read_source() {
     fi
 }
 
-for source in "$binary" "$nono" "$profile" "$public_key"; do
+for source in "$binary" "$nono" "$profile"; do
     [[ "$source" = /* && "$source" != *[[:cntrl:]]* ]] ||
-        fail 'binary, nono, profile and public key paths must be absolute'
+        fail 'binary, nono and profile paths must be absolute'
     [ -f "$source" ] && [ -s "$source" ] || fail "missing or empty regular input $source"
 done
 [ -x "$binary" ] || fail "binary is not executable at $binary"
 [ -x "$nono" ] || fail "nono is not executable at $nono"
 [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
-
-normalized_key=$(read_source "$public_key" | awk '
-    NR != 1 || NF < 2 { invalid = 1 }
-    NR == 1 {
-        if ($1 !~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$/ ||
-            $2 !~ /^[A-Za-z0-9+\/]+={0,2}$/) invalid = 1
-        print $1 " " $2
-    }
-    END { if (invalid || NR != 1) exit 1 }
-') || fail '--public-key must contain exactly one raw OpenSSH public key'
-fingerprint=$(printf '%s\n' "$normalized_key" | ssh-keygen -l -f /dev/stdin) ||
-    fail '--public-key does not contain a valid OpenSSH public key'
 
 digest() {
     shasum -a 256 | awk '{print $1}'
@@ -161,16 +146,17 @@ directory_status() {
 }
 
 render_config() {
-    printf '{\n  "state_dir": "%s",\n  "worker": "%s",\n  "account": "%s",\n  "submitter": "%s",\n  "launcher": "%s/launch-lifecycle"\n}\n' \
-        "$state" "$worker" "$account" "$submitter" "$install_dir"
+    printf '{\n  "state_dir": "%s",\n  "worker": "%s",\n  "account": "%s",\n  "launcher": "%s/launch-lifecycle"\n}\n' \
+        "$state" "$worker" "$account" "$install_dir"
 }
 
 render_entry() {
     cat <<ENTRY
 #!/bin/sh
 set -eu
-[ "\${SSH_ORIGINAL_COMMAND-}" = vog-offload-worker ] || exit 126
+case "\${SSH_ORIGINAL_COMMAND-}" in vog-offload-worker) ;; *) exit 126 ;; esac
 exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=$home \\
+    SSH_USER_AUTH="\${SSH_USER_AUTH-}" \\
     $install_dir/vog-offload worker $install_dir/worker.json
 ENTRY
 }
@@ -197,6 +183,9 @@ Match User $account
     KbdInteractiveAuthentication no
     HostbasedAuthentication no
     GSSAPIAuthentication no
+    ExposeAuthInfo yes
+    # sshd overwrites these defaults with authenticated session values.
+    SetEnv SSH_USER_AUTH= SSH_ORIGINAL_COMMAND= ENV= BASH_ENV=
     ForceCommand $entry
     DisableForwarding yes
     PermitTTY no
@@ -206,18 +195,65 @@ Match all
 RULE
 }
 
-render_key() {
-    printf 'restrict,command="%s" %s\n' "$entry" "$normalized_key"
+file_permissions() {
+    local path=$1 mode=$2
+    root_path "$path" file
+    [ "$(stat -f '%u %g %Lp' "$path")" = "0 0 $mode" ] ||
+        fail "unexpected file permissions at $path"
 }
 
 file_status() {
     local path=$1 mode=$2 hash=$3
     if exists "$path"; then
-        root_path "$path" file
-        [ "$(stat -f '%u %g %Lp' "$path")" = "0 0 $mode" ] ||
-            fail "unexpected file permissions at $path"
+        file_permissions "$path" "$mode"
         [ "$(digest <"$path")" = "$hash" ] ||
             fail "existing file differs from the requested installation at $path"
+    fi
+}
+
+legacy_installation() {
+    local config=$install_dir/worker.json
+    if exists "$config"; then
+        file_permissions "$config" 644
+        if grep -Eq '^[[:space:]]*"submitter"[[:space:]]*:' "$config"; then
+            return 0
+        fi
+    fi
+    if exists "$sshd_rule"; then
+        file_permissions "$sshd_rule" 644
+        grep -Fqx "    ForceCommand $entry" "$sshd_rule" &&
+            ! grep -Fqx '    ExposeAuthInfo yes' "$sshd_rule"
+    else
+        return 1
+    fi
+}
+
+access_status() {
+    if exists "$access_lock"; then
+        file_permissions "$access_lock" 600
+        exists "$key_file" ||
+            fail "managed authorization ledger missing at $key_file; restore it from a trusted backup"
+        ! exists "$access_initializing" ||
+            fail "unexpected initialization marker at $access_initializing"
+    else
+        if exists "$access_initializing"; then
+            file_permissions "$access_initializing" 600
+        fi
+        if [ -d "$state" ] && [ -r "$state" ]; then
+            local contents
+            contents=$(ls -A "$state") || fail "cannot inspect contents of $state"
+            [ -z "$contents" ] ||
+                fail "worker state exists without managed authorization history; restore $key_file and $access_lock from a trusted backup"
+        fi
+    fi
+    if exists "$key_file"; then
+        file_permissions "$key_file" 644
+        if ! exists "$access_lock" && { ! exists "$access_initializing" || [ -s "$key_file" ]; }; then
+            fail "refusing to adopt unmanaged $key_file; archive it outside $install_dir before provisioning"
+        fi
+        [ -n "$user_record" ] && [ -d "$state" ] && [ -f "$sshd_rule" ] &&
+            [ -f "$entry" ] && [ -f "$install_dir/worker.json" ] ||
+            fail "authorization ledger exists without a complete installation at $install_dir"
     fi
 }
 
@@ -352,6 +388,10 @@ preflight() {
     read_identity
     account_status
     state_status
+    if legacy_installation; then
+        fail "legacy single-submitter installation detected; finish running jobs and remove the old authorized_keys before archiving $sshd_rule and installed files in $install_dir. Keep $identity and archive $state outside the active data directory so reprovisioning starts with empty state"
+    fi
+    access_status
     file_status "$install_dir/vog-offload" 755 "$binary_hash"
     file_status "$install_dir/nono" 755 "$nono_hash"
     file_status "$install_dir/lifecycle-profile.json" 644 "$profile_hash"
@@ -360,18 +400,13 @@ preflight() {
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
-    file_status "$key_file" 644 "$(render_key | digest)"
-    if exists "$key_file"; then
-        [ -n "$user_record" ] && [ -d "$state" ] && exists "$sshd_rule" ||
-            fail "the public key exists without a complete worker account and scoped SSH rule"
-    fi
 }
 
 preflight
 cat <<PLAN
 Worker provisioning plan
-  Worker $worker with one SSH key bound to submitter $submitter
-  Public key $fingerprint
+  Worker $worker
+  Administrator-managed submitter access at $key_file
   Dedicated local non-admin account and group $account
   Admin-owned home $home and account-private state $state
   Fixed lifecycle-only worker at $install_dir
@@ -448,7 +483,8 @@ render_config >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
-render_key >"$stage/authorized_keys"
+: >"$stage/authorized_keys"
+: >"$stage/access.lock"
 
 # A disposable test key allows config validation before macOS has created
 # its Remote Login host keys. It is never installed or used by the service.
@@ -467,6 +503,8 @@ verify_sshd() {
         "authorizedkeysfile $key_file" 'authorizedkeyscommand none' 'trustedusercakeys none' \
         'authenticationmethods publickey' 'pubkeyauthentication yes' 'passwordauthentication no' \
         'kbdinteractiveauthentication no' 'hostbasedauthentication no' 'gssapiauthentication no' \
+        'exposeauthinfo yes' 'setenv SSH_USER_AUTH=' 'setenv SSH_ORIGINAL_COMMAND=' \
+        'setenv ENV=' 'setenv BASH_ENV=' \
         "forcecommand $entry" 'disableforwarding yes' 'permittty no' 'permituserrc no' \
         'permituserenvironment no' 'permittunnel no' 'strictmodes yes' 'usepam yes'; do
         printf '%s\n' "$effective" | grep -Fqx "$expected" ||
@@ -553,8 +591,13 @@ publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
 verify_sshd "$sshd_main"
-publish "$key_file" 644 "$stage/authorized_keys"
-file_status "$key_file" 644 "$(render_key | digest)"
+if ! exists "$access_lock"; then
+    publish "$access_initializing" 600 "$stage/access.lock"
+    publish "$key_file" 644 "$stage/authorized_keys"
+    mv -n "$access_initializing" "$access_lock" || fail "cannot activate managed submitter access"
+    changed=1
+fi
+access_status
 
 if [ "$changed" -eq 0 ]; then
     printf '%s\n' 'Worker already provisioned. No changes applied.'

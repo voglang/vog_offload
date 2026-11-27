@@ -19,18 +19,6 @@ impl Fixture {
         DirBuilder::new().mode(0o700).create(&directory).unwrap();
         Self(directory)
     }
-
-    #[cfg(target_os = "macos")]
-    fn public_key(&self) -> PathBuf {
-        let private_key = self.0.join("fixture-key");
-        let output = Command::new("/usr/bin/ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(private_key)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        self.0.join("fixture-key.pub")
-    }
 }
 
 impl Drop for Fixture {
@@ -49,6 +37,7 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("voff smoke lifecycle"), "{help}");
     assert!(help.contains("voff provision submitter"), "{help}");
+    assert!(help.contains("voff route add"), "{help}");
     assert!(
         help.contains("Internal worker endpoint\n  voff worker WORKER.json"),
         "{help}"
@@ -73,9 +62,10 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains("--name NAME"), "{help}");
-        assert!(help.contains("--submitter NAME"), "{help}");
+        assert!(!help.contains("--submitter"), "{help}");
         assert!(!help.contains("--worker"), "{help}");
-        assert!(help.contains("--public-key"), "{help}");
+        assert!(!help.contains("--public-key"), "{help}");
+        assert!(help.contains("voff worker authorize submitter"), "{help}");
         assert!(help.contains("--preview"), "{help}");
     }
 }
@@ -93,7 +83,7 @@ fn rejects_an_unknown_worker_option() {
 }
 
 #[test]
-fn submitter_help_describes_name_default_worker_address_and_host_key() {
+fn submitter_and_route_help_describe_their_own_inputs() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args(["provision", "submitter", "--help"])
         .output()
@@ -101,30 +91,49 @@ fn submitter_help_describes_name_default_worker_address_and_host_key() {
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--name NAME"), "{help}");
+    assert!(help.contains("local hostname"), "{help}");
+    assert!(!help.contains("--worker"), "{help}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args(["route", "add", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--worker NAME"), "{help}");
-    assert!(!help.contains("--submitter"), "{help}");
-    assert!(help.contains("short local hostname"), "{help}");
-    assert!(help.contains("--address"), "{help}");
-    assert!(help.contains("--host-key"), "{help}");
+    assert!(help.contains("--address HOST"), "{help}");
+    assert!(help.contains("--host-key FILE"), "{help}");
+    assert!(!help.contains("--name"), "{help}");
 }
 
 #[test]
-fn missing_provision_values_report_flags_without_a_terminal() {
-    for (role, supplied, missing) in [
-        ("submitter", "--worker", "--address"),
-        ("worker", "--name", "--submitter"),
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["provision", role, supplied, "synthetic", "--preview"])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains(missing), "{error}");
-        assert!(error.contains("interactive terminal"), "{error}");
-    }
+fn missing_worker_provision_values_report_flags_without_a_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args(["provision", "worker", "--name", "synthetic", "--preview"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--profile"), "{error}");
+    assert!(error.contains("interactive terminal"), "{error}");
+}
+
+#[test]
+fn old_submitter_route_flags_point_to_route_add() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args([
+            "provision",
+            "submitter",
+            "--worker",
+            "synthetic",
+            "--preview",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("voff route add --worker NAME"));
 }
 
 #[test]
@@ -152,21 +161,9 @@ fn previews_worker_provisioning_and_declines_apply_at_eof() {
     let fixture = Fixture::new();
     let profile = fixture.0.join("lifecycle profile.json");
     fs::write(&profile, "{}\n").unwrap();
-    let public_key = fixture.public_key();
-
     let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args([
-                "provision",
-                "worker",
-                "--name",
-                "synthetic",
-                "--submitter",
-                "synthetic-operator",
-                "--public-key",
-            ])
-            .arg(&public_key)
-            .arg("--profile")
+            .args(["provision", "worker", "--name", "synthetic", "--profile"])
             .arg(&profile)
             .args(["--nono", "/usr/bin/true"])
             .args(extra)
@@ -178,7 +175,7 @@ fn previews_worker_provisioning_and_declines_apply_at_eof() {
     assert!(preview.status.success(), "{preview:?}");
     assert!(preview.stderr.is_empty(), "{preview:?}");
     let plan = String::from_utf8(preview.stdout).unwrap();
-    assert!(plan.contains("synthetic-operator"), "{plan}");
+    assert!(plan.contains("Worker synthetic\n"), "{plan}");
     assert!(plan.contains("vogworker"), "{plan}");
     assert!(plan.contains("Preview only"), "{plan}");
     assert!(!plan.contains("Apply this plan?"), "{plan}");

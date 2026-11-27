@@ -1,3 +1,5 @@
+mod access;
+mod access_remote;
 mod client;
 mod provision;
 mod worker;
@@ -13,8 +15,11 @@ Operator commands
   voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
-  voff provision worker [--name NAME] [--submitter NAME] [OPTIONS] [--preview]
-  voff provision submitter [--name NAME] [--worker NAME] [OPTIONS] [--preview]
+  voff provision worker [--name NAME] [OPTIONS] [--preview]
+  voff provision submitter [--name NAME] [--preview]
+  voff route add [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
+  voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
+  voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 With one provisioned worker, status and jobs use it by default.
@@ -79,6 +84,16 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [] => println!("{USAGE}"),
         [arg] if arg == "--help" || arg == "-h" => println!("{USAGE}"),
         [arg] if arg == "--version" => println!("{program} {}", env!("CARGO_PKG_VERSION")),
+        [cmd, action, role, opts @ ..]
+            if cmd == "worker"
+                && role == "submitter"
+                && matches!(action.as_str(), "authorize" | "revoke") =>
+        {
+            if opts.iter().any(|option| option == "--admin-host") {
+                return access_remote::admin(action, opts);
+            }
+            return access::admin(action, opts);
+        }
         [cmd, config] if cmd == "worker" => return worker::serve(Path::new(config)),
         [cmd, config, job] if cmd == "execute" => return worker::execute(Path::new(config), job),
         [cmd, suite, opts @ ..] if cmd == "smoke" && suite == "lifecycle" => {
@@ -112,7 +127,10 @@ fn dispatch(args: Vec<OsString>, program: &str) -> Result<(), String> {
             return provision::worker(opts);
         }
         [cmd, role, opts @ ..] if cmd == "provision" && role == "submitter" => {
-            return provision::submitter(opts);
+            return provision::submitter(opts, false);
+        }
+        [cmd, action, opts @ ..] if cmd == "route" && action == "add" => {
+            return provision::submitter(opts, true);
         }
         [cmd, flag] if cmd == "provision" && (flag == "--help" || flag == "-h") => {
             println!("{USAGE}");

@@ -867,7 +867,7 @@ fn provisioned_config(home: &Path, host: Option<&str>) -> Result<(String, PathBu
     let root = config_dir.join("vog-offload");
     let missing = || {
         format!(
-            "no provisioned worker found in {}. Run voff provision submitter or pass --config",
+            "no provisioned worker found in {}. Run voff route add or pass --config",
             root.display()
         )
     };
@@ -884,7 +884,7 @@ fn provisioned_config(home: &Path, host: Option<&str>) -> Result<(String, PathBu
             return Ok((name.into(), config));
         }
         return Err(format!(
-            "no provisioned worker {name}. Expected {}",
+            "no provisioned worker {name}. Expected {}. Run voff route add --worker {name} or pass --config",
             config.display()
         ));
     }
@@ -1004,7 +1004,7 @@ mod tests {
         let root = temp.0.join(".config/vog-offload");
         assert!(provisioned_config(&temp.0, None)
             .unwrap_err()
-            .contains("voff provision submitter"));
+            .contains("voff route add"));
 
         let first = root.join("FGX");
         DirBuilder::new()
@@ -1017,6 +1017,9 @@ mod tests {
             .create(root.join("unfinished"))
             .unwrap();
         atomic_write(&first.join("client.json"), b"{}").unwrap();
+        assert!(provisioned_config(&temp.0, Some("unfinished"))
+            .unwrap_err()
+            .contains("voff route add --worker unfinished"));
         assert_eq!(
             provisioned_config(&temp.0, None).unwrap(),
             ("FGX".into(), first.join("client.json"))

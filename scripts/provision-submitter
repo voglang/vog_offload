@@ -4,25 +4,37 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 077
 
 usage() {
-    cat <<'EOF'
-Usage: voff provision submitter [--name NAME] [--worker NAME] [--address HOST]
-       [--host-key FILE] [--preview]
+    if "$route_only"; then
+        cat <<'EOF'
+Usage: voff route add [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
 
-Run as the regular submitter. Setup needs a worker name and address.
-In a terminal, setup asks for the submitter name first unless you pass
---name. Press Return to use the short local hostname for a new setup.
-Without a terminal, the hostname is the default. If setup already has a
-saved name for the selected worker, leaving the name unspecified keeps it.
+Add a worker route using the identity from voff provision submitter.
 Supply the worker name and address as flags when running without a terminal.
 For a remote worker, provide its independently verified Ed25519 host public
 key file. For localhost, 127.0.0.1 or ::1, the default key comes from the local
 OpenSSH server.
 Use --preview to inspect the plan. Application requires confirmation.
 EOF
+        return
+    fi
+    cat <<'EOF'
+Usage: voff provision submitter [--name NAME] [--preview]
+
+Run as the regular submitter. Setup creates an identity to use on your workers.
+In a terminal, setup asks for the submitter name on first run unless you pass
+--name. Press Return to use the local hostname. Without a terminal, the
+hostname is the default. Reruns keep the saved name and key.
+Use --preview to inspect the plan. Application requires confirmation.
+Use voff route add to configure a worker after provisioning the identity.
+EOF
 }
 
 fail() {
-    printf 'Submitter setup failed: %s\n' "$*" >&2
+    if "$route_only"; then
+        printf 'Worker route setup failed: %s\n' "$*" >&2
+    else
+        printf 'Submitter setup failed: %s\n' "$*" >&2
+    fi
     exit 1
 }
 
@@ -44,65 +56,47 @@ address=''
 host_key=''
 submitter=''
 preview=false
+route_only=false
+if [[ "${1-}" == --route-only ]]; then route_only=true; shift; fi
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --preview) preview=true; shift ;;
         --worker)
-            check_name "$1" "${2-}"
+            "$route_only" || fail 'use voff route add --worker NAME after provisioning the submitter identity'
+            [[ -z "$worker" ]] || fail 'repeated --worker'
+            check_name worker "${2-}"
             worker=$2
             shift 2 ;;
         --name)
+            ! "$route_only" || fail 'set the submitter name with voff provision submitter --name NAME'
             [[ -z "$submitter" ]] || fail 'repeated --name'
-            check_name "$1" "${2-}"
+            check_name submitter "${2-}"
             submitter=$2
             shift 2 ;;
-        --submitter) fail 'use --name NAME for the submitter name' ;;
+        --submitter)
+            if "$route_only"; then fail 'voff route add uses the saved submitter identity'; fi
+            fail 'use --name NAME for the submitter name' ;;
         --address|--host-key)
+            "$route_only" || fail "use $1 with voff route add after provisioning the submitter identity"
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail "$1 needs a value"
-            if [[ "$1" == --address ]]; then address=$2; else host_key=$2; fi
+            if [[ "$1" == --address ]]; then
+                [[ -z "$address" ]] || fail 'repeated --address'
+                address=$2
+            else
+                [[ -z "$host_key" ]] || fail 'repeated --host-key'
+                host_key=$2
+            fi
             shift 2 ;;
         *) fail "unknown option $1 (see --help)" ;;
     esac
 done
 
 platform=$(uname -s)
-machine_name=''
-if [[ -z "$submitter" ]]; then
-    if [[ "$platform" == Darwin ]]; then
-        machine_name=$(scutil --get LocalHostName 2>/dev/null) || machine_name=''
-    fi
-    if [[ ! "$machine_name" =~ $name_pattern ]]; then
-        machine_name=$(hostname -s 2>/dev/null) || machine_name=''
-    fi
-    if [[ ! "$machine_name" =~ $name_pattern ]]; then machine_name=''; fi
-
-    if [[ -t 0 ]]; then
-        if [[ -n "$machine_name" ]]; then
-            printf 'Submitter name [%s]: ' "$machine_name" >&2
-        else
-            printf 'Submitter name: ' >&2
-        fi
-        IFS= read -r submitter || fail 'setup cancelled while reading Submitter name'
-        if [[ -n "$submitter" ]]; then check_name --name "$submitter"; fi
-    fi
-fi
-
-prompt_missing worker 'missing --worker NAME' 'Worker name'
-check_name --worker "$worker"
-prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
-if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
-if [[ ! "$address" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ && ! "$address" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]+$ ]]; then
-    fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
-fi
 uid=$(id -u)
 login=$(id -un)
 [[ "$uid" != 0 && "$login" != vogworker ]] || fail 'run as the regular submitter without sudo'
-if [[ "$address" != 127.0.0.1 && "$address" != ::1 ]]; then
-    prompt_missing host_key 'a remote worker requires --host-key FILE with its independently verified Ed25519 public key' \
-        'Independently verified Ed25519 host public key file'
-fi
 case "$platform" in
     Darwin)
         home_record=$(dscl . -read "/Users/$login" NFSHomeDirectory) || fail 'could not resolve the login home directory'
@@ -116,17 +110,12 @@ esac
 # ordinary local paths, including spaces, without requiring interpolation.
 [[ "$home" =~ ^/[a-zA-Z0-9_./@+\ -]+$ && ! "$home" =~ /\.\.?(/|$) ]] || fail 'the local account needs an absolute home directory with a supported path'
 
-alias=vog-offload-$worker
 config_parent=$home/.config
 offload_parent=$config_parent/vog-offload
-setup=$offload_parent/$worker
-state=$setup/state
-identity=$setup/id_ed25519
+identity_dir=$offload_parent/.submitter
+identity=$identity_dir/id_ed25519
 public_key=$identity.pub
-known_hosts=$setup/known_hosts
-ssh_config=$setup/ssh_config
-client_config=$setup/client.json
-submitter_binding=$setup/submitter
+submitter_binding=$identity_dir/submitter
 
 present() {
     [[ -e "$1" || -L "$1" ]]
@@ -167,38 +156,10 @@ owned_path() {
     fi
 }
 
-retained_submitter=false
-if [[ -z "$submitter" ]]; then
-    if present "$submitter_binding"; then
-        owned_path "$home" directory "$uid" owner-write
-        owned_path "$config_parent" directory "$uid" owner-write
-        owned_path "$offload_parent" directory "$uid" owner-write
-        owned_path "$setup" directory "$uid" 700
-        owned_path "$submitter_binding" file "$uid" 600
-        IFS= read -r submitter < "$submitter_binding" || fail "could not read the submitter name at $submitter_binding"
-        [[ "$submitter" =~ $name_pattern ]] || fail "invalid submitter name at $submitter_binding"
-        retained_submitter=true
-    else
-        [[ -n "$machine_name" ]] || fail 'no usable local hostname. Supply --name NAME'
-        submitter=$machine_name
-    fi
-fi
-
 key_fields() {
     awk 'NR == 1 && $1 == "ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ { print $1, $2; valid = 1 }
         END { if (NR != 1 || !valid) exit 1 }'
 }
-
-if [[ -z "$host_key" ]]; then
-    host_key=/etc/ssh/ssh_host_ed25519_key.pub
-    owned_path /etc/ssh directory 0 owner-write
-    owned_path "$host_key" file 0 owner-write
-elif [[ "$host_key" != /* ]]; then
-    host_key=$PWD/$host_key
-fi
-[[ -f "$host_key" && -r "$host_key" ]] || fail "expected a readable host public key at $host_key"
-pinned_key=$(key_fields < "$host_key") || fail "expected a single Ed25519 key in $host_key"
-fingerprint=$(ssh-keygen -E sha256 -lf /dev/stdin <<< "$pinned_key") || fail "invalid SSH host key in $host_key"
 
 render_known_hosts() {
     printf '%s %s\n' "$alias" "$pinned_key"
@@ -278,56 +239,6 @@ plan_file() {
     fi
 }
 
-handoff() {
-    printf '\nWorker administrator inputs\n'
-    printf '  --name %q --submitter %q --public-key %q\n' "$worker" "$submitter" "$public_key"
-    printf '\nAfter the worker administrator binds this public key, verify the route\n'
-    printf '  voff status --host %q\n' "$worker"
-}
-
-printf 'Submitter plan for %s (%s)\n' "$login" "$submitter"
-if "$retained_submitter"; then printf '  Retain existing submitter name %s\n' "$submitter"; fi
-endpoint=$address
-if [[ "$address" == *:* ]]; then endpoint=[$address]; fi
-printf '  Route %s connects to vogworker@%s:22\n' "$worker" "$endpoint"
-printf '  Pin the SSH host key from %s\n  %s\n' "$host_key" "$fingerprint"
-changes=false
-owned_path "$home" directory "$uid" owner-write
-plan_directory "$config_parent" owner-write
-plan_directory "$offload_parent" owner-write
-plan_directory "$setup" 700
-plan_directory "$state" 700
-plan_file "$submitter_binding" render_submitter
-if present "$identity"; then
-    owned_path "$identity" file "$uid" 600
-    render_public_key >/dev/null || fail "expected an unencrypted Ed25519 key at $identity"
-    printf '  Keep dedicated SSH key %s\n' "$identity"
-else
-    if present "$public_key"; then
-        fail "the public key at $public_key has no matching private key"
-    fi
-    printf '  Generate a dedicated Ed25519 key at %s\n' "$identity"
-    changes=true
-fi
-plan_file "$public_key" render_public_key
-plan_file "$known_hosts" render_known_hosts
-plan_file "$ssh_config" render_ssh_config
-plan_file "$client_config" render_client_config
-
-if "$preview" || ! "$changes"; then
-    if ! "$changes"; then printf '\nNo changes needed.\n'; fi
-    handoff
-    exit 0
-fi
-
-[[ -t 0 ]] || fail 'application requires an interactive terminal (use --preview for a read-only plan)'
-printf '\nApply this plan? [y/N] '
-read -r answer || fail 'setup cancelled while awaiting confirmation'
-case "$answer" in
-    [yY]|[yY][eE][sS]) ;;
-    *) printf 'Setup declined.\n'; exit 0 ;;
-esac
-
 install_directory() {
     local path=$1 access=$2
     if ! present "$path"; then
@@ -335,15 +246,6 @@ install_directory() {
     fi
     owned_path "$path" directory "$uid" "$access"
 }
-
-owned_path "$home" directory "$uid" owner-write
-install_directory "$config_parent" owner-write
-install_directory "$offload_parent" owner-write
-install_directory "$setup" 700
-install_directory "$state" 700
-stage=$(mktemp -d "$setup/.provision.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
-trap 'exit 1' HUP INT TERM
 
 publish_file() {
     local temp=$1 path=$2
@@ -362,16 +264,203 @@ install_file() {
     check_content "$path" "$render"
 }
 
-install_file "$submitter_binding" render_submitter
-install_file "$ssh_config" render_ssh_config
-install_file "$known_hosts" render_known_hosts
-ssh -G -T -F "$ssh_config" "$alias" </dev/null >/dev/null || fail "OpenSSH could not read $ssh_config"
-if ! present "$identity"; then
-    ssh-keygen -q -t ed25519 -N '' -C "vog-offload-$worker-$submitter" -f "$stage/key"
-    publish_file "$stage/key" "$identity"
-fi
-owned_path "$identity" file "$uid" 600
-install_file "$public_key" render_public_key
-install_file "$client_config" render_client_config
-printf '\nSubmitter files are ready.\n'
-handoff
+confirm_changes() {
+    local answer
+    if ! "$changes"; then printf '\nNo changes needed.\n'; return 1; fi
+    if "$preview"; then return 1; fi
+    [[ -t 0 ]] || fail 'application requires an interactive terminal (use --preview for a read-only plan)'
+    printf '\nApply this plan? [y/N] '
+    read -r answer || fail 'setup cancelled while awaiting confirmation'
+    case "$answer" in
+        [yY]|[yY][eE][sS]) return 0 ;;
+        *) printf 'Setup declined.\n'; exit 0 ;;
+    esac
+}
+
+begin_stage() {
+    stage=$(mktemp -d "$1/.provision.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+}
+
+check_identity_dirs() {
+    owned_path "$home" directory "$uid" owner-write
+    if present "$config_parent"; then owned_path "$config_parent" directory "$uid" owner-write; fi
+    if present "$offload_parent"; then owned_path "$offload_parent" directory "$uid" owner-write; fi
+    if present "$identity_dir"; then owned_path "$identity_dir" directory "$uid" 700; fi
+}
+
+read_submitter() {
+    local existing_name
+    owned_path "$submitter_binding" file "$uid" 600
+    IFS= read -r existing_name < "$submitter_binding" || fail "could not read the submitter name at $submitter_binding"
+    [[ "$existing_name" =~ $name_pattern ]] || fail "invalid submitter name at $submitter_binding"
+    [[ -z "$submitter" || "$submitter" == "$existing_name" ]] || fail "the identity is already registered as $existing_name at $submitter_binding; use the existing name"
+    submitter=$existing_name
+    check_content "$submitter_binding" render_submitter
+}
+
+choose_submitter_name() {
+    local machine_name=''
+    if present "$submitter_binding"; then
+        read_submitter
+        return
+    fi
+    if present "$identity"; then
+        fail "the key at $identity has no saved submitter name. Restore $submitter_binding from backup"
+    fi
+    if [[ -n "$submitter" ]]; then return; fi
+    if [[ "$platform" == Darwin ]]; then
+        machine_name=$(scutil --get LocalHostName 2>/dev/null) || machine_name=''
+    fi
+    if [[ ! "$machine_name" =~ $name_pattern ]]; then
+        machine_name=$(hostname -s 2>/dev/null) || machine_name=''
+    fi
+    if [[ ! "$machine_name" =~ $name_pattern ]]; then machine_name=''; fi
+    if [[ -t 0 ]]; then
+        if [[ -n "$machine_name" ]]; then
+            printf 'Submitter name [%s]: ' "$machine_name" >&2
+        else
+            printf 'Submitter name: ' >&2
+        fi
+        IFS= read -r submitter || fail 'setup cancelled while reading Submitter name'
+    fi
+    submitter=${submitter:-$machine_name}
+    [[ -n "$submitter" ]] || fail 'no usable local hostname. Supply --name NAME'
+    check_name submitter "$submitter"
+}
+
+check_private_key() {
+    owned_path "$identity" file "$uid" 600
+    render_public_key >/dev/null || fail "expected an unencrypted Ed25519 key at $identity"
+}
+
+check_missing_key() {
+    if present "$public_key"; then
+        fail "the public key at $public_key has no matching private key. Restore $identity from backup"
+    fi
+}
+
+setup_identity() {
+    check_identity_dirs
+    choose_submitter_name
+
+    printf 'Submitter identity plan for %s (%s)\n' "$login" "$submitter"
+    changes=false
+    plan_directory "$config_parent" owner-write
+    plan_directory "$offload_parent" owner-write
+    plan_directory "$identity_dir" 700
+    plan_file "$submitter_binding" render_submitter
+    if present "$identity"; then
+        check_private_key
+        printf '  Keep dedicated SSH key %s\n' "$identity"
+    else
+        check_missing_key
+        printf '  Generate a dedicated Ed25519 key at %s\n' "$identity"
+        changes=true
+    fi
+    plan_file "$public_key" render_public_key
+
+    if confirm_changes; then
+        check_identity_dirs
+        install_directory "$config_parent" owner-write
+        install_directory "$offload_parent" owner-write
+        install_directory "$identity_dir" 700
+        begin_stage "$identity_dir"
+        install_file "$submitter_binding" render_submitter
+        if ! present "$identity"; then
+            check_missing_key
+            ssh-keygen -q -t ed25519 -N '' -C "vog-offload-$submitter" -f "$stage/key"
+            publish_file "$stage/key" "$identity"
+        fi
+        check_private_key
+        install_file "$public_key" render_public_key
+        printf '\nSubmitter identity is ready.\n'
+    fi
+    printf '\nSubmitter name: %s\nPublic key: %s\n' "$submitter" "$public_key"
+    printf 'To configure a worker, run voff route add.\n'
+}
+
+check_route_identity() {
+    check_identity_dirs
+    if ! present "$submitter_binding" || ! present "$identity" || ! present "$public_key"; then
+        fail 'no complete submitter identity. Run voff provision submitter first'
+    fi
+    read_submitter
+    check_private_key
+    check_content "$public_key" render_public_key
+}
+
+reject_legacy_route() {
+    if present "$setup/id_ed25519" || present "$setup/id_ed25519.pub" || present "$setup/submitter"; then
+        fail "worker $worker has a per-worker identity at $setup. Keep using the existing route to finish its jobs. To migrate, coordinate enrollment of the shared public key with the worker administrator, archive the old route directory outside $offload_parent, then rerun voff route add --worker $worker"
+    fi
+}
+
+read_host_key() {
+    if [[ "$address" != 127.0.0.1 && "$address" != ::1 ]]; then
+        prompt_missing host_key 'a remote worker requires --host-key FILE with its independently verified Ed25519 public key' \
+            'Independently verified Ed25519 host public key file'
+    fi
+    if [[ -z "$host_key" ]]; then
+        host_key=/etc/ssh/ssh_host_ed25519_key.pub
+        owned_path /etc/ssh directory 0 owner-write
+        owned_path "$host_key" file 0 owner-write
+    elif [[ "$host_key" != /* ]]; then
+        host_key=$PWD/$host_key
+    fi
+    [[ -f "$host_key" && -r "$host_key" ]] || fail "expected a readable host public key at $host_key"
+    pinned_key=$(key_fields < "$host_key") || fail "expected a single Ed25519 key in $host_key"
+    fingerprint=$(ssh-keygen -E sha256 -lf /dev/stdin <<< "$pinned_key") || fail "invalid SSH host key in $host_key"
+}
+
+add_route() {
+    local alias setup state known_hosts ssh_config client_config pinned_key fingerprint endpoint
+    check_route_identity
+    prompt_missing worker 'missing --worker NAME' 'Worker name'
+    check_name worker "$worker"
+    alias=vog-offload-$worker
+    setup=$offload_parent/$worker
+    state=$setup/state
+    known_hosts=$setup/known_hosts
+    ssh_config=$setup/ssh_config
+    client_config=$setup/client.json
+    if present "$setup"; then owned_path "$setup" directory "$uid" 700; fi
+    reject_legacy_route
+
+    prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
+    if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
+    if [[ ! "$address" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ && ! "$address" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]+$ ]]; then
+        fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
+    fi
+    read_host_key
+    endpoint=$address
+    if [[ "$address" == *:* ]]; then endpoint=[$address]; fi
+    printf 'Worker route plan for %s (%s)\n' "$login" "$submitter"
+    printf '  Route %s connects to vogworker@%s:22\n' "$worker" "$endpoint"
+    printf '  Use submitter identity %s\n' "$identity"
+    printf '  Pin the SSH host key from %s\n  %s\n' "$host_key" "$fingerprint"
+    changes=false
+    plan_directory "$setup" 700
+    plan_directory "$state" 700
+    plan_file "$known_hosts" render_known_hosts
+    plan_file "$ssh_config" render_ssh_config
+    plan_file "$client_config" render_client_config
+
+    if confirm_changes; then
+        check_route_identity
+        install_directory "$setup" 700
+        reject_legacy_route
+        install_directory "$state" 700
+        begin_stage "$setup"
+        install_file "$ssh_config" render_ssh_config
+        install_file "$known_hosts" render_known_hosts
+        ssh -G -T -F "$ssh_config" "$alias" </dev/null >/dev/null || fail "OpenSSH could not read $ssh_config"
+        install_file "$client_config" render_client_config
+        printf '\nWorker route is ready.\n'
+    fi
+    printf '\nGive the worker administrator submitter name %s and public key %s.\n' "$submitter" "$public_key"
+    printf 'After enrollment, verify the route with voff status --host %q.\n' "$worker"
+}
+
+if "$route_only"; then add_route; else setup_identity; fi

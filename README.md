@@ -28,8 +28,11 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 
 | Command | Purpose |
 | --- | --- |
-| `voff provision submitter` | Prepare the current user's credential, SSH route and client configuration for a worker. |
+| `voff provision submitter` | Create or verify this machine's submitter name and SSH key pair. |
 | `voff provision worker` | Show the administrator the account, files and SSH access to be installed, then ask for confirmation. |
+| `voff route add` | Configure the submitter’s route to a worker and pin its SSH host key. |
+| `voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
+| `voff worker revoke submitter` | Withdraw one submitter’s access on the selected workers. |
 | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | `voff status JOB_ID` | Inspect one job and its retained execution record. |
 | `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
@@ -94,36 +97,55 @@ execution host. For self-offload these are two accounts on the same Mac. Build w
 `./target/release/voff` for the commands below, or use an installed
 copy on your path.
 
-1. Run `voff provision submitter` as the user who will submit jobs.
-   The first question names the submitting machine. Press Return to use
-   its local hostname for a new route, or enter the name you want to see
-   on job receipts. Passing `--name NAME` answers this question.
-   When you rerun setup and press Return, an existing route keeps its
-   registered submitter name.
-   Next, enter the destination worker name and its SSH address. You can use
-   a MagicDNS name for a tailnet worker or a loopback address for this Mac. For a remote
-   address, provide the path to its independently verified Ed25519 SSH
-   host public key.
-   After confirmation, the command creates a dedicated SSH identity and
-   prints the public key path for the worker administrator.
-2. On the worker Mac, run `sudo voff provision worker`. Use the worker
-   and submitter names from step 1. Supply the local paths to the
-   submitter’s public key, the approved lifecycle profile and the nono
-   executable. Review the plan and confirm with `y` to apply it.
-   This first worker configuration binds one authenticated submitter.
-3. Check the reported Remote Login prerequisites and qualify the effective
-   policy as described below. Use the generated client configuration for
-   the first `voff status` and `voff smoke lifecycle` requests.
+1. On each submitting machine, run `voff provision submitter`.
+   Press Return to accept the local hostname or supply `--name mac1`.
+   The command prints the public key path. Give this public key and the
+   submitter name to the worker administrator. Keep the private key on
+   its machine.
+2. On each worker Mac, run `sudo voff provision worker`. Supply the worker
+   name, the approved lifecycle profile, and the nono executable. A new
+   worker starts with an empty access list. Either role can be set up first.
+3. As an administrator on the worker, authorize each submitter separately:
 
-In both commands, `--name` names the role being provisioned. A submitter
-can use `--name laptop --worker FGX`, and the worker administrator can
-use `--name FGX --submitter laptop`.
+   ```sh
+   sudo voff worker authorize submitter --name mac1 --public-key /path/to/mac1.pub
+   sudo voff worker authorize submitter --name mac2 --public-key /path/to/mac2.pub
+   ```
 
-Either command accepts flags for any answers you already know. For example,
-`voff provision submitter --worker FGX --preview` asks for the missing
-route details and prints the plan. Supplying every required value skips
-the setup questions. Applying changes still requires confirmation.
-For a noninteractive preview, supply the required values as flags.
+   To give a grant an expiry, supply `--expires YYYYMMDDHHMMSSZ` in UTC.
+   Review the public key fingerprint in the plan before confirming.
+4. On each submitter run `voff route add`. Supply the worker name and
+   address. For a remote worker, supply its independently verified
+   Ed25519 host public key. A MagicDNS name and a loopback address use
+   the same SSH protocol. Run `voff status` to check the route.
+
+### Revoke a lost or retired submitter
+
+On one worker, run `sudo voff worker revoke submitter --name mac1`. To
+update several workers from an administrator’s machine, give the command
+the SSH aliases for their **administrative accounts**:
+
+```sh
+voff worker revoke submitter --name mac1 \
+  --admin-host worker-a-admin --admin-host worker-b-admin --admin-host worker-c-admin
+```
+
+The same host selection works for authorization. The administrative
+routes need verified host keys and permission to run the installed
+worker administration command through noninteractive sudo. Each worker
+owns its own grants. Review the per-worker plan and confirm once.
+Retry any worker reported pending or unverified. An offline worker
+retains its last applied grant until it receives the revocation or the
+grant expires. Revocation affects new requests. Jobs already accepted
+can finish, their receipts remain, and Mac2’s access is independent.
+
+Keep a backup of the worker’s access records alongside its job state.
+The worker reserves each submitter name for its original key, including
+after revocation, so another key cannot inherit existing job receipts.
+Give a replacement machine with a fresh key a new submitter name.
+For an installation from the single-submitter prototype, finish active
+jobs and follow the installer’s migration diagnostic to archive the
+legacy state before initializing new grants.
 
 ### Qualify FGX self-offload
 

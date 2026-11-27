@@ -231,19 +231,31 @@ then ask only for required values still missing. With no interactive
 input, report the missing flag. Show the resulting plan before asking
 for consent to apply it. Preview ends after showing the plan.
 
-The `--name` flag identifies the role being provisioned. A submitter
-enrolls once per deployment and can submit to every worker in it. Worker
-provisioning establishes trust in that deployment. The submitter chooses
-the destination when running a job. Every worker authenticates the
-submitter before accepting a job and uses that identity for receipts
-and ownership checks. A reachable but unenrolled device is denied.
+The `--name` flag names the role being provisioned. Provisioning a
+submitter creates one SSH key pair, reusable across workers. Its private
+key stays on that machine. The local hostname is the suggested submitter
+name and the chosen name persists across setup reruns and hostname
+changes. A worker can be provisioned before any submitter exists.
 
-Submitter setup offers the submitting machine's local hostname as its
-initial name. The enrolled identity survives hostname changes and setup
-reruns. Qualify enrollment with two submitters and two workers. Add the
-second submitter after both workers are configured, and add a worker
-while one submitter is offline. Each enrolled submitter must be able to
-use both workers on reconnect and inspect only its own jobs.
+Each worker administrator decides which submitter keys that worker
+accepts. Authorizing a machine binds its public key and name at the
+selected workers. Other submitters can be offline or unknown to it.
+Workers use the authenticated identity for job receipts and ownership
+checks. A submitter adds a route using the worker address and verified
+host public key. Reachability and route setup confer no worker access.
+
+Revocation removes one submitter’s ability to issue new worker requests
+and preserves its job records. Previously accepted work can finish.
+An authorization can also carry an expiry. Each worker enforces its
+own grants. For administration across multiple workers, preview each
+reachable worker's change and ask for confirmation once. Report what
+each worker actually applied. An offline worker retains its previous
+authorization until it applies the change or the grant expires.
+
+Qualify two independent submitters against two workers. Authorize both
+submitters, verify each can see only its own jobs, then revoke one and
+verify the other still works. Exercise expiry, repeated revocation and
+an unreachable worker during a batch update.
 
 Proposed operator workflow: preview the changes for a role, apply them,
 then check readiness. Run the same workflow again after an interruption

@@ -1,8 +1,10 @@
 //! Each request gets a fresh endpoint process. The launcher and both jobs live in this test's fixture.
 use serde_json::{json, Value};
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -53,6 +55,7 @@ fn endpoint(config: &Path, request: &Value, discard_response: bool) -> Option<Va
     let mut child = Command::new(binary())
         .arg("worker")
         .arg(config)
+        .env_remove("SSH_USER_AUTH")
         .stdin(Stdio::piped())
         .stdout(if discard_response {
             Stdio::null()
@@ -231,4 +234,74 @@ fn cli_refuses_unknown_route_before_smoke_dispatch() {
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown configured worker"), "{}", error);
+}
+
+#[test]
+fn an_accepted_execution_uses_its_lease_without_an_authenticated_session() {
+    let fixture = Fixture::new();
+    let launcher = fixture.write("build", "#!/bin/sh\nexit 0\n", 0o700);
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(account.status.success());
+    let account = String::from_utf8(account.stdout).unwrap();
+    let state = fixture.0.join("state");
+    let mut policy = json!({
+        "state_dir": state, "worker": "test-worker", "submitter": "test-owner",
+        "account": account.trim(), "launcher": launcher,
+    });
+    let config = fixture.write("worker.json", &policy.to_string(), 0o600);
+    rpc(
+        &config,
+        json!({"v":1,"op":"stage","id":FIRST,"topic":"test","reason":"test","input":"alpha\n"}),
+    );
+    policy.as_object_mut().unwrap().remove("submitter");
+    fs::write(&config, policy.to_string()).unwrap();
+    let check = endpoint(
+        &config,
+        &json!({"v":1,"op":"check","submitter":"test-owner"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(check["ok"], false, "{check}");
+    assert_eq!(
+        check["error"],
+        "SSH authentication information is unavailable"
+    );
+
+    let control = state.join("control").join(FIRST);
+    let receipt_path = control.join("receipt.json");
+    let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    receipt["state"] = json!("running");
+    receipt["launcher"] = json!(launcher);
+    fs::write(&receipt_path, receipt.to_string()).unwrap();
+    let lease = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(control.join("lease.lock"))
+        .unwrap();
+    let fd = lease.as_raw_fd();
+    let mut child = Command::new(binary());
+    child
+        .args(["execute"])
+        .arg(&config)
+        .arg(FIRST)
+        .env_clear()
+        .env("VOG_OFFLOAD_EXECUTION_LEASE", fd.to_string());
+    // Use the inherited open-file description that normally comes from launch.
+    unsafe {
+        assert_eq!(libc::flock(fd, libc::LOCK_EX), 0);
+        child.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let finished = child.output().unwrap();
+    assert!(finished.status.success(), "{finished:?}");
+    let receipt: Value = serde_json::from_slice(&fs::read(receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["state"], "completed");
+    assert_eq!(receipt["submitter"], "test-owner");
+    assert_eq!(receipt["exit_code"], 0);
+    assert_eq!(receipt["invocations"], 1);
 }

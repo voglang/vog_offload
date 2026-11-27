@@ -181,6 +181,16 @@ fi
 exec /usr/sbin/sshd "$@"
 "#,
         );
+        fixture.tool(
+            "mv",
+            r#"
+if [ "${INTERRUPT_BEFORE_ACCESS-}" = yes ] && [ "${*: -1}" = "$FIXTURE/install/.access.lock" ]; then
+    kill -TERM "$PPID"
+    exit 143
+fi
+exec /bin/mv "$@"
+"#,
+        );
 
         fixture
     }
@@ -207,20 +217,18 @@ exec /usr/sbin/sshd "$@"
         command
     }
 
-    fn run(&self, failure_flag: Option<&str>) -> Output {
+    fn configured_command(&self) -> Command {
         let mut command = self.command();
         command
-            .args([
-                "--name",
-                "FGX-test",
-                "--submitter",
-                "synthetic",
-                "--public-key",
-            ])
-            .arg(self.root.join("submitter.pub"))
-            .arg("--profile")
+            .args(["--name", "FGX-test", "--profile"])
             .arg(self.root.join("policy.json"))
-            .args(["--nono", "/usr/bin/true"])
+            .args(["--nono", "/usr/bin/true"]);
+        command
+    }
+
+    fn run(&self, failure_flag: Option<&str>) -> Output {
+        let mut command = self.configured_command();
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -242,25 +250,28 @@ impl Drop for WorkerFixture {
 #[test]
 fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     let fixture = WorkerFixture::new();
-    let public_key = fixture.root.join("submitter.pub");
     let profile = fixture.root.join("policy.json");
     let preview = run_in_terminal(
         fixture
             .command()
-            .args(["--name", "FGX-test", "--public-key"])
-            .arg(&public_key)
-            .args(["--nono", "/usr/bin/true", "--preview"]),
-        format!("synthetic\n{}\n", profile.display()).as_bytes(),
+            .args(["--name", "FGX-test", "--nono", "/usr/bin/true", "--preview"]),
+        format!("{}\n", profile.display()).as_bytes(),
     );
     assert!(preview.status.success(), "{preview:?}");
     let prompts = String::from_utf8_lossy(&preview.stderr);
-    assert_eq!(
-        prompts,
-        "Submitter name: Lifecycle profile (absolute path): "
-    );
+    assert!(prompts.contains("Lifecycle profile"), "{prompts}");
+    for field in [
+        "Worker name:",
+        "Submitter name:",
+        "public key",
+        "nono executable",
+    ] {
+        assert!(!prompts.contains(field), "{prompts}");
+    }
     let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("Worker FGX-test\n"), "{plan}");
     assert!(
-        plan.contains("Worker FGX-test with one SSH key bound to submitter synthetic"),
+        plan.contains("Administrator-managed submitter access"),
         "{plan}"
     );
     assert!(plan.contains("Preview only"), "{plan}");
@@ -268,28 +279,16 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
 
     let declined = run_in_terminal(
         &mut fixture.command(),
-        format!(
-            "FGX-test\nsynthetic\n{}\n{}\n/usr/bin/true\nn\n",
-            public_key.display(),
-            profile.display()
-        )
-        .as_bytes(),
+        format!("FGX-test\n{}\n/usr/bin/true\nn\n", profile.display()).as_bytes(),
     );
     assert!(declined.status.success(), "{declined:?}");
     let prompts = String::from_utf8_lossy(&declined.stderr);
-    for field in [
-        "Worker name:",
-        "Submitter name:",
-        "Submitter public key",
-        "Lifecycle profile",
-        "nono executable",
-    ] {
+    for field in ["Worker name:", "Lifecycle profile", "nono executable"] {
         assert!(prompts.contains(field), "{prompts}");
     }
+    assert!(!prompts.contains("Submitter name:") && !prompts.contains("public key"));
     let plan = String::from_utf8_lossy(&declined.stdout);
-    let summary = plan
-        .find("Worker FGX-test with one SSH key bound to submitter synthetic")
-        .unwrap();
+    let summary = plan.find("Worker FGX-test\n").unwrap();
     assert!(summary < plan.find("Apply this plan?").unwrap(), "{plan}");
     assert!(plan.contains("No changes applied."), "{plan}");
 
@@ -310,7 +309,7 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
 }
 
 #[test]
-fn worker_apply_resumes_after_interruption_and_publishes_the_key_last() {
+fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     // Skip before any fixture setup when root could modify the host.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("worker provisioning fixture requires an unprivileged test runner");
@@ -319,6 +318,7 @@ fn worker_apply_resumes_after_interruption_and_publishes_the_key_last() {
     let fixture = WorkerFixture::new();
     let identity = fixture.root.join("install/account-identity");
     let authorized_keys = fixture.root.join("install/authorized_keys");
+    let access_lock = fixture.root.join("install/.access.lock");
     let ssh_rule = fixture.root.join("ssh/sshd_config.d/000-vog-offload.conf");
 
     let interrupted = fixture.run(Some("INTERRUPT_BEFORE_USER"));
@@ -326,6 +326,7 @@ fn worker_apply_resumes_after_interruption_and_publishes_the_key_last() {
     let reserved_identity = fs::read(&identity).unwrap();
     assert!(fixture.root.join("account/group").is_file());
     assert!(!authorized_keys.exists());
+    assert!(!access_lock.exists());
     assert!(ssh_rule.is_file());
 
     let conflict = fixture.root.join("account/conflict");
@@ -341,19 +342,55 @@ fn worker_apply_resumes_after_interruption_and_publishes_the_key_last() {
     assert!(fixture.root.join("account/user").is_file());
     assert!(!authorized_keys.exists());
 
+    let pending = fixture.run(Some("INTERRUPT_BEFORE_ACCESS"));
+    assert_eq!(pending.status.code(), Some(143), "{pending:?}");
+    assert!(!access_lock.exists());
+    assert!(fs::read(&authorized_keys).unwrap().is_empty());
+    assert!(fixture.root.join("install/.access-initializing").is_file());
+
     let completed = fixture.run(None);
     assert!(completed.status.success(), "{completed:?}");
     let stdout = String::from_utf8_lossy(&completed.stdout);
     assert!(stdout.contains("Worker installation applied."), "{stdout}");
     assert!(stdout.contains("Add vogworker to the existing Remote Login access list"));
     assert_eq!(fs::read(identity).unwrap(), reserved_identity);
-    let key = fs::read_to_string(authorized_keys).unwrap();
-    assert!(key.starts_with("restrict,command=\""), "{key}");
-    assert!(key.contains(" ssh-ed25519 "), "{key}");
+    assert!(fs::read(&authorized_keys).unwrap().is_empty());
+    assert_eq!(
+        fs::metadata(&authorized_keys).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert_eq!(
+        fs::metadata(&access_lock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let rule = fs::read_to_string(ssh_rule).unwrap();
+    assert!(rule.contains("Match User vogworker\n"));
+    assert!(rule.contains("ExposeAuthInfo yes"));
+    assert!(rule.contains("SetEnv SSH_USER_AUTH= SSH_ORIGINAL_COMMAND="));
+    let key = fs::read_to_string(fixture.root.join("submitter.pub")).unwrap();
+    let mut key_fields = key.split_whitespace();
+    let ledger = format!(
+        "restrict {} {} synthetic\n",
+        key_fields.next().unwrap(),
+        key_fields.next().unwrap()
+    );
+    fs::write(&authorized_keys, &ledger).unwrap();
 
     let repeat = fixture.run(None);
     assert!(repeat.status.success(), "{repeat:?}");
     assert!(String::from_utf8_lossy(&repeat.stdout).contains("No changes applied."));
+    assert_eq!(fs::read_to_string(&authorized_keys).unwrap(), ledger);
+    assert!(!fixture.root.join("install/.access-initializing").exists());
+
+    let backup = fixture.root.join("ledger-backup");
+    fs::rename(&authorized_keys, &backup).unwrap();
+    let lost_ledger = fixture.run(None);
+    assert!(!lost_ledger.status.success(), "{lost_ledger:?}");
+    assert!(
+        String::from_utf8_lossy(&lost_ledger.stderr).contains("restore it from a trusted backup")
+    );
+    assert!(!authorized_keys.exists());
+    fs::rename(&backup, &authorized_keys).unwrap();
 
     let config = fixture.root.join("install/worker.json");
     fs::write(&config, "{}\n").unwrap();
@@ -361,4 +398,36 @@ fn worker_apply_resumes_after_interruption_and_publishes_the_key_last() {
     assert!(!drift.status.success(), "{drift:?}");
     assert!(String::from_utf8_lossy(&drift.stderr).contains("existing file differs"));
     assert_eq!(fs::read_to_string(config).unwrap(), "{}\n");
+}
+
+#[test]
+fn worker_refuses_unmanaged_access_files_and_legacy_installations() {
+    let fixture = WorkerFixture::new();
+    let install = fixture.root.join("install");
+    DirBuilder::new().mode(0o755).create(&install).unwrap();
+    let key = install.join("authorized_keys");
+    fs::write(&key, "# externally managed\n").unwrap();
+    fs::set_permissions(&key, Permissions::from_mode(0o644)).unwrap();
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(!preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stderr).contains("refusing to adopt unmanaged"));
+    assert_eq!(fs::read_to_string(&key).unwrap(), "# externally managed\n");
+
+    let config = install.join("worker.json");
+    fs::write(&config, "{\n  \"submitter\": \"legacy-owner\"\n}\n").unwrap();
+    fs::set_permissions(&config, Permissions::from_mode(0o644)).unwrap();
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(!preview.status.success(), "{preview:?}");
+    assert!(
+        String::from_utf8_lossy(&preview.stderr).contains("legacy single-submitter installation")
+    );
+    assert_eq!(fs::read_to_string(&key).unwrap(), "# externally managed\n");
 }
