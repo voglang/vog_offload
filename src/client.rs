@@ -970,11 +970,11 @@ fn provisioned_config(config_dir: &Path, host: Option<&str>) -> Result<(String, 
     let missing = || {
         match host {
         Some(name) => format!(
-            "no local pairing for worker {name}. Expected {}. Run voff pair worker --worker {name} or pass --config",
+            "no local pairing for worker {name}. Expected {}. Run voff submitter pair worker --worker {name} or pass --config",
             root.join(name).join("client.json").display()
         ),
         None => format!(
-            "no paired workers found in {}. Run voff pair worker or pass --config",
+            "no paired workers found in {}. Run voff submitter pair worker or pass --config",
             root.display()
         ),
     }
@@ -1128,10 +1128,10 @@ mod tests {
         let root = base.join("vog-offload");
         assert!(provisioned_config(&base, None)
             .unwrap_err()
-            .contains("voff pair worker"));
+            .contains("voff submitter pair worker"));
         assert!(provisioned_config(&base, Some("FGX"))
             .unwrap_err()
-            .contains("voff pair worker --worker FGX"));
+            .contains("voff submitter pair worker --worker FGX"));
 
         let first = root.join("FGX");
         DirBuilder::new()
@@ -1146,7 +1146,7 @@ mod tests {
         atomic_write(&first.join("client.json"), b"{}").unwrap();
         assert!(provisioned_config(&base, Some("unfinished"))
             .unwrap_err()
-            .contains("voff pair worker --worker unfinished"));
+            .contains("voff submitter pair worker --worker unfinished"));
         assert_eq!(
             provisioned_config(&base, None).unwrap(),
             ("FGX".into(), first.join("client.json"))

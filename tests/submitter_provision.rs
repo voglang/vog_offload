@@ -107,7 +107,7 @@ hostname() {
             .env("fixture_short_hostname", "fixture-short")
             .args(["--noprofile", "--norc", "-c"])
             .arg(script)
-            .arg("voff provision submitter");
+            .arg("voff submitter provision");
         command
     }
 
@@ -152,7 +152,7 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
         .output()
         .unwrap();
     assert!(!missing_identity.status.success(), "{missing_identity:?}");
-    assert!(String::from_utf8_lossy(&missing_identity.stderr).contains("voff provision submitter"));
+    assert!(String::from_utf8_lossy(&missing_identity.stderr).contains("voff submitter provision"));
     fixture.install_identity();
 
     let remote = fixture

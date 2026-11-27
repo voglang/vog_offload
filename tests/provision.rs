@@ -37,13 +37,13 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("voff smoke lifecycle"), "{help}");
     assert!(
-        help.contains("On the submitter\n  voff provision submitter"),
+        help.contains("On the submitter\n  voff submitter provision"),
         "{help}"
     );
-    assert!(help.contains("voff pair worker"), "{help}");
+    assert!(help.contains("voff submitter pair worker"), "{help}");
     assert!(!help.contains("voff route add"), "{help}");
     assert!(
-        help.contains("On the worker as administrator\n  voff provision worker"),
+        help.contains("On the worker as administrator\n  voff worker provision"),
         "{help}"
     );
     assert!(help.contains("To authorize or revoke remotely"), "{help}");
@@ -51,6 +51,43 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
         help.contains("Internal worker endpoint\n  voff worker WORKER.json"),
         "{help}"
     );
+}
+
+#[test]
+fn role_help_lists_subcommands_without_loading_worker_config() {
+    for flag in ["--help", "-h"] {
+        for (args, commands) in [
+            (
+                ["worker", flag].as_slice(),
+                [
+                    "voff worker provision",
+                    "voff worker authorize submitter",
+                    "voff worker revoke submitter",
+                    "--admin-host ALIAS",
+                ]
+                .as_slice(),
+            ),
+            (
+                ["submitter", flag].as_slice(),
+                ["voff submitter provision", "voff submitter pair worker"].as_slice(),
+            ),
+            (
+                ["submitter", "pair", flag].as_slice(),
+                ["voff submitter pair worker", "--worker NAME"].as_slice(),
+            ),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+            let help = String::from_utf8(output.stdout).unwrap();
+            for command in commands {
+                assert!(help.contains(command), "{args:?}: {help}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -64,7 +101,7 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
         env!("CARGO_BIN_EXE_vog-offload"),
     ] {
         let output = Command::new(binary)
-            .args(["provision", "worker", "--help"])
+            .args(["worker", "provision", "--help"])
             .env("BASH_ENV", &startup)
             .output()
             .unwrap();
@@ -82,7 +119,7 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
 #[test]
 fn rejects_an_unknown_worker_option() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-        .args(["provision", "worker", "--unsupported-option"])
+        .args(["worker", "provision", "--unsupported-option"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -94,7 +131,7 @@ fn rejects_an_unknown_worker_option() {
 #[test]
 fn submitter_and_pairing_help_describe_their_own_inputs() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-        .args(["provision", "submitter", "--help"])
+        .args(["submitter", "provision", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -104,7 +141,7 @@ fn submitter_and_pairing_help_describe_their_own_inputs() {
     assert!(!help.contains("--worker"), "{help}");
 
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-        .args(["pair", "worker", "--help"])
+        .args(["submitter", "pair", "worker", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -125,10 +162,13 @@ fn submitter_commands_ignore_shell_startup_files() {
 
     for (args, usage) in [
         (
-            ["provision", "submitter", "--help"],
-            "voff provision submitter",
+            ["submitter", "provision", "--help"].as_slice(),
+            "voff submitter provision",
         ),
-        (["pair", "worker", "--help"], "voff pair worker"),
+        (
+            ["submitter", "pair", "worker", "--help"].as_slice(),
+            "voff submitter pair worker",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_voff"))
             .args(args)
@@ -144,7 +184,7 @@ fn submitter_commands_ignore_shell_startup_files() {
 #[test]
 fn missing_worker_provision_values_report_flags_without_a_terminal() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-        .args(["provision", "worker", "--name", "synthetic", "--preview"])
+        .args(["worker", "provision", "--name", "synthetic", "--preview"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -159,8 +199,8 @@ fn missing_worker_provision_values_report_flags_without_a_terminal() {
 fn provisioning_a_submitter_rejects_pairing_flags() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args([
-            "provision",
             "submitter",
+            "provision",
             "--worker",
             "synthetic",
             "--preview",
@@ -168,21 +208,29 @@ fn provisioning_a_submitter_rejects_pairing_flags() {
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("voff pair worker --worker NAME"));
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("voff submitter pair worker --worker NAME"));
 }
 
 #[test]
-fn rejects_the_removed_route_add_command() {
+fn rejects_previous_provisioning_and_pairing_spellings() {
     for binary in [
         env!("CARGO_BIN_EXE_voff"),
         env!("CARGO_BIN_EXE_vog-offload"),
     ] {
-        let output = Command::new(binary)
-            .args(["route", "add", "--help"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("voff pair worker"));
+        for (old, current) in [
+            (["provision", "worker", "--help"], "voff worker provision"),
+            (
+                ["provision", "submitter", "--help"],
+                "voff submitter provision",
+            ),
+            (["pair", "worker", "--help"], "voff submitter pair worker"),
+            (["route", "add", "--help"], "voff submitter pair worker"),
+        ] {
+            let output = Command::new(binary).args(old).output().unwrap();
+            assert!(!output.status.success(), "{old:?}: {output:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains(current));
+        }
     }
 }
 
@@ -190,18 +238,55 @@ fn rejects_the_removed_route_add_command() {
 fn provision_rejects_role_specific_spellings_and_repeated_names() {
     for (role, flag) in [("submitter", "--submitter"), ("worker", "--worker")] {
         let old = Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["provision", role, flag, "synthetic", "--preview"])
+            .args([role, "provision", flag, "synthetic", "--preview"])
             .output()
             .unwrap();
         assert!(!old.status.success(), "{old:?}");
         assert!(String::from_utf8_lossy(&old.stderr).contains("use --name NAME"));
 
         let repeated = Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["provision", role, "--name", "first", "--name", "second"])
+            .args([role, "provision", "--name", "first", "--name", "second"])
             .output()
             .unwrap();
         assert!(!repeated.status.success(), "{repeated:?}");
         assert!(String::from_utf8_lossy(&repeated.stderr).contains("repeated --name"));
+    }
+}
+
+#[test]
+fn submitter_commands_reject_repeated_preview_and_missing_name_values() {
+    for (command, name_flag) in [
+        (["submitter", "provision"].as_slice(), "--name"),
+        (["submitter", "pair", "worker"].as_slice(), "--worker"),
+    ] {
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_voff"))
+                .args(command)
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let repeated = run(&["--preview", "--preview"]);
+        assert!(!repeated.status.success(), "{command:?}: {repeated:?}");
+        assert!(String::from_utf8_lossy(&repeated.stderr).contains("repeated --preview"));
+
+        for args in [
+            [name_flag].as_slice(),
+            [name_flag, ""].as_slice(),
+            [name_flag, "--preview"].as_slice(),
+        ] {
+            let missing = run(args);
+            assert!(
+                !missing.status.success(),
+                "{command:?} {args:?}: {missing:?}"
+            );
+            let error = String::from_utf8_lossy(&missing.stderr);
+            assert!(
+                error.contains(&format!("{name_flag} needs a value")),
+                "{error}"
+            );
+        }
     }
 }
 
@@ -213,7 +298,7 @@ fn previews_worker_provisioning_and_declines_apply_at_eof() {
     fs::write(&profile, "{}\n").unwrap();
     let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["provision", "worker", "--name", "synthetic", "--profile"])
+            .args(["worker", "provision", "--name", "synthetic", "--profile"])
             .arg(&profile)
             .args(["--nono", "/usr/bin/true"])
             .args(extra)

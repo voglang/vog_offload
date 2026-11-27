@@ -12,14 +12,14 @@ Run and inspect Vog development jobs on configured workers.
 Provision this machine as a submitter or worker. Pair a worker from the submitter.
 
 On the submitter
-  voff provision submitter [--name NAME] [--preview]
-  voff pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
+  voff submitter provision [--name NAME] [--preview]
+  voff submitter pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
   voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
 
 On the worker as administrator
-  voff provision worker [--name NAME] [OPTIONS] [--preview]
+  voff worker provision [--name NAME] [OPTIONS] [--preview]
   voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
   voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 
@@ -31,14 +31,28 @@ With one paired worker, status and jobs use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
 Use --name NAME for the role being provisioned. Provisioning and pairing
-prompt for omitted inputs in a terminal. Use --help after the role to see
-options and defaults.
+prompt for omitted inputs in a terminal. Use --help after a command to see
+its options and defaults.
 
 Internal worker endpoint
   voff worker WORKER.json
   Invoke from an administrator-configured restricted SSH entry point.
 
 The lifecycle smoke runs a fixed synthetic build on the configured worker.";
+
+const SUBMITTER_USAGE: &str = "\
+Run on the submitter as the regular user.
+  voff submitter provision --help
+  voff submitter pair worker --help";
+
+const WORKER_USAGE: &str = "\
+Run on the worker as administrator.
+  voff worker provision --help
+  voff worker authorize submitter --help
+  voff worker revoke submitter --help
+
+To authorize or revoke remotely, pass --admin-host ALIAS for each worker's
+administrative SSH account from an administrator's machine.";
 
 pub(crate) fn digest(bytes: &[u8]) -> Result<String, String> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -85,11 +99,29 @@ fn status_args(args: &[String]) -> (Option<&str>, &[String]) {
     }
 }
 
+fn is_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
 fn run(args: &[String], program: &str) -> Result<(), String> {
     match args {
         [] => println!("{USAGE}"),
-        [arg] if arg == "--help" || arg == "-h" => println!("{USAGE}"),
+        [arg] if is_help(arg) => println!("{USAGE}"),
         [arg] if arg == "--version" => println!("{program} {}", env!("CARGO_PKG_VERSION")),
+        [role] if role == "worker" => println!("{WORKER_USAGE}"),
+        [role] if role == "submitter" => println!("{SUBMITTER_USAGE}"),
+        [role, flag] if role == "worker" && is_help(flag) => println!("{WORKER_USAGE}"),
+        [role, flag] if role == "submitter" && is_help(flag) => println!("{SUBMITTER_USAGE}"),
+        [role, action] if role == "worker" && matches!(action.as_str(), "authorize" | "revoke") => {
+            return Err(WORKER_USAGE.into());
+        }
+        [role, action, flag]
+            if role == "worker"
+                && matches!(action.as_str(), "authorize" | "revoke")
+                && is_help(flag) =>
+        {
+            return access::admin(action, std::slice::from_ref(flag));
+        }
         [cmd, action, role, opts @ ..]
             if cmd == "worker"
                 && role == "submitter"
@@ -110,7 +142,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 args.resume,
             );
         }
-        [cmd, arg] if (cmd == "jobs" || cmd == "status") && (arg == "--help" || arg == "-h") => {
+        [cmd, arg] if (cmd == "jobs" || cmd == "status") && is_help(arg) => {
             println!("{USAGE}");
         }
         [cmd, opts @ ..] if cmd == "jobs" => {
@@ -129,20 +161,21 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
 
 fn dispatch(args: Vec<OsString>, program: &str) -> Result<(), String> {
     match args.as_slice() {
-        [cmd, role, opts @ ..] if cmd == "provision" && role == "worker" => {
+        [role, action, opts @ ..] if role == "worker" && action == "provision" => {
             return provision::worker(opts);
         }
-        [cmd, role, opts @ ..] if cmd == "provision" && role == "submitter" => {
+        [role, action, opts @ ..] if role == "submitter" && action == "provision" => {
             return provision::submitter(opts, false);
         }
-        [cmd, role, opts @ ..] if cmd == "pair" && role == "worker" => {
+        [role, action, target, opts @ ..]
+            if role == "submitter" && action == "pair" && target == "worker" =>
+        {
             return provision::submitter(opts, true);
         }
-        [cmd, flag]
-            if (cmd == "provision" || cmd == "pair") && (flag == "--help" || flag == "-h") =>
+        [role, action, flag]
+            if role == "submitter" && action == "pair" && (flag == "--help" || flag == "-h") =>
         {
-            println!("{USAGE}");
-            return Ok(());
+            return provision::submitter(std::slice::from_ref(flag), true);
         }
         _ => {}
     }

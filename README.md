@@ -28,11 +28,11 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 
 | Run on | Command | Purpose |
 | --- | --- | --- |
-| Worker, as administrator | `sudo voff provision worker` | Create or verify the local worker account, files and SSH endpoint. |
+| Worker, as administrator | `sudo voff worker provision` | Create or verify the local worker account, files and SSH endpoint. |
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
-| Submitter | `voff provision submitter` | Create or verify this machine’s submitter name and SSH key pair. |
-| Submitter | `voff pair worker` | Save a worker’s address and pin its SSH host key locally. |
+| Submitter | `voff submitter provision` | Create or verify this machine’s submitter name and SSH key pair. |
+| Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
 | Submitter | `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
@@ -113,12 +113,12 @@ For self-offload these are two accounts on the same Mac. Build with
 `./target/release/voff` for the commands below, or use an installed
 copy on your path.
 
-1. On each submitting machine, run `voff provision submitter`.
+1. On each submitting machine, run `voff submitter provision`.
    Press Return to accept the local hostname or supply `--name mac1`.
    The command prints the public key path. Give this public key and the
    submitter name to the worker administrator. Keep the private key on
    its machine.
-2. On each worker Mac, run `sudo voff provision worker`. Supply the worker
+2. On each worker Mac, run `sudo voff worker provision`. Supply the worker
    name, the approved lifecycle profile, and the nono executable. A new
    worker starts with an empty access list. Either role can be provisioned first.
 3. As an administrator on the worker, authorize each submitter separately:
@@ -130,7 +130,7 @@ copy on your path.
 
    To give a grant an expiry, supply `--expires YYYYMMDDHHMMSSZ` in UTC.
    Review the public key fingerprint in the plan before confirming.
-4. On each submitter run `voff pair worker`. Supply the worker name and
+4. On each submitter run `voff submitter pair worker`. Supply the worker name and
    address. For a remote worker, supply its independently verified
    Ed25519 host public key. A MagicDNS name and a loopback address use
    the same SSH protocol. Run `voff status --host NAME` with the paired

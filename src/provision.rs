@@ -16,7 +16,7 @@ fn shell(script: &str, command_name: &str) -> Command {
 
 pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
     let executable = env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
-    let mut command = shell(WORKER_SCRIPT, "voff provision worker");
+    let mut command = shell(WORKER_SCRIPT, "voff worker provision");
     // Read operator-supplied installation inputs as the account that invoked sudo.
     if unsafe { libc::geteuid() } == 0 {
         if let Ok(uid) = env::var("SUDO_UID") {
@@ -35,14 +35,14 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
 
 pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--route-only") {
-        return Err("use voff pair worker on the submitter".into());
+        return Err("use voff submitter pair worker on the submitter".into());
     }
     let mut command = shell(
         SUBMITTER_SCRIPT,
         if pairing {
-            "voff pair worker"
+            "voff submitter pair worker"
         } else {
-            "voff provision submitter"
+            "voff submitter provision"
         },
     );
     for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {

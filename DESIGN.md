@@ -228,6 +228,20 @@ existing account before using it. The isolation smoke checks the identity
 of the running controller and verifies that it cannot read a synthetic
 owner-private file. Run the per-job isolation checks under that account.
 
+A setup command starts with the role whose configuration it changes,
+then names the action and, where needed, its object. For example,
+`voff submitter pair worker` records the worker connection on the submitter.
+Worker administration runs locally by default. An explicit `--admin-host`
+selects a remote administrative SSH connection for authorization or
+revocation. Job commands such as `voff status` stay at the top level.
+
+Apply the same design principles to command arguments as to the commands.
+Give each setup action one spelling (VDP_PRI_OOW). Name its inputs so the
+operator can predict the effect (VDP_PRI_XPL). For example, the worker
+name identifies the pairing, the address locates its SSH endpoint, and
+the host key identifies that endpoint. When required input is missing,
+show the exact flag that supplies it (VDP_PRI_DX).
+
 Each provisioning role accepts flags and interactive answers in the
 same invocation. Use the supplied values and established defaults,
 then ask only for required values still missing. With no interactive
@@ -244,10 +258,9 @@ Each worker administrator decides which submitter keys that worker
 accepts. Authorizing a machine binds its public key and name at the
 selected workers. Other submitters can be offline or unknown to it.
 Workers use the authenticated identity for job receipts and ownership
-checks. Run `voff provision submitter` and `voff provision worker` on the
-machine taking each role. Run `voff pair worker` on the submitter to save
-the worker address and verified host public key. Pairing writes the local
-connection settings. The worker administrator grants access separately
+checks. Run `voff submitter provision` and `voff worker provision` on the
+machine taking each role. On the submitter, `voff submitter pair worker`
+saves the worker address and verified host public key. The worker administrator grants access separately
 with `voff worker authorize submitter`.
 
 Revocation removes one submitter’s ability to issue new worker requests

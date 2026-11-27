@@ -25,14 +25,14 @@ shift 2
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff provision worker [--name NAME] [--profile PATH] [--nono PATH] [--preview]
+Usage: voff worker provision [--name NAME] [--profile PATH] [--nono PATH] [--preview]
 
 Provision this Mac as a worker for the fixed lifecycle smoke. Supply the
 worker name and absolute paths to the lifecycle profile and nono executable.
 In a terminal, provisioning prompts for omitted required inputs.
 Use --preview to inspect the plan. Apply requires root and confirmation.
 Authorize submitters on this worker with voff worker authorize submitter.
-Run voff pair worker from each submitter to configure its connection.
+Run voff submitter pair worker from each submitter to configure its connection.
 HELP
     exit 0
 fi
@@ -624,6 +624,6 @@ else
     printf '%s\n' 'Review the host Remote Login access list before enabling access.'
 fi
 printf '%s\n' 'Authorize each submitter on this worker with sudo voff worker authorize submitter.'
-printf 'On each submitter, run voff pair worker --worker %q with the worker address and independently verified SSH host public key.\n' "$worker"
+printf 'On each submitter, run voff submitter pair worker --worker %q with the worker address and independently verified SSH host public key.\n' "$worker"
 printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
 printf '%s\n' 'Run the lifecycle and isolation checks before admitting jobs.'
