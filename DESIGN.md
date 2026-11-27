@@ -31,10 +31,10 @@ and operator alerts. It uses the same job lifecycle as an ordinary build.
 
 Version the wire protocol, field definitions, validation and synthetic
 fixtures with the implementation. Put each deployment's inventory, SSH
-aliases, allowed execution profiles, sandbox policy bindings, toolchain
+aliases, mode definitions, worker permission limits, toolchain
 locations and broker routes in externally managed configuration. The
-submitter owns its inventory; the worker administrator owns the execution
-policy. Job input cannot select an arbitrary policy file or credential.
+submitter owns its inventory and job profile overrides. The worker
+administrator controls access to host paths, toolchains and credentials.
 SSH keys and provider tokens stay with SSH and the credential broker.
 Submitters use the XDG configuration base for route settings, the state
 base for job history and resume records, and the data base for collected
@@ -138,38 +138,46 @@ other job continues and that the next job starts with a fresh workspace.
 Measure startup, build and cleanup times separately. Qualify brokered
 model access separately from the standard build profile.
 
-### Who chooses the job profile
+### Execution modes and profile overrides
 
-The submitter chooses the profile for each job. Omitting the choice
-requests the standard profile. A replay can name an alternate profile
-and include extra restrictions in its job definition, so each arm of a
-trial can declare its own controls. Normal worker provisioning should
-provide a qualified standard profile without asking the operator to
-locate a lifecycle policy file.
+A **mode** names a kind of job and supplies a predefined nono profile.
+A job defaults to the `standard` mode for builds and tests. A submitter
+can select a different mode, such as `llm` for brokered model access.
+Worker provisioning supplies a qualified standard profile. The operator
+can provision an ordinary worker without locating a policy file.
 
-The worker administrator defines the maximum permissions available to
-each submitter. Before accepting the job, the worker resolves its requested
-profile and restrictions against those permissions. If the worker cannot
-enforce the request, it rejects the job and identifies the unsupported
-profile or restriction. Record the requested profile, restrictions and
-effective policy revision in the receipt, including when the default
-was used. The lifecycle smoke exercises a known policy so its results
-remain comparable.
+For each job, the submitter can use the mode's profile as supplied or
+override it with a custom nono profile. The override applies only to that
+job. It can remove access or request permissions beyond the mode's
+defaults. A trial author can version the custom profile alongside the
+trial and submit its contents with the job. Host-specific bindings
+remain under worker administration.
 
-The current prototype implements only the fixed lifecycle smoke. Its
-required provisioning input `--profile PATH` supplies the smoke launcher's
-nono policy. Per-job selection belongs to the submission protocol.
+The worker administrator defines the maximum access permitted for each
+submitter and mode. Before accepting a job, the worker resolves the
+requested profile and checks its effective permissions against that
+limit. For example, a worker can accept a build profile that requests
+read access to an approved SDK and reject one that requests read access
+to another job's workspace. If the worker cannot establish or enforce
+the requested permissions, it rejects the job before execution and
+identifies the permission or profile setting that prevented acceptance.
+
+The receipt records the selected mode, the revision of its predefined
+profile, the digest of any submitted override, and the effective policy
+revision. These identify the policy used even if the mode's defaults
+change between runs. The lifecycle smoke uses a known profile so its
+results remain comparable.
+
+The current prototype runs a fixed lifecycle smoke. Its provisioning
+flag `--profile PATH` supplies the smoke launcher's nono policy. Mode
+selection and job profile overrides belong to the submission protocol.
 
 ### Experiment-specific controls
 
-A trial author should be able to request a named restriction such as
-`blind-review` when submitting a job. A worker administrator sets the
-maximum permissions for that execution mode. A trial can narrow them
-further without installing another worker or acquiring administrator
-access. The experiment can version its portable control definition with
-its protocol; host paths, broker routes and credentials stay external.
-The receipt identifies the requested control and the effective policy
-revision so two arms can be checked for equivalence.
+For a blind review, the submitter can select the `llm` mode and supply
+a versioned `blind-review` profile that restricts access to answers and
+external lookup. Each trial arm can then identify its controls from its
+job definition and check the effective policy recorded in the receipt.
 
 For a blind review, demonstrate that the configured model can answer an
 ordinary prompt and the agent can inspect the supplied fixture. Pair this
