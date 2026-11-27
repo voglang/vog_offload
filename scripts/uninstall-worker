@@ -293,32 +293,38 @@ check_install_contents() {
     done
 }
 
+require_empty() {
+    local contents
+    contents=$(ls -Ab "$1") || fail "cannot inspect contents of $1"
+    [ -z "$contents" ] || fail "unexpected content at $1"
+}
+
 check_data() {
-    local path
-    if ! exists "$data"; then return; fi
-    root_path "$data" directory 755
-    for path in "$data"/* "$data"/.[!.]* "$data"/..?*; do
+    local directory=$1 path
+    if ! exists "$directory"; then return; fi
+    root_path "$directory" directory 755
+    check_archive_device "$directory"
+    for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
         exists "$path" || continue
-        case "$path" in
-            "$home")
-                root_path "$home" directory 755
-                [ -z "$(ls -A "$home")" ] || fail "unexpected content at $home"
+        case "${path##*/}" in
+            home)
+                root_path "$path" directory 755
+                require_empty "$path"
                 ;;
-            "$state")
-                [ ! -L "$state" ] && [ -d "$state" ] || fail "expected worker directory at $state"
-                no_acl "$state"
-                case "$(stat -f '%u %g %Lp' "$state")" in
+            state)
+                [ ! -L "$path" ] && [ -d "$path" ] || fail "expected worker directory at $path"
+                no_acl "$path"
+                case "$(stat -f '%u %g %Lp' "$path")" in
                     "$uid $uid 700") ;;
                     '0 0 700')
-                        if [ "$EUID" -eq 0 ]; then
-                            [ -z "$(ls -A "$state")" ] || fail "unexpected content at $state"
-                        fi
+                        if [ "$EUID" -eq 0 ]; then require_empty "$path"; fi
                         ;;
-                    *) fail "unexpected ownership or permissions at $state" ;;
+                    *) fail "unexpected ownership or permissions at $path" ;;
                 esac
                 ;;
             *) fail "unexpected content at $path; review the existing worker data directory" ;;
         esac
+        check_archive_device "$path"
     done
 }
 
@@ -340,7 +346,7 @@ check_archive_device() {
 }
 
 inspect() {
-    local saved_account saved_uid saved_user_guid saved_group_guid saved_worker extra record
+    local saved_account saved_uid saved_user_guid saved_group_guid saved_worker extra record path
     absent=no resuming=no
     root_parents "$install_parent"
     root_parents "$data_parent"
@@ -365,7 +371,12 @@ inspect() {
             fail "uninstall is pending for $saved_worker. Run sudo voff worker uninstall --preview to inspect the private archive"
         fi
         saved_uid=$uid saved_user_guid=$user_guid saved_group_guid=$group_guid
-    elif ! exists "$install" && ! exists "$data" && ! exists "$rule"; then
+    elif ! exists "$install" && ! exists "$rule"; then
+        if exists "$data"; then
+            root_path "$data" directory 755
+            check_archive_device "$data"
+            require_empty "$data"
+        fi
         absent=yes
         return
     fi
@@ -386,17 +397,24 @@ inspect() {
     fi
 
     archive=$archive_root/$user_guid
+    archive_data=$archive/data
     if [ "$resuming" = yes ]; then
         root_path "$archive" directory 700
         check_archive_device "$archive"
+        check_data "$archive_data"
     elif [ "$EUID" -eq 0 ] && exists "$archive"; then
         root_path "$archive" directory 700
         check_archive_device "$archive"
-        [ -z "$(ls -A "$archive")" ] || fail "archive already contains files at $archive"
+        require_empty "$archive"
     fi
     check_account
     check_remote_login
-    check_data
+    check_data "$data"
+    for path in "$home" "$state"; do
+        if exists "$path" && exists "$archive_data/${path##*/}"; then
+            fail "both active and archived paths exist for $path"
+        fi
+    done
     if exists "$entry"; then
         render_entry | cmp -s - "$entry" || fail "unrecognized forced command at $entry"
     fi
@@ -406,7 +424,6 @@ inspect() {
     fi
     check_move "$entry" "$archive/ssh-entry" file 755
     check_move "$keys" "$archive/authorized_keys" file 644
-    check_move "$data" "$archive/data" directory 755
     check_move "$rule" "$archive/000-vog-offload.conf" file 644
     check_move "$install" "$archive/install" directory 755
 }
@@ -432,6 +449,7 @@ activity() {
         return
     fi
     control=$state/control
+    if ! exists "$state"; then control=$archive_data/state/control; fi
     if ! exists "$control"; then return; fi
     [ ! -L "$control" ] && [ -d "$control" ] &&
         [ "$(stat -f '%u %g %Lp' "$control")" = "$uid $uid 700" ] ||
@@ -464,7 +482,8 @@ refuse_busy() {
     if [ "$1" = quiesced ]; then
         printf '%s\n' 'The worker endpoint is disabled.' >&2
     fi
-    fail 'review worker job status and wait for the worker to be idle. If only macOS per-user services remain, reboot at a convenient time and rerun uninstall before a new worker login'
+    printf 'If jobs are idle and only macOS per-user services remain, verify the domain with sudo launchctl print user/%s before stopping it with sudo launchctl bootout user/%s.\n' "$uid" "$uid" >&2
+    fail 'review worker job status and wait for the worker to be idle before retrying uninstall'
 }
 
 print_plan() {
@@ -482,8 +501,14 @@ print_plan() {
     if [ "$member_name" = yes ] || [ "$member_guid" = yes ]; then
         printf '  Remove the worker membership from the local Remote Login access list (%s)\n' "$ssh_group"
     fi
+    if exists "$home"; then
+        printf '  Preserve the worker home by moving %s to %s/home\n' "$home" "$archive_data"
+    fi
+    if exists "$state"; then
+        printf '  Preserve job records and workspaces by moving %s to %s/state\n' "$state" "$archive_data"
+    fi
     if exists "$data"; then
-        printf '  Preserve job records and workspaces by moving %s to %s/data\n' "$data" "$archive"
+        printf '  Retain the worker data directory %s\n' "$data"
     fi
     if [ "$user_present" = yes ]; then
         printf '  Delete the matching local user %s (%s)\n' "$account" "$user_guid"
@@ -504,7 +529,8 @@ plan_fingerprint() {
     local path
     printf '%s\n' "$worker" "$account" "$uid" "$user_guid" "$group_guid" \
         "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$resuming"
-    for path in "$entry" "$keys" "$data" "$rule" "$install"; do
+    for path in "$entry" "$keys" "$data" "$home" "$state" "$archive_data" \
+        "$archive_data/home" "$archive_data/state" "$rule" "$install"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
     if exists "$keys"; then shasum -a 256 "$keys"; fi
@@ -607,7 +633,7 @@ archive_move() {
     if ! exists "$source"; then return; fi
     ! exists "$destination" || fail "archive destination already exists at $destination"
     check_archive_device "$source"
-    check_archive_device "$archive"
+    check_archive_device "${destination%/*}"
     mv -n "$source" "$destination" || fail "cannot move $source to $destination"
     ! exists "$source" || fail "could not move $source to $destination"
 }
@@ -637,7 +663,14 @@ check_remote_login
 
 busy=$(activity) || exit 1
 [ -z "$busy" ] || refuse_busy quiesced
-archive_move "$data" "$archive/data"
+if exists "$home" || exists "$state"; then
+    # The live container remains in /private/var/db. Retire its children
+    # separately so an interrupted move can be resumed from either location.
+    if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
+    root_path "$archive_data" directory 755
+    archive_move "$home" "$archive_data/home"
+    archive_move "$state" "$archive_data/state"
+fi
 if [ "$user_present" = yes ]; then
     dscl /Local/Default -delete "/Users/$account" || fail "cannot delete local user $account"
     check_account

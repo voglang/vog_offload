@@ -17,6 +17,7 @@ const AUTHORIZATIONS: &str = "# fixture grant ledger\nrestrict ssh-ed25519 fixtu
 struct Worker {
     root: PathBuf,
     script: String,
+    data_inode: u64,
 }
 
 impl Worker {
@@ -56,7 +57,6 @@ impl Worker {
         // The script's state and directory validation still runs against the fixture paths.
         assert!(script.contains("\"$EUID\""));
         script = script.replace("\"$EUID\"", "0");
-        let fixture = Self { root, script };
         for (path, mode) in [
             ("commands", 0o700),
             ("directory", 0o700),
@@ -67,14 +67,21 @@ impl Worker {
             ("db/data/home", 0o755),
             ("db/data/state", 0o700),
             ("db/data/state/control", 0o700),
+            ("db/data/state/workspaces", 0o700),
             ("ssh", 0o755),
             ("ssh/sshd_config.d", 0o755),
         ] {
             DirBuilder::new()
                 .mode(mode)
-                .create(fixture.root.join(path))
+                .create(root.join(path))
                 .unwrap();
         }
+        let data_inode = fs::metadata(root.join("db/data")).unwrap().ino();
+        let fixture = Self {
+            root,
+            script,
+            data_inode,
+        };
         DirBuilder::new().mode(0o700).create(fixture.job()).unwrap();
         fixture.file(
             fixture.job().join("receipt.json"),
@@ -82,6 +89,9 @@ impl Worker {
             0o600,
         );
         fixture.file(fixture.job().join("lease.lock"), b"", 0o600);
+        let workspace = fixture.root.join("db/data/state/workspaces").join(JOB);
+        DirBuilder::new().mode(0o700).create(&workspace).unwrap();
+        fixture.file(workspace.join("artifact"), b"fixture artifact\n", 0o600);
         fixture.file("library/install/.access.lock", b"", 0o600);
         fixture.file("library/install/vog-offload", b"#!/bin/sh\nexit 0\n", 0o755);
         fixture.file("library/install/authorized_keys", AUTHORIZATIONS, 0o644);
@@ -163,7 +173,8 @@ impl Worker {
 case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
-            "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*) ids='601 601' ;;
+            "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|\
+            "$FIXTURE/db/vog-offload-archive/"*/data/state|"$FIXTURE/db/vog-offload-archive/"*/data/state/*) ids='601 601' ;;
             *) ids='0 0' ;;
         esac
         case "$3" in
@@ -190,8 +201,12 @@ exec /bin/ls "$@"
             (
                 "pgrep",
                 r#"
-[[ "$*" = '-u 601' || "$*" = '-U 601' ]]
-[ "${ACTIVE_PROCESS-no}" = yes ]
+[[ "$*" = '-l -u 601' || "$*" = '-l -U 601' ]] || exit 96
+if [ "${ACTIVE_PROCESS-no}" = yes ]; then
+    printf '%s\n' '1234 fixture-process'
+else
+    exit 1
+fi
 "#,
             ),
             (
@@ -258,10 +273,18 @@ esac
             (
                 "mv",
                 r#"
-if [ "${INTERRUPT_ARCHIVE_DATA-no}" = yes ] && [ "${2-}" = "$FIXTURE/db/data" ]; then
-    kill -TERM "$PPID"
-    exit 143
-fi
+case "${2-}" in
+    "$FIXTURE/db/data")
+        printf '%s\n' 'mv: Operation not permitted' >&2
+        exit 1
+        ;;
+    "$FIXTURE/db/data/state")
+        if [ "${INTERRUPT_ARCHIVE_STATE-no}" = yes ]; then
+            kill -TERM "$PPID"
+            exit 143
+        fi
+        ;;
+esac
 exec /bin/mv "$@"
 "#,
             ),
@@ -297,6 +320,36 @@ exit 95
 
     fn archive(&self) -> PathBuf {
         self.root.join("db/vog-offload-archive").join(USER_GUID)
+    }
+
+    fn seed_interrupted_parent_rename(&self) {
+        let archive = self.archive();
+        for path in [archive.parent().unwrap(), &archive] {
+            DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        self.file(
+            "library/.vog-offload-retiring",
+            format!("voffworker 601 {USER_GUID} {GROUP_GUID} fixture-worker\n"),
+            0o644,
+        );
+        self.file("library/install/.provision.lock", b"1\n", 0o600);
+        for name in ["ssh-entry", "authorized_keys"] {
+            fs::rename(
+                self.root.join("library/install").join(name),
+                archive.join(name),
+            )
+            .unwrap();
+        }
+        self.file("directory/ssh-names", b"operator\n", 0o600);
+        self.file("directory/ssh-guids", format!("{PEER_GUID}\n"), 0o600);
+        self.file(
+            "directory/deletions",
+            format!(
+                "/Local/Default -delete /Groups/com.apple.access_ssh GroupMembership voffworker\n\
+                 /Local/Default -delete /Groups/com.apple.access_ssh GroupMembers {USER_GUID}\n"
+            ),
+            0o600,
+        );
     }
 
     fn run(&self, args: &[&str], input: &[u8], flag: Option<&str>) -> Output {
@@ -350,7 +403,6 @@ fn assert_archived(worker: &Worker) {
     for path in [
         "library/install",
         "library/.vog-offload-retiring",
-        "db/data",
         "ssh/sshd_config.d/000-vog-offload.conf",
         "directory/user",
         "directory/group",
@@ -358,6 +410,12 @@ fn assert_archived(worker: &Worker) {
     ] {
         assert!(!worker.root.join(path).exists(), "unexpected {path}");
     }
+    let data = worker.root.join("db/data");
+    let metadata = fs::symlink_metadata(&data).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.ino(), worker.data_inode);
+    assert_eq!(metadata.mode() & 0o777, 0o755);
+    assert!(fs::read_dir(data).unwrap().next().is_none());
     let archive = worker.archive();
     for path in [&archive, archive.parent().unwrap()] {
         assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o700);
@@ -367,6 +425,11 @@ fn assert_archived(worker: &Worker) {
     assert!(archive.join("install/worker.json").is_file());
     assert!(archive.join("install/vog-offload").is_file());
     assert!(!archive.join("install/.provision.lock").exists());
+    for path in ["data", "data/home"] {
+        let metadata = fs::symlink_metadata(archive.join(path)).unwrap();
+        assert!(metadata.is_dir(), "missing archived directory {path}");
+        assert_eq!(metadata.mode() & 0o777, 0o755);
+    }
     assert_eq!(
         fs::read_to_string(archive.join("authorized_keys")).unwrap(),
         AUTHORIZATIONS
@@ -380,6 +443,16 @@ fn assert_archived(worker: &Worker) {
         )
         .unwrap(),
         "fixture job state\n"
+    );
+    assert_eq!(
+        fs::read(
+            archive
+                .join("data/state/workspaces")
+                .join(JOB)
+                .join("artifact")
+        )
+        .unwrap(),
+        b"fixture artifact\n"
     );
     assert_eq!(
         fs::read_to_string(worker.root.join("directory/ssh-names")).unwrap(),
@@ -422,6 +495,18 @@ fn previews_declines_and_archives_current_and_legacy_workers() {
         ] {
             assert!(plan.contains(&expected), "{plan}");
         }
+        for child in ["home", "state"] {
+            let source = worker.root.join("db/data").join(child);
+            let destination = worker.archive().join("data").join(child);
+            assert!(
+                plan.contains(&format!(
+                    "moving {} to {}",
+                    source.display(),
+                    destination.display()
+                )),
+                "{plan}"
+            );
+        }
         assert!(!plan.contains("Apply this plan?"), "{plan}");
         assert_active(&worker);
         let declined = worker.run(&[], b"n\n", None);
@@ -447,7 +532,11 @@ fn refuses_live_processes_live_leases_and_mismatched_account_identity() {
     let worker = Worker::new("voffworker", None);
     let busy = worker.run(&[], b"yes\n", Some("ACTIVE_PROCESS"));
     assert!(!busy.status.success(), "{busy:?}");
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("processes are active"));
+    let error = String::from_utf8_lossy(&busy.stderr);
+    assert!(
+        error.contains("processes are active") && error.contains("1234 fixture-process"),
+        "{error}"
+    );
     assert_active(&worker);
 
     let lease = OpenOptions::new()
@@ -545,10 +634,18 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
 }
 
 #[test]
-fn resumes_after_endpoint_is_disabled_and_after_installation_is_archived() {
+fn resumes_a_previous_release_then_after_each_archive_interruption() {
     let worker = Worker::new("voffworker", None);
+    worker.seed_interrupted_parent_rename();
     let pending = worker.root.join("library/.vog-offload-retiring");
-    let interrupted = worker.run(&[], b"yes\n", Some("INTERRUPT_ARCHIVE_DATA"));
+    let preview = worker.run(&["--preview"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("Resume the pending uninstall"), "{plan}");
+    assert!(worker.root.join("db/data/home").is_dir());
+    assert!(!worker.archive().join("data").exists());
+
+    let interrupted = worker.run(&[], b"yes\n", Some("INTERRUPT_ARCHIVE_STATE"));
     assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
     assert!(pending.is_file());
     assert!(!worker.root.join("library/install/ssh-entry").exists());
@@ -559,14 +656,26 @@ fn resumes_after_endpoint_is_disabled_and_after_installation_is_archived() {
         .exists());
     assert!(worker.root.join("directory/user").is_file());
     assert!(worker.job().join("receipt.json").exists());
+    assert!(!worker.root.join("db/data/home").exists());
+    assert!(worker.archive().join("data/home").is_dir());
+    assert!(!worker.archive().join("data/state").exists());
     assert_eq!(
         fs::read_to_string(worker.archive().join("authorized_keys")).unwrap(),
         AUTHORIZATIONS
     );
 
-    let preview = worker.run(&["--preview"], b"", None);
-    assert!(preview.status.success(), "{preview:?}");
-    assert!(String::from_utf8_lossy(&preview.stdout).contains("Resume the pending uninstall"));
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(worker.job().join("lease.lock"))
+        .unwrap();
+    lease.lock().unwrap();
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("holds an execution lease"));
+    assert!(worker.job().join("receipt.json").is_file());
+    assert!(!worker.archive().join("data/state").exists());
+    drop(lease);
 
     let interrupted = worker.run(&[], b"yes\n", Some("INTERRUPT_CLEAR_JOURNAL"));
     assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
@@ -574,7 +683,80 @@ fn resumes_after_endpoint_is_disabled_and_after_installation_is_archived() {
     assert!(!worker.root.join("library/install").exists());
     assert!(worker.archive().join("install/worker.json").is_file());
 
+    let archived_lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            worker
+                .archive()
+                .join("data/state/control")
+                .join(JOB)
+                .join("lease.lock"),
+        )
+        .unwrap();
+    archived_lease.lock().unwrap();
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("holds an execution lease"));
+    assert!(pending.is_file());
+    drop(archived_lease);
+
     let resumed = worker.run(&[], b"yes\n", None);
     assert!(resumed.status.success(), "{resumed:?}");
     assert_archived(&worker);
+}
+
+#[test]
+fn refuses_unknown_data_without_changing_an_active_worker() {
+    let worker = Worker::new("voffworker", None);
+    let note = "db/data/.operator-note";
+    worker.file(note, b"leave this in place\n", 0o600);
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("unexpected content") && error.contains(note),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(worker.root.join(note)).unwrap(),
+        b"leave this in place\n"
+    );
+    assert_active(&worker);
+}
+
+#[test]
+fn refuses_unsafe_or_duplicate_archive_data_during_resume() {
+    let worker = Worker::new("voffworker", None);
+    worker.seed_interrupted_parent_rename();
+    let active_data = worker.root.join("db/data");
+    let archive_data = worker.archive().join("data");
+    std::os::unix::fs::symlink(&active_data, &archive_data).unwrap();
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("symbolic link at") && error.contains(archive_data.to_str().unwrap()),
+        "{error}"
+    );
+    assert_eq!(fs::read_link(&archive_data).unwrap(), active_data);
+    assert!(worker.job().join("receipt.json").is_file());
+    fs::remove_file(&archive_data).unwrap();
+
+    for path in [&archive_data, &archive_data.join("home")] {
+        DirBuilder::new().mode(0o755).create(path).unwrap();
+    }
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("both active and archived paths exist for")
+            && error.contains("db/data/home"),
+        "{error}"
+    );
+    assert!(active_data.join("home").is_dir());
+    assert!(archive_data.join("home").is_dir());
+    assert!(worker.job().join("receipt.json").is_file());
+    assert!(worker.root.join("directory/user").is_file());
+    assert!(worker.root.join("directory/group").is_file());
 }

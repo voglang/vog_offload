@@ -190,8 +190,9 @@ On the worker Mac, use the current CLI to inspect what will be removed:
 
 When ready, run `sudo ./target/release/voff worker uninstall` and review
 the plan before confirming. The command archives the worker installation,
-job data and authorization records in a private administrator-owned
-directory. It retires the dedicated local account and its SSH access.
+home, state and authorization records individually in a private
+administrator-owned directory, leaving the data directory empty. It retires
+the dedicated local account and its SSH access.
 The plan identifies the archive location. A Mac that also submits jobs
 keeps its submitter identity, routes and collected artifacts.
 
@@ -200,9 +201,11 @@ worker or `voff status --host NAME` from each paired submitter of a legacy
 worker. Let active jobs finish. Uninstall requires all processes with the
 worker's real or effective UID to exit and all live execution leases to clear.
 If it reports a busy account, use the UID shown in the plan with `pgrep -U UID`
-and `pgrep -u UID`. macOS can run per-user services even when the worker has
-no active jobs. Identify the service or session holding the account open and
-let it exit before rerunning uninstall.
+and `pgrep -u UID`. If only the per-user daemon remains, verify that the UID
+belongs to the dedicated worker account and that no jobs are active, then run
+`sudo launchctl bootout user/UID` with that UID. This stops services for that
+account. Rerun `sudo ./target/release/voff worker uninstall` to resume an
+interrupted uninstall.
 
 For a worker previously provisioned as `vogworker`, including the
 single-submitter prototype, use the uninstall plan above to archive its
