@@ -1,0 +1,34 @@
+#!/bin/sh
+# Called by an administrator-owned launcher with its pinned nono and profile.
+set -eu
+if [ "$#" -ne 3 ]; then
+    echo "usage: lifecycle-nono /absolute/nono /absolute/profile /absolute/workspace" >&2
+    exit 2
+fi
+for path do
+    case "$path" in
+        /*) ;;
+        *) echo "absolute paths required" >&2; exit 2 ;;
+    esac
+done
+nono=$1
+profile=$2
+workspace=$3
+cd "$workspace"
+exec "$nono" wrap --silent --no-diagnostics --profile "$profile" \
+    --workdir "$workspace" --allow "$workspace" --block-net -- /bin/sh -ec '
+        export LC_ALL=C TMPDIR="$PWD"
+        if [ "$(/bin/cat input.txt)" = beta ]; then
+            remaining=120
+            while [ ! -f release-beta ]; do
+                [ "$remaining" -gt 0 ] || exit 75
+                /bin/sleep 1
+                remaining=$((remaining - 1))
+            done
+        fi
+        /bin/cat > lifecycle.mk <<makefile
+artifact.txt: input.txt
+	/usr/bin/tr a-z A-Z < input.txt > artifact.txt
+makefile
+        /usr/bin/make -f lifecycle.mk artifact.txt
+    '

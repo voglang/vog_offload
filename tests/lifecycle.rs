@@ -1,0 +1,234 @@
+//! Each request gets a fresh endpoint process. The launcher and both jobs live in this test's fixture.
+use serde_json::{json, Value};
+use std::fs::{self, DirBuilder};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TOKEN: &str = "11111111111111111111111111111111";
+const ALPHA_SHA: &str = "1921b918b15842c7fdb115078e610263fac85f159c1d8e0ecec3d89a0faa4005";
+const BETA_SHA: &str = "a0d89cbe67e84a23d7de399463e2e9a6fb702a6c8acaab0dcdf36b32c2656d82";
+
+fn binary() -> PathBuf {
+    // A relocatable test binary can run alongside the prebuilt controller on a worker without Cargo.
+    std::env::var_os("VOG_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_vog-offload")))
+}
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vog-lifecycle-{}-{stamp}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, content: &str, mode: u32) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn endpoint(config: &Path, request: &Value, discard_response: bool) -> Option<Value> {
+    let mut child = Command::new(binary())
+        .arg("worker")
+        .arg(config)
+        .stdin(Stdio::piped())
+        .stdout(if discard_response {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    if discard_response {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return None;
+    }
+    Some(serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid worker reply: {e}; status {}, stderr {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }))
+}
+
+fn rpc(config: &Path, request: Value) -> Value {
+    let reply = endpoint(config, &request, false).unwrap();
+    assert_eq!(reply["ok"], true, "{request}: {reply}");
+    reply["result"].clone()
+}
+
+fn wait_exit(config: &Path, id: &str) -> Value {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = rpc(config, json!({"v":1,"op":"status","id":id}));
+        if status["state"] == "completed" {
+            assert_eq!(status["exit_code"], 0, "{status}");
+            assert_eq!(status["invocations"], 1, "{status}");
+            return status;
+        }
+        assert!(Instant::now() < end, "job failed to complete: {status}");
+        sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn duplicate_dispatch_and_collection_across_endpoint_restarts() {
+    let fixture = Fixture::new();
+    let launcher = fixture.write(
+        "build",
+        r#"#!/bin/sh
+set -eu
+cd "$1"
+export TMPDIR="$PWD" LC_ALL=C
+marker=${0%/*}
+/bin/cat input.txt >> "$marker/observed-invocations"
+printf 'invoked\n' >> invocation.log
+test "$(/usr/bin/wc -l < invocation.log)" -eq 1
+case "$(/bin/cat input.txt)" in
+  beta)
+    /usr/bin/touch "$marker/beta-started"
+    n=0
+    while [ ! -e "release-beta" ]; do
+      [ "$n" -lt 100 ] || exit 9
+      /bin/sleep 0.1
+      n=$((n + 1))
+    done
+    ;;
+esac
+/bin/cat > lifecycle.mk <<'MAKE'
+artifact.txt: input.txt
+	/usr/bin/tr '[:lower:]' '[:upper:]' < input.txt > artifact.txt
+MAKE
+/usr/bin/make -f lifecycle.mk artifact.txt
+printf 'worker-only edit\n' > input.txt
+"#,
+        0o700,
+    );
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(account.status.success());
+    let account = String::from_utf8(account.stdout).unwrap();
+    let config = fixture.write(
+        "worker.json",
+        &json!({"state_dir":fixture.0.join("state"),
+        "worker":"test-worker","submitter":"test-owner","account":account.trim(),
+        "launcher":launcher})
+        .to_string(),
+        0o600,
+    );
+    let check = rpc(&config, json!({"v":1,"op":"check"}));
+    assert_eq!(check["worker"], "test-worker");
+    let original = fixture.write("submitter-input.txt", "alpha\n", 0o600);
+    let submitted = fs::read_to_string(&original).unwrap();
+    for (id, text, reason) in [
+        (FIRST, submitted.as_str(), "alpha build"),
+        (SECOND, "beta\n", "beta build"),
+    ] {
+        rpc(
+            &config,
+            json!({"v":1,"op":"stage","id":id,"topic":"test", "reason":reason,
+            "requested_by":"fixture","input":text}),
+        );
+    }
+    let launch = |id| json!({"v":1,"op":"launch","id":id,"target":"artifact","token":TOKEN});
+    rpc(&config, launch(SECOND));
+    let end = Instant::now() + Duration::from_secs(10);
+    while !fixture.0.join("beta-started").is_file() {
+        assert!(Instant::now() < end, "sibling launcher did not start");
+        sleep(Duration::from_millis(20));
+    }
+    let release = json!({"v":1,"op":"release","id":SECOND,"primary":FIRST});
+    let premature = endpoint(&config, &release, false).unwrap();
+    assert_eq!(premature["ok"], false, "{premature}");
+    endpoint(&config, &launch(FIRST), true);
+    rpc(&config, launch(FIRST));
+    let mut changed = launch(FIRST);
+    changed["target"] = json!("changed");
+    let conflict = endpoint(&config, &changed, false).unwrap();
+    assert_eq!(conflict["code"], "conflict", "{conflict}");
+    wait_exit(&config, FIRST);
+    let collection = json!({"v":1,"op":"collect","id":FIRST});
+    endpoint(&config, &collection, true);
+    let retained = rpc(&config, collection);
+    assert_eq!(retained["artifact"], "ALPHA\n");
+    assert_eq!(retained["digest"], ALPHA_SHA);
+    assert_eq!(retained["invocations"], 1);
+    rpc(
+        &config,
+        json!({"v":1,"op":"clean","id":FIRST,"digest":ALPHA_SHA}),
+    );
+    let receipt = rpc(&config, json!({"v":1,"op":"status","id":FIRST}));
+    assert_eq!(receipt["state"], "cleaned");
+    assert_eq!(receipt["submitter"], "test-owner");
+    assert_eq!(receipt["requested_by"], "fixture");
+    assert_eq!(receipt["topic"], "test");
+    assert_eq!(receipt["reason"], "alpha build");
+    assert_eq!(receipt["exit_code"], 0);
+    assert_eq!(receipt["invocations"], 1);
+    let sibling = rpc(&config, json!({"v":1,"op":"status","id":SECOND}));
+    assert_eq!(sibling["state"], "running");
+    rpc(&config, release.clone());
+    wait_exit(&config, SECOND);
+    rpc(&config, release);
+    let retained = rpc(&config, json!({"v":1,"op":"collect","id":SECOND}));
+    assert_eq!(retained["artifact"], "BETA\n");
+    assert_eq!(retained["digest"], BETA_SHA);
+    assert_eq!(fs::read(&original).unwrap(), b"alpha\n");
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("observed-invocations")).unwrap(),
+        "beta\nalpha\n"
+    );
+    rpc(
+        &config,
+        json!({"v":1,"op":"clean","id":SECOND,"digest":BETA_SHA}),
+    );
+}
+
+#[test]
+fn cli_refuses_unknown_route_before_smoke_dispatch() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "client.json",
+        &json!({"state_dir":fixture.0.join("state"),
+        "hosts":{"fixture":{"ssh_alias":"test-alias","worker":"test-worker","account":"fixture"}}})
+        .to_string(),
+        0o600,
+    );
+    let result = Command::new(binary())
+        .args(["smoke", "lifecycle", "--host", "absent", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("unknown configured worker"), "{}", error);
+}

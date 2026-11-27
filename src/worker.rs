@@ -1,0 +1,975 @@
+use serde_json::{json, Value};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const REQUEST_LIMIT: u64 = 8192;
+const ARTIFACT_LIMIT: u64 = 4096;
+const LOG_LIMIT: u64 = 16384;
+const LEASE_ENV: &str = "VOG_OFFLOAD_EXECUTION_LEASE";
+
+struct Config {
+    path: PathBuf,
+    root: PathBuf,
+    worker: String,
+    submitter: String,
+    account: String,
+    launcher: PathBuf,
+}
+
+fn err(error: io::Error) -> String {
+    error.to_string()
+}
+
+fn millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|time| time.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or_default()
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, String> {
+    value[name]
+        .as_str()
+        .ok_or_else(|| format!("missing or invalid {name}"))
+}
+
+fn display<'a>(value: &'a Value, name: &str, limit: usize) -> Result<&'a str, String> {
+    let text = field(value, name)?;
+    if text.trim().is_empty() || text.len() > limit || text.chars().any(char::is_control) {
+        return Err(format!("invalid {name}"));
+    }
+    Ok(text)
+}
+
+fn hex(text: &str, length: usize) -> bool {
+    text.len() == length
+        && text
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn job_id(value: &Value) -> Result<&str, String> {
+    let id = field(value, "id")?;
+    if hex(id, 32) {
+        Ok(id)
+    } else {
+        Err("invalid job id".into())
+    }
+}
+
+fn effective_uid() -> u32 {
+    // getuid-like calls have no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn account() -> Result<String, String> {
+    let result = Command::new("/usr/bin/id")
+        .args(["-un"])
+        .env_clear()
+        .output()
+        .map_err(err)?;
+    if !result.status.success() {
+        return Err("cannot establish execution account".into());
+    }
+    let name = String::from_utf8(result.stdout).map_err(|_| "invalid effective account")?;
+    Ok(name.trim_end_matches('\n').to_owned())
+}
+
+fn private_dir(path: &Path, create: bool) -> Result<(), String> {
+    if create {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(path) {
+            Ok(()) => sync_dir(path.parent().ok_or("directory has no parent")?)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err(e)),
+        }
+    }
+    let metadata = fs::symlink_metadata(path).map_err(err)?;
+    if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(format!("unsafe private directory: {}", path.display()));
+    }
+    Ok(())
+}
+
+impl Config {
+    fn load(path: &Path) -> Result<Self, String> {
+        let path = path.canonicalize().map_err(err)?;
+        let policy = fs::metadata(&path).map_err(err)?;
+        if !policy.is_file() || policy.mode() & 0o022 != 0 {
+            return Err(
+                "worker config must be a regular file without shared write permission".into(),
+            );
+        }
+        if effective_uid() == 0 {
+            return Err("worker controller requires an unprivileged account".into());
+        }
+        let raw: Value = serde_json::from_reader(File::open(&path).map_err(err)?)
+            .map_err(|e| format!("invalid worker config: {e}"))?;
+        let root = PathBuf::from(field(&raw, "state_dir")?);
+        let launcher = PathBuf::from(field(&raw, "launcher")?);
+        if !root.is_absolute() || !launcher.is_absolute() {
+            return Err("worker state_dir and launcher must be absolute".into());
+        }
+        let expected = display(&raw, "account", 120)?;
+        if account()? != expected {
+            return Err("effective account does not match worker config".into());
+        }
+        // The operator supplies the state parent and the trusted launcher out of band.
+        let parent = root.parent().ok_or("invalid worker state directory")?;
+        if root.file_name().is_none() || parent.canonicalize().map_err(err)? != parent {
+            return Err("worker state_dir parent must be canonical".into());
+        }
+        private_dir(&root, true)?;
+        if root.canonicalize().map_err(err)? != root {
+            return Err("worker state_dir must be canonical".into());
+        }
+        let launcher = launcher.canonicalize().map_err(err)?;
+        let metadata = fs::metadata(&launcher).map_err(err)?;
+        if !metadata.is_file()
+            || metadata.permissions().mode() & 0o111 == 0
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(
+                "configured launcher must be executable without shared write permission".into(),
+            );
+        }
+        private_dir(&root.join("control"), true)?;
+        private_dir(&root.join("workspaces"), true)?;
+        Ok(Self {
+            path,
+            root,
+            worker: display(&raw, "worker", 120)?.to_owned(),
+            submitter: display(&raw, "submitter", 120)?.to_owned(),
+            account: expected.to_owned(),
+            launcher,
+        })
+    }
+
+    fn control(&self, id: &str) -> PathBuf {
+        self.root.join("control").join(id)
+    }
+    fn workspace(&self, id: &str) -> PathBuf {
+        self.root.join("workspaces").join(id)
+    }
+}
+
+fn controlled_file(path: &Path, create: bool) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(err)?;
+    let info = file.metadata().map_err(err)?;
+    if !info.is_file() || info.uid() != effective_uid() || info.mode() & 0o077 != 0 {
+        return Err("unsafe control file".into());
+    }
+    Ok(file)
+}
+
+fn lock(file: &File, nonblocking: bool) -> io::Result<()> {
+    let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
+    loop {
+        // The descriptor stays open for the duration of this operation.
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn registry(config: &Config) -> Result<File, String> {
+    let file = controlled_file(&config.root.join("registry.lock"), true)?;
+    lock(&file, false).map_err(err)?;
+    Ok(file)
+}
+
+fn sync_dir(path: &Path) -> Result<(), String> {
+    File::open(path).and_then(|dir| dir.sync_all()).map_err(err)
+}
+
+fn publish(control: &Path, receipt: &Value) -> Result<(), String> {
+    let temporary = control.join("receipt.new");
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)
+        .map_err(err)?;
+    serde_json::to_writer(&mut out, receipt).map_err(|e| e.to_string())?;
+    out.sync_all().map_err(err)?;
+    fs::rename(temporary, control.join("receipt.json")).map_err(err)?;
+    sync_dir(control)
+}
+
+fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
+    let control = config.control(id);
+    private_dir(&control, false)?;
+    let file = controlled_file(&control.join("receipt.json"), false)?;
+    let value: Value =
+        serde_json::from_reader(file).map_err(|e| format!("invalid receipt: {e}"))?;
+    if value["id"] != id
+        || value["worker"] != config.worker
+        || value["submitter"] != config.submitter
+        || value["account"] != config.account
+    {
+        return Err("job is unavailable to this submitter and worker".into());
+    }
+    Ok(value)
+}
+
+fn result(receipt: &Value) -> Value {
+    let mut visible = receipt.clone();
+    let fields = visible
+        .as_object_mut()
+        .expect("worker receipts are objects");
+    for private in ["input", "token", "target", "claimed", "launcher"] {
+        fields.remove(private);
+    }
+    visible
+}
+
+fn uncertain(control: &Path, receipt: &mut Value, why: &str) -> Result<(), String> {
+    receipt["state"] = json!("uncertain");
+    receipt["diagnostic"] = json!(why);
+    publish(control, receipt)
+}
+
+fn observe(config: &Config, id: &str) -> Result<Value, String> {
+    let mut value = read_receipt(config, id)?;
+    if value["state"] == "running" {
+        let control = config.control(id);
+        let lease = controlled_file(&control.join("lease.lock"), false)?;
+        match lock(&lease, true) {
+            Ok(()) => uncertain(
+                &control,
+                &mut value,
+                "accepted execution has no live controller lease",
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(err(e)),
+        }
+    }
+    Ok(value)
+}
+
+fn remove_workspace(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            private_dir(path, false)?;
+            fs::remove_dir_all(path).map_err(err)?;
+            sync_dir(path.parent().ok_or("workspace has no parent")?)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err(e)),
+    }
+}
+
+fn stage(config: &Config, id: &str, request: &Value) -> Result<Value, String> {
+    let topic = display(request, "topic", 120)?;
+    let reason = display(request, "reason", 480)?;
+    let requested = if request.get("requested_by").is_some() {
+        Some(display(request, "requested_by", 120)?)
+    } else {
+        None
+    };
+    let input = field(request, "input")?;
+    if !matches!(input, "alpha\n" | "beta\n") {
+        return Err("input must be an approved synthetic fixture".into());
+    }
+    let control = config.control(id);
+    private_dir(&control, true)?;
+    match fs::symlink_metadata(control.join("receipt.json")) {
+        Ok(_) => {
+            let existing = observe(config, id)?;
+            if existing["topic"] == topic
+                && existing["reason"] == reason
+                && existing["requested_by"] == json!(requested)
+                && existing["input"] == input
+            {
+                return Ok(result(&existing));
+            }
+            return Err("conflict: staged input or attribution changed".into());
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(e)),
+    }
+    let workspace = config.workspace(id);
+    // A pre-receipt interruption cannot have accepted an execution.
+    remove_workspace(&workspace)?;
+    private_dir(&workspace, true)?;
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(workspace.join("input.txt"))
+        .map_err(err)?;
+    staged
+        .write_all(input.as_bytes())
+        .and_then(|()| staged.sync_all())
+        .map_err(err)?;
+    sync_dir(&workspace)?;
+    sync_dir(&config.root.join("workspaces"))?;
+    let value = json!({
+        "id": id, "worker": config.worker, "submitter": config.submitter, "account": config.account,
+        "topic": topic, "reason": reason, "requested_by": requested, "input": input,
+        "state": "staged", "staged_ms": millis(), "exit_code": null, "invocations": 0
+    });
+    publish(&control, &value)?;
+    sync_dir(&config.root.join("control"))?;
+    Ok(result(&value))
+}
+
+fn launch(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Result<Value, String> {
+    let token = field(request, "token")?;
+    let target = field(request, "target")?;
+    if !hex(token, 32) {
+        return Err("invalid launch token".into());
+    }
+    if receipt["state"] != "staged" {
+        if receipt["token"] != token || receipt["target"] != target {
+            return Err("conflict: launch token or target changed".into());
+        }
+        return Ok(result(&receipt));
+    }
+    if target != "artifact" {
+        return Err("only the fixed artifact target is available".into());
+    }
+    let control = config.control(id);
+    let lease = controlled_file(&control.join("lease.lock"), true)?;
+    lock(&lease, true).map_err(err)?;
+    let fd = lease.as_raw_fd();
+    let binary = std::env::current_exe().map_err(err)?;
+    receipt["state"] = json!("running");
+    receipt["token"] = json!(token);
+    receipt["target"] = json!(target);
+    receipt["launcher"] = json!(config.launcher);
+    receipt["accepted_ms"] = json!(millis());
+    publish(&control, &receipt)?;
+
+    let mut child = Command::new(binary);
+    child
+        .arg("execute")
+        .arg(&config.path)
+        .arg(id)
+        .env_clear()
+        .env(LEASE_ENV, fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Only async-signal-safe syscalls are used between fork and exec. The
+    // inherited open-file description keeps the lease held across disconnect.
+    unsafe {
+        child.pre_exec(move || {
+            if libc::setsid() < 0 || libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if child.spawn().is_err() {
+        uncertain(
+            &control,
+            &mut receipt,
+            "could not start detached controller",
+        )?;
+    }
+    Ok(result(&receipt))
+}
+
+fn inherited_lease(config: &Config, id: &str) -> Result<File, String> {
+    let fd: RawFd = std::env::var(LEASE_ENV)
+        .map_err(|_| "missing execution lease")?
+        .parse()
+        .map_err(|_| "invalid execution lease")?;
+    if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err("invalid execution lease descriptor".into());
+    }
+    // The internal child inherits ownership of this open descriptor.
+    let lease = unsafe { File::from_raw_fd(fd) };
+    let expected = controlled_file(&config.control(id).join("lease.lock"), false)?;
+    let (received, expected) = (
+        lease.metadata().map_err(err)?,
+        expected.metadata().map_err(err)?,
+    );
+    if received.dev() != expected.dev() || received.ino() != expected.ino() {
+        return Err("execution lease belongs to a different job".into());
+    }
+    lock(&lease, true).map_err(err)?;
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(err(io::Error::last_os_error()));
+    }
+    Ok(lease)
+}
+
+fn output_log(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(err)
+}
+
+fn capture(mut input: impl Read, mut log: File) -> io::Result<u64> {
+    let mut buffer = [0u8; 4096];
+    let mut total: u64 = 0;
+    let mut write_error = None;
+    loop {
+        let length = input.read(&mut buffer)?;
+        if length == 0 {
+            break;
+        }
+        let retain = length.min(LOG_LIMIT.saturating_sub(total) as usize);
+        if retain != 0 && write_error.is_none() {
+            if let Err(error) = log.write_all(&buffer[..retain]) {
+                write_error = Some(error);
+            }
+        }
+        total = total.saturating_add(length as u64);
+    }
+    if let Some(error) = write_error {
+        return Err(error);
+    }
+    log.sync_all()?;
+    Ok(total)
+}
+
+fn mark_invocation(control: &Path) -> Result<usize, String> {
+    let path = control.join("invocations.log");
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(err)?;
+    let mut file = file;
+    file.write_all(b"launcher started\n")
+        .and_then(|()| file.sync_all())
+        .map_err(err)?;
+    sync_dir(control)?;
+    let mut log = String::new();
+    controlled_file(&path, false)?
+        .take(LOG_LIMIT)
+        .read_to_string(&mut log)
+        .map_err(err)?;
+    Ok(log.lines().count())
+}
+
+pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
+    if !hex(id, 32) {
+        return Err("invalid job id".into());
+    }
+    let config = Config::load(config_path)?;
+    let _lease = inherited_lease(&config, id)?;
+    let control = config.control(id);
+    let workspace = config.workspace(id);
+    private_dir(&workspace, false)?;
+    let mut receipt;
+    {
+        let _registry = registry(&config)?;
+        receipt = read_receipt(&config, id)?;
+        if receipt["state"] != "running" || receipt["claimed"] == true {
+            return Err("execution already claimed or unavailable".into());
+        }
+        if receipt["launcher"] != json!(config.launcher) {
+            return uncertain(
+                &control,
+                &mut receipt,
+                "configured launcher changed after launch",
+            );
+        }
+        receipt["claimed"] = json!(true);
+        receipt["claimed_ms"] = json!(millis());
+        publish(&control, &receipt)?;
+    }
+    let stdout_log = output_log(&control.join("stdout.log"))?;
+    let stderr_log = output_log(&control.join("stderr.log"))?;
+    let launched = Command::new(&config.launcher)
+        .arg(&workspace)
+        .current_dir(&workspace)
+        .env_clear()
+        .env("TMPDIR", &workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut launcher = match launched {
+        Ok(child) => child,
+        Err(_) => {
+            let _registry = registry(&config)?;
+            return uncertain(
+                &control,
+                &mut receipt,
+                "could not execute the configured launcher",
+            );
+        }
+    };
+    let started = millis();
+    let invocations = mark_invocation(&control);
+    let stdout = launcher
+        .stdout
+        .take()
+        .ok_or("missing launcher stdout pipe")?;
+    let stderr = launcher
+        .stderr
+        .take()
+        .ok_or("missing launcher stderr pipe")?;
+    let stdout = std::thread::spawn(move || capture(stdout, stdout_log));
+    let stderr = std::thread::spawn(move || capture(stderr, stderr_log));
+    {
+        let _registry = registry(&config)?;
+        receipt["started_ms"] = json!(started);
+        receipt["invocations"] = json!(invocations.as_ref().ok());
+        publish(&control, &receipt)?;
+    }
+    let native = launcher.wait();
+    let finished = millis();
+    let counts = [
+        stdout.join().ok().and_then(Result::ok),
+        stderr.join().ok().and_then(Result::ok),
+    ];
+    let _registry = registry(&config)?;
+    receipt = read_receipt(&config, id)?;
+    match native {
+        Ok(status) => {
+            receipt["state"] = json!("completed");
+            receipt["finished_ms"] = json!(finished);
+            receipt["invocations"] = json!(invocations.ok());
+            receipt["exit_code"] = json!(status.code());
+            receipt["signal"] = json!(status.signal());
+            receipt["stdout_bytes"] = json!(counts[0]);
+            receipt["stderr_bytes"] = json!(counts[1]);
+            if counts.iter().any(Option::is_none) || receipt["invocations"].is_null() {
+                receipt["diagnostic"] = json!("private execution evidence is incomplete");
+            }
+            publish(&control, &receipt)
+        }
+        Err(_) => uncertain(&control, &mut receipt, "could not establish launcher exit"),
+    }
+}
+
+fn artifact(config: &Config, id: &str) -> Result<(String, String), String> {
+    let workspace = config.workspace(id);
+    private_dir(&workspace, false)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(workspace.join("artifact.txt"))
+        .map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() || meta.len() > ARTIFACT_LIMIT || meta.nlink() != 1 {
+        return Err("artifact must be a bounded regular file".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(ARTIFACT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > ARTIFACT_LIMIT {
+        return Err("artifact exceeds collection limit".into());
+    }
+    let checksum = crate::digest(&bytes)?;
+    let content = String::from_utf8(bytes).map_err(|_| "artifact must be UTF-8")?;
+    Ok((content, checksum))
+}
+
+fn collect(config: &Config, id: &str, mut receipt: Value) -> Result<Value, String> {
+    if receipt["state"] != "completed" {
+        return Err("job has no collectable terminal artifact".into());
+    }
+    let (content, digest) = artifact(config, id)?;
+    if !receipt["digest"].is_null() && receipt["digest"] != digest {
+        return Err("artifact changed after collection".into());
+    }
+    if receipt["digest"].is_null() {
+        receipt["digest"] = json!(digest);
+        receipt["collected_ms"] = json!(millis());
+        publish(&config.control(id), &receipt)?;
+    }
+    let mut visible = result(&receipt);
+    visible["artifact"] = json!(content);
+    Ok(visible)
+}
+
+fn clean(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Result<Value, String> {
+    let digest = field(request, "digest")?;
+    if !hex(digest, 64) || receipt["digest"] != digest {
+        return Err("cleanup requires the digest of the collected artifact".into());
+    }
+    match field(&receipt, "state")? {
+        "cleaned" => return Ok(result(&receipt)),
+        "completed" => {
+            if artifact(config, id)?.1 != digest {
+                return Err("artifact changed after collection".into());
+            }
+            receipt["state"] = json!("cleaning");
+            publish(&config.control(id), &receipt)?;
+        }
+        "cleaning" => {}
+        _ => return Err("cleanup requires a collectable terminal job".into()),
+    }
+    remove_workspace(&config.workspace(id))?;
+    receipt["state"] = json!("cleaned");
+    receipt["cleaned_ms"] = json!(millis());
+    publish(&config.control(id), &receipt)?;
+    Ok(result(&receipt))
+}
+
+fn release(config: &Config, id: &str, request: &Value, mut beta: Value) -> Result<Value, String> {
+    let primary = field(request, "primary")?;
+    if !hex(primary, 32) || primary == id || beta["input"] != "beta\n" {
+        return Err("release requires distinct alpha and beta jobs".into());
+    }
+    let alpha = read_receipt(config, primary)?;
+    if alpha["input"] != "alpha\n" || alpha["state"] != "cleaned" {
+        return Err("release requires a verified, cleaned alpha job".into());
+    }
+    let state = field(&beta, "state")?;
+    if !matches!(state, "running" | "completed" | "cleaned") {
+        return Err("beta execution is unavailable for release".into());
+    }
+    if !beta["release_primary"].is_null() && beta["release_primary"] != primary {
+        return Err("conflict: release primary changed".into());
+    }
+    if !beta["released_ms"].is_null() {
+        return Ok(result(&beta));
+    }
+    let workspace = config.workspace(id);
+    private_dir(&workspace, false)?;
+    let marker = workspace.join("release-beta");
+    let prepared = !beta["release_primary"].is_null();
+    match fs::symlink_metadata(&marker) {
+        Ok(_) if prepared => {
+            let mut bytes = Vec::new();
+            controlled_file(&marker, false)?
+                .take(33)
+                .read_to_end(&mut bytes)
+                .map_err(err)?;
+            if bytes != primary.as_bytes() {
+                return Err("beta release marker differs from the receipt".into());
+            }
+        }
+        Ok(_) => return Err("unexpected beta release marker".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if state != "running" || beta["invocations"] != 1 {
+                return Err("first release requires a running beta launcher".into());
+            }
+            beta["release_primary"] = json!(primary);
+            publish(&config.control(id), &beta)?;
+            let temporary = workspace.join("release-beta.new");
+            match fs::remove_file(&temporary) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(err(e)),
+            }
+            let mut file = output_log(&temporary)?;
+            file.write_all(primary.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(err)?;
+            fs::rename(&temporary, &marker).map_err(err)?;
+        }
+        Err(e) => return Err(err(e)),
+    }
+    sync_dir(&workspace)?;
+    beta["released_ms"] = json!(millis());
+    publish(&config.control(id), &beta)?;
+    Ok(result(&beta))
+}
+
+fn list(config: &Config) -> Result<Value, String> {
+    let mut jobs = Vec::new();
+    for entry in fs::read_dir(config.root.join("control")).map_err(err)? {
+        let name = entry.map_err(err)?.file_name();
+        let Some(id) = name.to_str().filter(|id| hex(id, 32)) else {
+            continue;
+        };
+        let control = config.control(id);
+        private_dir(&control, false)?;
+        let path = control.join("receipt.json");
+        if !path.exists() {
+            continue;
+        }
+        let value: Value = serde_json::from_reader(controlled_file(&path, false)?)
+            .map_err(|e| format!("invalid receipt: {e}"))?;
+        if value["submitter"] == config.submitter && value["worker"] == config.worker {
+            jobs.push(result(&observe(config, id)?));
+        }
+    }
+    jobs.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Ok(json!({"jobs": jobs}))
+}
+
+fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
+    if request["v"].as_u64() != Some(1) {
+        return Err("unsupported protocol version".into());
+    }
+    let op = field(request, "op")?;
+    if op == "check" {
+        return Ok(
+            json!({"worker": config.worker, "submitter": config.submitter, "account": config.account}),
+        );
+    }
+    let _registry = registry(config)?;
+    if op == "list" {
+        return list(config);
+    }
+    let id = job_id(request)?;
+    if op == "stage" {
+        return stage(config, id, request);
+    }
+    let receipt = observe(config, id)?;
+    match op {
+        "launch" => launch(config, id, request, receipt),
+        "status" => Ok(result(&receipt)),
+        "collect" => collect(config, id, receipt),
+        "clean" => clean(config, id, request, receipt),
+        "release" => release(config, id, request, receipt),
+        _ => Err("unsupported operation".into()),
+    }
+}
+
+fn request(config_path: &Path, input: impl Read) -> Result<Value, String> {
+    let mut bytes = Vec::new();
+    input
+        .take(REQUEST_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > REQUEST_LIMIT {
+        return Err("request exceeds size limit".into());
+    }
+    let request = serde_json::from_slice(&bytes).map_err(|_| "invalid JSON request")?;
+    dispatch(&Config::load(config_path)?, &request)
+}
+
+pub fn serve(config_path: &Path) -> Result<(), String> {
+    let response = match request(config_path, io::stdin().lock()) {
+        Ok(result) => json!({"v": 1, "ok": true, "result": result}),
+        Err(error) => {
+            let code = if error.starts_with("conflict:") {
+                "conflict"
+            } else {
+                "rejected"
+            };
+            json!({"v": 1, "ok": false, "error": error, "code": code})
+        }
+    };
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &response).map_err(|e| e.to_string())?;
+    out.write_all(b"\n").and_then(|()| out.flush()).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ID: &str = "11111111111111111111111111111111";
+    const TOKEN: &str = "22222222222222222222222222222222";
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        directory: PathBuf,
+        policy: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "vog-offload-worker-{}-{}-{}",
+                std::process::id(),
+                millis(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            private_dir(&directory, true).unwrap();
+            let launcher = directory.join("fixture");
+            fs::write(&launcher, "#!/bin/sh\nexit 9\n").unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            let policy = directory.join("worker.json");
+            fs::write(
+                &policy,
+                json!({
+                    "state_dir": directory.join("state"),
+                    "worker": "fixture-worker", "submitter": "fixture-user",
+                    "account": account().unwrap(), "launcher": launcher,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            Self { directory, policy }
+        }
+
+        fn config(&self) -> Config {
+            Config::load(&self.policy).unwrap()
+        }
+
+        fn stage(&self) -> Config {
+            let config = self.config();
+            let staged = dispatch(&config, &json!({
+                "v":1, "op":"stage", "id":ID, "topic":"sample", "reason":"test", "input":"alpha\n"
+            })).unwrap();
+            assert_eq!(staged["state"], "staged");
+            assert!(staged.get("input").is_none());
+            config
+        }
+
+        fn completed(&self) -> Config {
+            let config = self.stage();
+            let mut receipt = read_receipt(&config, ID).unwrap();
+            receipt["state"] = json!("completed");
+            receipt["exit_code"] = json!(0);
+            publish(&config.control(ID), &receipt).unwrap();
+            config
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn accepted_job_without_live_lease_is_uncertain_and_cannot_dispatch_again() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        let control = config.control(ID);
+        drop(controlled_file(&control.join("lease.lock"), true).unwrap());
+        receipt["state"] = json!("running");
+        receipt["token"] = json!(TOKEN);
+        receipt["target"] = json!("artifact");
+        publish(&control, &receipt).unwrap();
+        let same = json!({"v":1,"op":"launch","id":ID,"token":TOKEN,"target":"artifact"});
+        assert_eq!(dispatch(&config, &same).unwrap()["state"], "uncertain");
+        let mut changed = same.clone();
+        changed["target"] = json!("different");
+        assert!(dispatch(&config, &changed)
+            .unwrap_err()
+            .starts_with("conflict:"));
+        assert!(!control.join("invocations.log").exists());
+        assert!(config.workspace(ID).is_dir());
+    }
+
+    #[test]
+    fn collection_refuses_symlinks_and_cleanup_checks_original_digest() {
+        let fixture = Fixture::new();
+        let config = fixture.completed();
+        let workspace = config.workspace(ID);
+        let path = workspace.join("artifact.txt");
+        let outside = fixture.directory.join("private");
+        fs::write(&outside, "sentinel").unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let collect = json!({"v":1,"op":"collect","id":ID});
+        assert!(dispatch(&config, &collect).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "ALPHA\n").unwrap();
+        let accepted = dispatch(&config, &collect).unwrap();
+        assert_eq!(dispatch(&config, &collect).unwrap(), accepted);
+        let clean = json!({"v":1,"op":"clean","id":ID,"digest": accepted["digest"]});
+        fs::write(&path, "modified\n").unwrap();
+        assert!(dispatch(&config, &clean).is_err());
+        assert!(workspace.exists());
+        fs::write(&path, "ALPHA\n").unwrap();
+        assert_eq!(dispatch(&config, &clean).unwrap()["state"], "cleaned");
+        assert_eq!(dispatch(&config, &clean).unwrap()["state"], "cleaned");
+        assert_eq!(fs::read_to_string(outside).unwrap(), "sentinel");
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn private_logs_are_bounded_and_invocations_are_counted_from_markers() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let control = config.control(ID);
+        let log_path = control.join("stdout.log");
+        let log = output_log(&log_path).unwrap();
+        let size = LOG_LIMIT as usize + 111;
+        assert_eq!(
+            capture(io::Cursor::new(vec![b'x'; size]), log).unwrap(),
+            size as u64
+        );
+        assert_eq!(fs::metadata(&log_path).unwrap().len(), LOG_LIMIT);
+        assert_eq!(mark_invocation(&control).unwrap(), 1);
+        assert_eq!(mark_invocation(&control).unwrap(), 2);
+        let visible = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
+        assert!(visible["jobs"][0].get("stdout").is_none());
+        assert!(visible["jobs"][0].get("input").is_none());
+    }
+
+    #[test]
+    fn release_requires_clean_primary_and_can_resume_after_marker_write() {
+        let fixture = Fixture::new();
+        let config = fixture.completed();
+        let beta_id = TOKEN;
+        dispatch(
+            &config,
+            &json!({
+                "v":1, "op":"stage", "id":beta_id, "topic":"sample",
+                "reason":"sibling", "input":"beta\n"
+            }),
+        )
+        .unwrap();
+        let beta_control = config.control(beta_id);
+        let lease = controlled_file(&beta_control.join("lease.lock"), true).unwrap();
+        lock(&lease, true).unwrap();
+        let mut beta = read_receipt(&config, beta_id).unwrap();
+        beta["state"] = json!("running");
+        beta["invocations"] = json!(1);
+        publish(&beta_control, &beta).unwrap();
+        let release_args = json!({"v":1,"op":"release","id":beta_id,"primary":ID});
+        assert!(dispatch(&config, &release_args).is_err());
+
+        fs::write(config.workspace(ID).join("artifact.txt"), "ALPHA\n").unwrap();
+        let collect = dispatch(&config, &json!({"v":1,"op":"collect","id":ID})).unwrap();
+        dispatch(
+            &config,
+            &json!({"v":1,"op":"clean","id":ID,"digest":collect["digest"]}),
+        )
+        .unwrap();
+        assert!(dispatch(&config, &release_args).unwrap()["released_ms"].is_number());
+        assert_eq!(
+            fs::read_to_string(config.workspace(beta_id).join("release-beta")).unwrap(),
+            ID
+        );
+
+        // Reconstruct a crash after marker publication and before its receipt.
+        let mut beta = read_receipt(&config, beta_id).unwrap();
+        beta["state"] = json!("completed");
+        beta["released_ms"] = Value::Null;
+        publish(&beta_control, &beta).unwrap();
+        let recovered = dispatch(&config, &release_args).unwrap();
+        assert_eq!(recovered["state"], "completed");
+        assert!(recovered["released_ms"].is_number());
+        assert_eq!(dispatch(&config, &release_args).unwrap(), recovered);
+    }
+
+    #[test]
+    fn refuses_configuration_and_launchers_with_shared_write_permission() {
+        let fixture = Fixture::new();
+        fixture.config();
+        let launcher = fixture.directory.join("fixture");
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o720)).unwrap();
+        assert!(Config::load(&fixture.policy).is_err());
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&fixture.policy, fs::Permissions::from_mode(0o606)).unwrap();
+        assert!(Config::load(&fixture.policy).is_err());
+    }
+}
