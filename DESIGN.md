@@ -13,7 +13,7 @@ reconnectable execution, per-job isolation, verified collection, external
 deployment configuration, one repeatable setup path, and a smoke command
 that can check the whole worker or a selected capability. The first release
 records observed contention so benchmark owners can judge their timings.
-The implementation language remains open.
+Rust is the preferred language for the first lifecycle smoke.
 
 The submitter makes the placement decision, so fleet scheduling,
 autoscaling and event-triggered launches are deferred. `vog_eval_iter`
@@ -308,11 +308,15 @@ remain available when a submitter disconnects or either binary is
 upgraded during a job? What can the operator use to inspect the last
 receipt when the service itself is unavailable?
 
-Compare candidate implementations against the same small exercise:
-start a command on a worker, terminate the submitter while the command
-runs, reconnect from a fresh process, and retrieve the verified result
-exactly once. Record the dependencies needed on each host, how child
-processes and output streams behave, and how an upgrade affects an
-existing receipt. The client and worker can share a language if that
-simplifies packaging and maintenance. Their protocol should also be
-usable by the eval harness through a separate process.
+Start with Rust for the submitter and worker. The native runtime project
+already builds with Cargo, so this path reuses a toolchain the workspace
+maintains. Build on a development machine and exercise the compiled
+binaries on FGX under the worker account. Record which tools each role
+actually needs: stock SSH, the nono executable and workload toolchains
+have distinct purposes. A worker running a prebuilt offload binary
+should need Cargo only if its assigned workload itself requires Cargo.
+
+Use the first lifecycle smoke to validate deployment, child-process and
+output handling, recovery from disconnect, and receipt compatibility.
+Revisit the language choice if that exercise exposes a concrete blocker.
+The eval harness can invoke the client as a separate process.
