@@ -67,6 +67,10 @@ entry=$install/ssh-entry
 keys=$install/authorized_keys
 access_lock=$install/.access.lock
 provision_lock=$install/.provision.lock
+enrollment_dir=$install/enrollment
+enrollment_label=org.voglang.voff-enrollment
+enrollment_plist=$install_parent/LaunchDaemons/$enrollment_label.plist
+enrollment_service=system/$enrollment_label
 ssh_group=com.apple.access_ssh
 home=$data/home
 state=$data/state
@@ -310,6 +314,7 @@ check_install_contents() {
             account-identity|worker.json|authorized_keys|lifecycle-profile.json) root_path "$path" file 644 ;;
             vog-offload|nono|lifecycle-nono|launch-lifecycle|ssh-entry) root_path "$path" file 755 ;;
             .access.lock|.access-initializing|.provision.lock) root_path "$path" file 600 ;;
+            enrollment) [ -d "$path" ] && [ ! -L "$path" ] || fail "expected an enrollment directory at $path" ;;
             *) fail "unexpected content at $path; review the existing installation" ;;
         esac
     done
@@ -319,6 +324,53 @@ require_empty() {
     local contents
     contents=$(ls -Ab "$1") || fail "cannot inspect contents of $1"
     [ -z "$contents" ] || fail "unexpected content at $1"
+}
+
+check_enrollment_inbox() {
+    local path=$1
+    if ! exists "$path"; then return; fi
+    [ "$account" = voffworker ] && [ ! -L "$path" ] && [ -d "$path" ] ||
+        fail "unexpected enrollment directory at $path"
+    no_acl "$path"
+    check_archive_device "$path"
+    case "$(stat -f '%u %g %Lp' "$path")" in
+        "$uid $uid 700") ;;
+        '0 0 700') if [ -r "$path" ]; then require_empty "$path"; fi ;;
+        *) fail "unexpected enrollment directory permissions at $path" ;;
+    esac
+}
+
+enrollment_details() {
+    local details
+    if ! exists "$enrollment_plist"; then return; fi
+    root_parents "${enrollment_plist%/*}"
+    root_path "$enrollment_plist" file 644
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$enrollment_plist")" = "$enrollment_label" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$enrollment_plist")" = voffworker ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :GroupName' "$enrollment_plist")" = voffworker ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$enrollment_plist")" = "$install/vog-offload" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$enrollment_plist")" = __enrollment-serve ] &&
+        ! /usr/libexec/PlistBuddy -c 'Print :Program' "$enrollment_plist" >/dev/null 2>&1 &&
+        ! /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$enrollment_plist" >/dev/null 2>&1 ||
+        fail "unrecognized enrollment configuration at $enrollment_plist"
+    if details=$(launchctl print "$enrollment_service" 2>/dev/null); then
+        [ "$(printf '%s\n' "$details" | sed -n 's/^[[:blank:]]*path = //p')" = "$enrollment_plist" ] ||
+            fail "unrecognized launchd service at $enrollment_service"
+        printf '%s\n' "$details"
+    fi
+}
+
+stop_enrollment() {
+    local details
+    details=$(enrollment_details) || exit 1
+    if [ -n "$details" ]; then
+        launchctl bootout "$enrollment_service" || fail 'cannot stop the enrollment listener'
+        details=$(enrollment_details) || exit 1
+        [ -z "$details" ] || fail 'the enrollment listener is still loaded'
+    fi
+    if exists "$enrollment_plist"; then
+        rm -f "$enrollment_plist" || fail "cannot remove $enrollment_plist"
+    fi
 }
 
 check_data() {
@@ -390,6 +442,7 @@ check_purge_install() {
     check_purge_path "$install" "$purge_install"
     if ! exists "$install"; then return; fi
     check_install_contents "$install"
+    check_enrollment_inbox "$enrollment_dir"
     if exists "$provision_lock"; then
         [ "$(cat "$provision_lock")" = 1 ] ||
             fail "the worker provisioning guard changed at $provision_lock"
@@ -421,7 +474,10 @@ check_stage_contents() {
         name=${path##*/}
         case "$name" in
             data) check_data "$path" ;;
-            install) check_install_contents "$path" ;;
+            install)
+                check_install_contents "$path"
+                check_enrollment_inbox "$path/enrollment"
+                ;;
             ssh-entry) root_path "$path" file 755 ;;
             authorized_keys|000-vog-offload.conf) root_path "$path" file 644 ;;
             .jobs.tar.gz) root_path "$path" file 600 ;;
@@ -524,6 +580,7 @@ inspect() {
     if exists "$pending"; then
         read_pending
     elif ! exists "$install" && ! exists "$rule"; then
+        ! exists "$enrollment_plist" || fail "enrollment configuration remains without a worker installation at $enrollment_plist"
         if exists "$data"; then
             root_path "$data" directory 755
             check_archive_device "$data"
@@ -551,7 +608,7 @@ inspect() {
                 ! exists "$path" || fail "active worker path reappeared after retirement at $path"
             done
         fi
-        for path in "$entry" "$keys" "$rule" "$home"; do
+        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist"; do
             ! exists "$path" || fail "active worker path reappeared after retirement at $path"
         done
         if exists "$archive"; then
@@ -569,6 +626,11 @@ inspect() {
     fi
     read_identity "$source/account-identity"
     read_config "$source/worker.json"
+    check_enrollment_inbox "$source/enrollment"
+    if exists "$enrollment_plist"; then
+        [ "$account" = voffworker ] || fail "unexpected enrollment configuration at $enrollment_plist"
+        enrollment_details >/dev/null || exit 1
+    fi
     if [ "$journal_version" -ne 0 ]; then
         [ "$account $uid $user_guid $group_guid $worker" = \
             "$saved_account $saved_uid $saved_user_guid $saved_group_guid $saved_worker" ] ||
@@ -609,13 +671,42 @@ inspect() {
     check_move "$install" "$archive/install" directory 755
 }
 
+enrollment_processes() {
+    local pid=$1
+    ps -axo pid=,ppid= | awk -v daemon="$pid" '
+        NF == 2 { parent[$1] = $2 }
+        END {
+            printf "%s ", daemon
+            for (pid in parent) {
+                if (pid == daemon) continue
+                related = pid
+                while (related in parent && related != daemon && visited[related] != pid) {
+                    visited[related] = pid
+                    related = parent[related]
+                }
+                if (related == daemon) printf "%s ", pid
+            }
+        }'
+}
+
 # Running jobs hold a BSD flock. An orphaned "running" receipt without a
 # process or a live lease is uncertain and is preserved with the other records.
 activity() {
-    local flag status processes control job lease
+    local flag status processes control job lease details ignored enrollment_pid=
     [ "$phase" = disposed ] && return 0
+    if [ "${1-}" = allow-enrollment ]; then
+        details=$(enrollment_details) || exit 1
+        enrollment_pid=$(printf '%s\n' "$details" | awk '/^[[:blank:]]*pid = [1-9][0-9]*$/ {print $3}')
+    fi
     for flag in -u -U; do
         if processes=$(pgrep -l "$flag" "$uid"); then
+            if [[ "$enrollment_pid" =~ ^[1-9][0-9]*$ ]]; then
+                ignored=$(enrollment_processes "$enrollment_pid") || fail 'cannot inspect enrollment listener processes'
+                processes=$(printf '%s\n' "$processes" | awk -v ignored="$ignored" '
+                    BEGIN { count = split(ignored, pids); for (i = 1; i <= count; i++) skip[pids[i]] = 1 }
+                    !($1 in skip)') || fail 'cannot filter enrollment listener processes'
+                [ -n "$processes" ] || continue
+            fi
             printf 'processes are active for %s (UID %s):\n' "$account" "$uid"
             printf '%s\n' "$processes" | sed 's/[^[:print:]]/?/g'
             return
@@ -679,6 +770,12 @@ print_plan() {
     fi
     print_data_plan
     [ "$phase" = disposed ] && return 0
+    if exists "$enrollment_plist"; then
+        printf '  Stop the enrollment listener and remove %s\n' "$enrollment_plist"
+    fi
+    if exists "$enrollment_dir"; then
+        printf '  Remove the enrollment inbox at %s and its pending requests\n' "$enrollment_dir"
+    fi
     if exists "$entry"; then printf '  Remove the forced command at %s\n' "$entry"; fi
     if exists "$keys"; then printf '  Remove worker key authorizations at %s\n' "$keys"; fi
     if [ "$member_name" = yes ] || [ "$member_guid" = yes ]; then
@@ -855,10 +952,11 @@ plan_fingerprint() {
     printf '%s\n' "$worker" "$account" "$uid" "$user_guid" "$group_guid" \
         "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$journal_version" "$phase"
     for path in "$entry" "$keys" "$data" "$home" "$state" "$archive_data" \
-        "$archive_data/home" "$archive_data/state" "$rule" "$install"; do
+        "$archive_data/home" "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
     if exists "$keys"; then shasum -a 256 "$keys"; fi
+    if exists "$enrollment_plist"; then shasum -a 256 "$enrollment_plist"; fi
     if exists "$pending"; then shasum -a 256 "$pending"; fi
 }
 
@@ -869,7 +967,7 @@ if [ "$absent" = yes ]; then
 fi
 select_plan
 print_plan
-busy=$(activity) || exit 1
+busy=$(activity allow-enrollment) || exit 1
 if [ "$preview" = yes ]; then
     if [ -n "$busy" ]; then printf '  Activity check: %s\n' "$busy"; fi
     printf '%s\n' 'Preview only. No changes applied.'
@@ -964,7 +1062,7 @@ if [ "$phase" = retiring ] && [ "$disposition" = delete ]; then
     purge_state=$(directory_identity "$state") || exit 1
     purge_install=$(directory_identity "$install") || exit 1
 fi
-busy=$(activity) || exit 1
+busy=$(activity allow-enrollment) || exit 1
 [ -z "$busy" ] || refuse_busy active
 
 write_pending() {
@@ -1029,6 +1127,7 @@ retire_worker() {
         legacy_locked=no
     fi
 
+    stop_enrollment
     stage_move "$entry" "$archive/ssh-entry"
     stage_move "$keys" "$archive/authorized_keys"
     busy=$(activity) || exit 1
@@ -1080,6 +1179,10 @@ remove_live_install() {
     check_purge_install
     if ! exists "$install"; then return; fi
     if exists "$provision_lock"; then
+        if exists "$enrollment_dir"; then
+            rm -rf -x "$enrollment_dir" || fail "cannot remove the enrollment inbox at $enrollment_dir"
+            ! exists "$enrollment_dir" || fail "the enrollment inbox remains at $enrollment_dir"
+        fi
         rm -f "$install/vog-offload" "$install/nono" "$install/lifecycle-nono" \
             "$install/launch-lifecycle" "$install/lifecycle-profile.json" \
             "$install/.access.lock" "$install/.access-initializing" \

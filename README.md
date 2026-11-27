@@ -34,6 +34,7 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
 | Submitter | `voff submitter provision` | Create or verify this machine’s submitter name and SSH key pair. |
+| Submitter | `voff submitter share-key` | Send the provisioned name and public key to a worker for approval. |
 | Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
@@ -134,9 +135,8 @@ copy on your path.
 
 1. On each submitting machine, run `voff submitter provision`.
    Press Return to accept the local hostname or supply `--name mac1`.
-   The command prints the public key path. Give this public key and the
-   submitter name to the worker administrator. Keep the private key on
-   its machine.
+   The command saves the identity and prints the public key path.
+   The private key stays on the submitting machine.
 2. On each worker Mac, run `sudo voff worker provision`. Press Return to
    accept the local hostname or use `--name` to choose a worker name.
    Without a terminal, the first run defaults to the local hostname.
@@ -157,47 +157,39 @@ copy on your path.
    The system-wide Remote Login switch is managed in System Settings.
    The worker starts with an empty list of authorized submitter keys.
    Either role can be provisioned first.
-3. As an administrator on the worker, authorize each submitter separately.
-   On a Mac provisioned for both roles, use the saved submitter identity:
+3. On the submitter, send a request to this worker. Use its tailnet address
+   or `localhost`. The worker's enrollment service accepts requests on TCP
+   port 41773 over loopback and its Tailscale interface. Remote enrollment
+   requires Tailscale on both machines and tailnet policy permitting this
+   connection. On macOS, voff uses the CLI inside
+   `/Applications/Tailscale.app`. The worker service account needs access
+   to Tailscale status for remote enrollment. SSH job traffic uses its own port.
+
+   ```sh
+   voff submitter share-key --address WORKER_ADDRESS
+   ```
+
+4. On the worker, review the pending requests and approve the expected
+   name and public key fingerprint. Compare against the fingerprint
+   shown by the submitter. Add `--expires YYYYMMDDHHMMSSZ` for a grant
+   with a UTC expiry. Use `--discard` to clear an unwanted pending request.
 
    ```sh
    sudo voff worker authorize submitter
    ```
 
-   Accept the suggested submitter name to use its dedicated public key from
-   `~/.ssh/vog-offload/id_ed25519.pub` under your login account.
-
-   To authorize this submitter on a remote worker, run the following on
-   the submitter with the worker’s **administrator SSH alias**. The command
-   sends the public key over SSH and shows the grant for confirmation.
-   The administrative connection requires noninteractive sudo on the worker.
+5. On the submitter, pair with the worker. Pairing verifies the worker SSH
+   host key and asks the authenticated worker for its name. Self-offload
+   uses the local SSH host public key when the address resolves entirely
+   to this machine. For a remote worker, supply its independently verified
+   host public key with `--host-key FILE`. Review the pairing before saving.
 
    ```sh
-   voff worker authorize submitter --admin-host worker-admin
+   voff submitter pair worker --address WORKER_ADDRESS
+   voff status --host WORKER_NAME
    ```
 
-   Alternatively, give the worker administrator the saved submitter name
-   and a copy of its `.pub` file. On the worker, the administrator runs:
-
-   ```sh
-   sudo voff worker authorize submitter --name mac2 --public-key /path/to/mac2.pub
-   ```
-
-   To give a grant an expiry, supply `--expires YYYYMMDDHHMMSSZ` in UTC.
-   Review the public key fingerprint in the plan before confirming.
-4. On each submitter run `voff submitter pair worker` and enter the
-   worker’s address, such as its MagicDNS name. Pairing pins the worker’s
-   Ed25519 SSH host key, connects with the submitter key
-   and asks the worker for its provisioned name. Review the name and
-   address together before saving. Discovery also runs during `--preview`.
-   For self-offload, pairing uses `/etc/ssh/ssh_host_ed25519_key.pub`
-   automatically when the address is loopback or resolves entirely to
-   addresses on this machine. This also works with the machine’s MagicDNS
-   name. For another worker, supply a verified copy of **that worker’s**
-   host public key.
-   To prepare a pairing offline or before authorization, supply the known
-   worker name with `--worker NAME`. After authorization, run
-   `voff status --host NAME` to verify access.
+Repeat steps 3–5 for each new submitter–worker pair, including self-offload.
 
 ### Uninstall a worker or switch from `vogworker` to `voffworker`
 
@@ -257,23 +249,11 @@ pairing, no backup is needed.
 
 ### Revoke a lost or retired submitter
 
-On one worker, run `sudo voff worker revoke submitter --name mac1`. To
-update several workers from an administrator’s machine, give the command
-the SSH aliases for their **administrative accounts**:
-
-```sh
-voff worker revoke submitter --name mac1 \
-  --admin-host worker-a-admin --admin-host worker-b-admin --admin-host worker-c-admin
-```
-
-The same host selection works for authorization. The administrative
-routes need verified host keys and permission to run the installed
-worker administration command through noninteractive sudo. Each worker
-owns its own grants. Review the per-worker plan and confirm once.
-Retry any worker reported pending or unverified. An offline worker
-retains its last applied grant until it receives the revocation or the
-grant expires. Revocation affects new requests. Jobs already accepted
-can finish, their receipts remain, and Mac2’s access is independent.
+Run `sudo voff worker revoke submitter --name mac1` on each worker
+that authorized mac1. Each worker owns its grants. An offline worker
+retains its last grant until the administrator revokes it or it expires.
+Revocation affects new requests. Previously accepted jobs can finish
+and their receipts remain available.
 
 Keep a backup of the worker’s access records alongside its job state.
 The worker reserves each submitter name for its original key, including

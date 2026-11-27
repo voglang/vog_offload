@@ -5,20 +5,23 @@ use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("vog-provision-{}-{timestamp}", std::process::id()));
+        let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "vog-provision-{}-{timestamp}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         DirBuilder::new().mode(0o700).create(&directory).unwrap();
         Self(directory)
     }
@@ -56,7 +59,19 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
         ),
         "{help}"
     );
-    assert!(help.contains("To authorize or revoke remotely"), "{help}");
+    assert!(
+        help.contains("voff submitter share-key [--address HOST]"),
+        "{help}"
+    );
+    assert!(!help.contains("--admin-host"), "{help}");
+    assert!(!help.contains("revoke-key"), "{help}");
+    assert!(
+        help.contains(
+            "sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT]"
+        ),
+        "{help}"
+    );
+    assert!(help.contains("sudo voff worker revoke submitter"), "{help}");
     assert!(
         help.contains("Internal worker endpoint\n  voff worker WORKER.json"),
         "{help}"
@@ -73,15 +88,19 @@ fn role_help_lists_subcommands_without_loading_worker_config() {
                     "voff worker provision",
                     "voff worker status",
                     "voff worker uninstall --help",
-                    "voff worker authorize submitter",
-                    "voff worker revoke submitter",
-                    "--admin-host ALIAS",
+                    "sudo voff worker authorize submitter",
+                    "sudo voff worker revoke submitter",
                 ]
                 .as_slice(),
             ),
             (
                 ["submitter", flag].as_slice(),
-                ["voff submitter provision", "voff submitter pair worker"].as_slice(),
+                [
+                    "voff submitter provision",
+                    "voff submitter pair worker",
+                    "voff submitter share-key",
+                ]
+                .as_slice(),
             ),
             (
                 ["submitter", "pair", flag].as_slice(),
@@ -103,25 +122,139 @@ fn role_help_lists_subcommands_without_loading_worker_config() {
 }
 
 #[test]
-fn both_worker_authorization_routes_document_the_key_default_and_override() {
-    for route in [
-        ["--help"].as_slice(),
-        ["--admin-host", "fixture-admin", "--help"].as_slice(),
+fn enrollment_help_describes_worker_approval_and_authenticated_pairing() {
+    for (args, phrases) in [
+        (
+            ["worker", "authorize", "submitter", "--help"].as_slice(),
+            [
+                "--name NAME",
+                "--fingerprint SHA256:FINGERPRINT",
+                "pending enrollment request",
+            ]
+            .as_slice(),
+        ),
+        (
+            ["submitter", "share-key", "--help"].as_slice(),
+            [
+                "voff submitter share-key [--address HOST]",
+                "provisioned name and public key",
+                "pending enrollment",
+                "authenticate and",
+                "over Tailscale or loopback",
+            ]
+            .as_slice(),
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["worker", "authorize", "submitter"])
-            .args(route)
+            .args(args)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains("provisioned public key"), "{help}");
-        assert!(help.contains("saved submitter name"), "{help}");
-        assert!(
-            help.contains("--public-key FILE (or - for stdin)"),
-            "{help}"
-        );
+        for phrase in phrases {
+            assert!(help.contains(phrase), "{help}");
+        }
+        assert!(!help.contains("--admin-host"), "{help}");
+    }
+}
+
+#[test]
+fn share_key_requires_an_address_without_a_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args(["submitter", "share-key"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("missing --address HOST"), "{error}");
+}
+
+#[test]
+fn share_key_prompts_for_an_omitted_address_in_a_terminal() {
+    let output = run_in_terminal(
+        Command::new(env!("CARGO_BIN_EXE_voff")).args(["submitter", "share-key"]),
+        b"fixture user\n",
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"Worker address: ");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("use a DNS name, IPv4 address or unbracketed IPv6 address for --address"),
+        "{error}"
+    );
+}
+
+#[test]
+fn share_key_requires_a_provisioned_identity_without_writing_config() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config");
+
+    for address in ["127.0.0.1", "worker.example.test"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["submitter", "share-key", "--address", address])
+            .env("XDG_CONFIG_HOME", &config)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{address}: {output:?}");
+        assert!(output.stdout.is_empty(), "{address}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("cannot read the provisioned submitter name and public key. Run voff submitter provision."), "{address}: {error}");
+        assert!(!config.exists());
+    }
+}
+
+#[test]
+fn submitter_commands_reject_the_old_remote_access_flow() {
+    for action in ["share-key", "revoke-key"] {
+        for opts in [
+            ["--admin-host", "fixture-admin"].as_slice(),
+            ["--admin-host", "fixture-admin", "--help"].as_slice(),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+                .args(["submitter", action])
+                .args(opts)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{action}: {output:?}");
+            assert!(output.stdout.is_empty(), "{action}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("voff submitter share-key [--address HOST]"),
+                "{action}: {error}"
+            );
+            assert!(!error.contains("--admin-host"), "{action}: {error}");
+        }
+    }
+}
+
+#[test]
+fn worker_access_commands_reject_the_old_remote_spelling_even_with_help() {
+    for action in ["authorize", "revoke"] {
+        for opts in [
+            ["--admin-host", "fixture-admin"].as_slice(),
+            ["--admin-host", "fixture-admin", "--help"].as_slice(),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+                .args(["worker", action, "submitter"])
+                .args(opts)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{action}: {output:?}");
+            assert!(output.stdout.is_empty(), "{action}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("unknown option --admin-host"),
+                "{action}: {error}"
+            );
+            assert!(
+                error.contains(&format!(
+                    "Run sudo voff worker {action} submitter on the worker host."
+                )),
+                "{action}: {error}"
+            );
+        }
     }
 }
 
@@ -313,11 +446,11 @@ fn submitter_and_pairing_help_describe_their_own_inputs() {
         "{help}"
     );
     assert!(
-        help.contains("discovers the worker name over pinned SSH"),
+        help.contains("over pinned SSH and verifies the worker's reported name"),
         "{help}"
     );
     assert!(
-        help.contains("Supply --worker NAME to pair offline"),
+        help.contains("to require a particular name from that connection"),
         "{help}"
     );
     assert!(help.contains("Run on the submitter"), "{help}");

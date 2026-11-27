@@ -273,12 +273,41 @@ The isolation smoke checks the identity
 of the running controller and verifies that it cannot read a synthetic
 owner-private file. Run the per-job isolation checks under that account.
 
-A setup command starts with the role whose configuration it changes,
-then names the action and, where needed, its object. For example,
+A setup command starts with the role on the machine where the operator
+runs it, then names the action and, where needed, its object. For example,
 `voff submitter pair worker` records the worker connection on the submitter.
-Worker administration runs locally by default. An explicit `--admin-host`
-selects a remote administrative SSH connection for authorization or
-revocation. Job commands such as `voff status` stay at the top level.
+Provision each role once. Then perform these three steps for every
+submitter–worker pair, including two roles on the same machine.
+
+1. On the submitter, `voff submitter share-key --address HOST` sends its
+   provisioned name and public key to the worker. Prompt for an omitted
+   address. Report success after the worker records the pending request.
+   Retrying the same request is safe.
+2. On the worker, `sudo voff worker authorize submitter` lists pending
+   requests by submitter name and key fingerprint. The operator selects
+   the expected request, reviews the grant and confirms it. Only this
+   decision grants job access. A submitter name in a request is self-reported.
+3. On the submitter, `voff submitter pair worker --address HOST` verifies
+   the worker host key and connects using the approved submitter identity.
+   Save the pairing after the authenticated worker identifies itself.
+   `voff status --host NAME` checks the resulting connection.
+
+Use this sequence for loopback, local MagicDNS and remote addresses.
+Local discovery may supply the worker host key. Every address still
+requires a pending request, explicit worker approval and authenticated
+pairing. The submitter needs only voff and its own credentials. The
+worker administrator can revoke a grant with
+`sudo voff worker revoke submitter`.
+
+A worker must be able to receive a request before the submitter has a
+grant. Accept connections on loopback and the worker’s Tailscale interface,
+subject to the tailnet access policy. Run intake as the unprivileged
+worker service account. Validate the submitter name and Ed25519 public
+key before recording a request. Bound the pending queue and keep it
+separate from active grants.
+Receiving a request gives no access to jobs, the grant ledger, other
+requests or a shell. Bind approval to the selected key fingerprint so a
+later request with the same name cannot change what the operator approves.
 
 Apply the same design principles to command arguments as to the commands.
 Give each setup action one spelling (VDP_PRI_OOW). Name its inputs so the
@@ -292,12 +321,6 @@ same invocation. Use the supplied values and established defaults,
 then ask only for required values still missing. With no interactive
 input, report the missing flag. Show the resulting plan before asking
 for consent to apply it. Preview ends after showing the plan.
-
-For submitter authorization, use the invoking operator’s provisioned
-submitter name as the suggested name. When that name matches, the
-dedicated voff public key is available locally. For another submitter,
-ask for its public key. An explicit key takes precedence. The worker
-administrator reviews the name and key fingerprint before granting access.
 
 The `--name` flag names the role being provisioned. Provisioning a
 submitter creates one SSH key pair, reusable across workers. Its private
@@ -316,23 +339,20 @@ uses the address and verified SSH host key to query the authenticated
 worker for its provisioned name. For self-offload, select the local SSH
 server’s public key when all resolved addresses are local. Keep the
 operator’s address in the saved connection. Show that name and address together
-before saving the pairing. An explicit `--worker NAME` allows a
-submitter to prepare a pairing while the worker is offline or before
-authorization. The worker administrator grants access separately
-with `voff worker authorize submitter`.
+before saving the pairing. An explicit `--worker NAME` checks the name
+returned by the authenticated worker.
 
 Revocation removes one submitter’s ability to issue new worker requests
 and preserves its job records. Previously accepted work can finish.
 An authorization can also carry an expiry. Each worker enforces its
-own grants. For administration across multiple workers, preview each
-reachable worker's change and ask for confirmation once. Report what
-each worker actually applied. An offline worker retains its previous
-authorization until it applies the change or the grant expires.
+own grants. An offline worker retains its previous authorization until
+its administrator applies the change or the grant expires.
 
-Qualify two independent submitters against two workers. Authorize both
-submitters, verify each can see only its own jobs, then revoke one and
-verify the other still works. Exercise expiry, repeated revocation and
-an unreachable worker during a batch update.
+Qualify two independent submitters against two workers. Exercise the
+same request, approval and pairing sequence against localhost and a
+remote worker. Verify pending requests cannot run jobs, each approved
+submitter sees only its own jobs, and revoking one preserves the other's
+access. Exercise expiry, repeated requests and repeated revocation.
 
 Proposed operator workflow: preview the changes for a role, apply them,
 then check readiness. Run the same workflow again after an interruption

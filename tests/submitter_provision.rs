@@ -75,7 +75,7 @@ grep -Fqx '    StrictHostKeyChecking yes' "$config"
 grep -Fqx '    GlobalKnownHostsFile /dev/null' "$config"
 grep -Fqx "    UserKnownHostsFile \"${config%/*}/known_hosts\"" "$config"
 grep -Fqx "    IdentityFile \"$fixture_home/.ssh/vog-offload/id_ed25519\"" "$config"
-expected_key=$(awk '{print $1, $2}' "$fixture_host_key")
+expected_key=$(awk '{print $1, $2}' "${fixture_discovery_host_key:-$fixture_host_key}")
 grep -Fqx "vog-offload-discovery $expected_key" "${config%/*}/known_hosts"
 if [[ "${fixture_discovery_failure:-}" == yes ]]; then
     printf '%s\n' 'synthetic SSH failure' >&2
@@ -160,8 +160,16 @@ hostname() {
     }
 
     fn configured_route(&self, name: &str, address: &str) -> Command {
+        let discovery_address = if address == "localhost" {
+            "127.0.0.1"
+        } else {
+            address
+        };
         let mut command = self.route();
-        command.args(["--worker", name, "--address", address]);
+        command
+            .env("fixture_discovery_address", discovery_address)
+            .env("fixture_discovered_worker", name)
+            .args(["--worker", name, "--address", address]);
         command
     }
 
@@ -319,7 +327,10 @@ fn missing_self_host_key_prompts_for_an_explicit_pin_and_unsafe_defaults_fail() 
     );
     assert!(error.contains("Supply --host-key FILE"), "{error}");
 
-    let supplied = run_in_terminal(&mut pairing(), b"verified.pub\n");
+    let supplied = run_in_terminal(
+        pairing().env("fixture_discovery_host_key", &backup_key),
+        b"verified.pub\n",
+    );
     assert!(supplied.status.success(), "{supplied:?}");
     let prompts = String::from_utf8_lossy(&supplied.stderr);
     assert!(prompts.contains("Supply --host-key FILE"), "{prompts}");
@@ -433,7 +444,7 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
 }
 
 #[test]
-fn discovery_failure_is_cleaned_up_and_explicit_name_pairs_offline() {
+fn pairing_requires_authentication_in_preview_and_apply_even_with_an_explicit_name() {
     let fixture = Fixture::new();
     fixture.install_identity();
     let failed = fixture
@@ -447,7 +458,7 @@ fn discovery_failure_is_cleaned_up_and_explicit_name_pairs_offline() {
     let error = String::from_utf8_lossy(&failed.stderr);
     assert!(error.contains("synthetic SSH failure"), "{error}");
     assert!(
-        error.contains("authorized this submitter") && error.contains("--worker NAME"),
+        error.contains("worker administrator has approved this submitter"),
         "{error}"
     );
     fixture.assert_probe_cleaned();
@@ -465,15 +476,23 @@ fn discovery_failure_is_cleaned_up_and_explicit_name_pairs_offline() {
     fixture.assert_probe_cleaned();
     fs::remove_file(fixture.root.join("probe-path")).unwrap();
 
-    let offline = fixture
-        .configured_route("offline-name", "localhost")
-        .arg("--preview")
-        .env("fixture_discovery_failure", "yes")
-        .output()
-        .unwrap();
-    assert!(offline.status.success(), "{offline:?}");
-    assert!(String::from_utf8_lossy(&offline.stdout).contains("Worker offline-name"));
-    assert!(!fixture.root.join("probe-path").exists());
+    for preview in [true, false] {
+        let mut command = fixture.configured_route("offline-name", "localhost");
+        command.env("fixture_discovery_failure", "yes");
+        let offline = if preview {
+            command.arg("--preview").output().unwrap()
+        } else {
+            run_in_terminal(&mut command, b"y\n")
+        };
+        assert!(!offline.status.success(), "{offline:?}");
+        assert!(offline.stdout.is_empty(), "{offline:?}");
+        assert!(String::from_utf8_lossy(&offline.stderr).contains("synthetic SSH failure"));
+        fixture.assert_probe_cleaned();
+        assert!(!fixture
+            .home
+            .join(".config/vog-offload/offline-name")
+            .exists());
+    }
     assert!(!fixture.home.join(".local").exists());
 }
 
@@ -509,6 +528,34 @@ fn discovered_worker_is_saved_under_its_reported_name_after_confirmation() {
     );
     let config = fs::read_to_string(worker.join("ssh_config")).unwrap();
     assert!(!config.contains("vog-offload-discovery"), "{config}");
+
+    let pairing_files = ["client.json", "known_hosts", "ssh_config"]
+        .map(|file| (file, fs::read(worker.join(file)).unwrap()));
+    let rejected = run_in_terminal(
+        fixture
+            .configured_route("reported-worker", "localhost")
+            .env("fixture_discovered_worker", "unexpected-worker"),
+        b"y\n",
+    );
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(rejected.stdout.is_empty(), "{rejected:?}");
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        error.contains("expected worker reported-worker from --worker NAME"),
+        "{error}"
+    );
+    assert!(
+        error.contains("authenticated worker reported unexpected-worker"),
+        "{error}"
+    );
+    fixture.assert_probe_cleaned();
+    assert!(!fixture
+        .home
+        .join(".config/vog-offload/unexpected-worker")
+        .exists());
+    for (file, contents) in pairing_files {
+        assert_eq!(fs::read(worker.join(file)).unwrap(), contents);
+    }
 }
 
 #[test]
@@ -627,11 +674,7 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
         "{plan}"
     );
     assert!(
-        plan.contains("After the worker administrator authorizes access"),
-        "{plan}"
-    );
-    assert!(
-        plan.contains("run voff status --host remote to verify it"),
+        plan.contains("Run voff status --host remote to list your jobs on this worker."),
         "{plan}"
     );
     let other_host_key = fixture.root.join("other-host");
@@ -644,6 +687,10 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
     let other = run_in_terminal(
         fixture
             .configured_route("other", "other.example")
+            .env(
+                "fixture_discovery_host_key",
+                other_host_key.with_extension("pub"),
+            )
             .arg("--host-key")
             .arg(other_host_key.with_extension("pub")),
         b"y\n",

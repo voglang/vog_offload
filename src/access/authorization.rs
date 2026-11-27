@@ -258,13 +258,13 @@ fn private_file(parent: &File, name: &str, uid: libc::uid_t) -> Option<File> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn safe_acl(_file: &File, _private: bool) -> bool {
+pub(super) fn safe_acl(_file: &File, _private: bool) -> bool {
     // POSIX ACL masks cannot grant group or other write outside the mode bits.
     true
 }
 
 #[cfg(target_os = "macos")]
-fn safe_acl(file: &File, private: bool) -> bool {
+pub(super) fn safe_acl(file: &File, private: bool) -> bool {
     use libc::{c_int, c_uint, c_void};
     use std::io;
 

@@ -89,6 +89,10 @@ access_lock=$install_dir/.access.lock
 access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
 installed_binary=$install_dir/vog-offload
+enrollment_dir=$install_dir/enrollment
+enrollment_label=org.voglang.voff-enrollment
+enrollment_plist=${install_dir%/*}/LaunchDaemons/$enrollment_label.plist
+enrollment_service=system/$enrollment_label
 binary_action=
 ssh_access_group=com.apple.access_ssh
 
@@ -181,6 +185,91 @@ set -eu
 export HOME=$home
 exec $install_dir/lifecycle-nono $install_dir/nono $install_dir/lifecycle-profile.json "\$1"
 LAUNCHER
+}
+
+render_enrollment_plist() {
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$enrollment_label</string>
+    <key>ProgramArguments</key><array>
+        <string>$installed_binary</string>
+        <string>__enrollment-serve</string>
+    </array>
+    <key>UserName</key><string>$account</string>
+    <key>GroupName</key><string>$account</string>
+    <key>KeepAlive</key><true/>
+    <key>Umask</key><integer>63</integer>
+</dict>
+</plist>
+PLIST
+}
+
+enrollment_status() {
+    local mode contents
+    if exists "$enrollment_dir"; then
+        [ ! -L "$enrollment_dir" ] && [ -d "$enrollment_dir" ] ||
+            fail "expected a private enrollment directory at $enrollment_dir"
+        without_acl "$enrollment_dir"
+        mode=$(stat -f '%u %g %Lp' "$enrollment_dir") || fail "cannot inspect $enrollment_dir"
+        case "$mode" in
+            "$uid $uid 700") [ -n "$user_record" ] || fail 'enrollment directory has no matching worker account' ;;
+            '0 0 700')
+                if [ -r "$enrollment_dir" ]; then
+                    contents=$(ls -A "$enrollment_dir") || fail "cannot inspect $enrollment_dir"
+                    [ -z "$contents" ] || fail "unexpected contents in root-owned $enrollment_dir"
+                fi
+                ;;
+            *) fail "unexpected enrollment directory permissions at $enrollment_dir" ;;
+        esac
+    fi
+    file_status "$enrollment_plist" 644 "$(render_enrollment_plist | digest)"
+    enrollment_launchd_status
+}
+
+enrollment_launchd_status() {
+    local details
+    enrollment_loaded=no enrollment_pid=
+    if details=$(launchctl print "$enrollment_service" 2>/dev/null); then
+        exists "$enrollment_plist" &&
+            [ "$(printf '%s\n' "$details" | sed -n 's/^[[:blank:]]*path = //p')" = "$enrollment_plist" ] ||
+            fail "unrecognized launchd service at $enrollment_service"
+        enrollment_loaded=yes
+        enrollment_pid=$(printf '%s\n' "$details" | awk '/^[[:blank:]]*pid = [1-9][0-9]*$/ {print $3}')
+    fi
+}
+
+enrollment_endpoints() {
+    lsof -nP -a -p "$1" -iTCP:41773 -sTCP:LISTEN -Fn 2>/dev/null | awk '
+        /^n(127\.0\.0\.1|\[::1\]):41773$/ { print "loopback " substr($0, 2); next }
+        /^n100\.[0-9]+\.[0-9]+\.[0-9]+:41773$/ {
+            split(substr($0, 2), address, /[.:]/)
+            if (address[2] >= 64 && address[2] <= 127 && address[3] <= 255 && address[4] <= 255)
+                print "tailnet " substr($0, 2)
+        }
+        tolower($0) ~ /^n\[fd7a:115c:a1e0:[0-9a-f:]+\]:41773$/ { print "tailnet " substr($0, 2) }
+    '
+}
+
+verify_enrollment_listener() {
+    local attempt endpoints deadline=$((SECONDS + 6))
+    loopback_listeners= tailnet_listeners=
+    for attempt in {1..25}; do
+        enrollment_launchd_status
+        endpoints=
+        if [[ "$enrollment_pid" =~ ^[1-9][0-9]*$ ]]; then
+            endpoints=$(enrollment_endpoints "$enrollment_pid") || endpoints=
+        fi
+        loopback_listeners=$(printf '%s\n' "$endpoints" | sed -n 's/^loopback //p')
+        tailnet_listeners=$(printf '%s\n' "$endpoints" | sed -n 's/^tailnet //p')
+        if [ -n "$loopback_listeners" ] && [ -n "$tailnet_listeners" ]; then return; fi
+        if [ "$attempt" -eq 25 ] || [ "$SECONDS" -ge "$deadline" ]; then break; fi
+        sleep 0.25
+    done
+    [ -n "$loopback_listeners" ] ||
+        fail "launchd loaded $enrollment_service but its process is not listening on loopback TCP port 41773"
 }
 
 render_ssh_rule() {
@@ -516,23 +605,18 @@ ssh_include() {
     return 0
 }
 
-complete_installation() {
-    [ -n "$user_record" ] && [ -n "$group_record" ] &&
-        [ -d "$home" ] && [ -d "$state" ] || return 1
-    local path
-    for path in "$access_lock" "$key_file" "$worker_config" "$installed_binary" \
-        "$install_dir/nono" "$install_dir/lifecycle-profile.json" "$install_dir/lifecycle-nono" \
-        "$install_dir/launch-lifecycle" "$entry" "$sshd_rule"; do
-        exists "$path" || return 1
-    done
-}
-
 controller_status() {
     if [ -z "$binary_action" ]; then
-        if complete_installation; then
+        if exists "$installed_binary"; then
             file_permissions "$installed_binary" 755
-            binary_hash=$(digest <"$installed_binary") || fail "cannot read $installed_binary"
-            binary_action=retain
+            binary_old_hash=$(digest <"$installed_binary") || fail "cannot read $installed_binary"
+            if "$installed_binary" __enrollment-serve --check >/dev/null 2>&1; then
+                binary_hash=$binary_old_hash
+                binary_action=retain
+            else
+                binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
+                binary_action=upgrade
+            fi
         else
             binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
             binary_action=install
@@ -541,7 +625,12 @@ controller_status() {
     if [ "$binary_action" = retain ]; then
         [ -s "$installed_binary" ] || fail "missing or empty retained controller at $installed_binary"
     fi
-    file_status "$installed_binary" 755 "$binary_hash"
+    if [ "$binary_action" = upgrade ]; then
+        [ -f "$installed_binary" ] || fail 'the installed controller disappeared after preview'
+        file_status "$installed_binary" 755 "$binary_old_hash"
+    else
+        file_status "$installed_binary" 755 "$binary_hash"
+    fi
 }
 
 preflight() {
@@ -549,6 +638,9 @@ preflight() {
     for path in / /Library /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
         root_path "$path" directory
     done
+    if exists "${enrollment_plist%/*}"; then
+        root_path "${enrollment_plist%/*}" directory
+    fi
     root_path "$sshd_main" file
     ssh_include
     directory_status "$install_dir"
@@ -557,6 +649,7 @@ preflight() {
     read_identity
     account_status
     state_status
+    enrollment_status
     if legacy_installation; then fail_legacy_installation; fi
     access_status
     controller_status
@@ -614,9 +707,16 @@ Worker provisioning plan
   Bundled nono policy SHA-256 $profile_hash
   Account-only SSH rule $sshd_rule
   Public-key authentication, a forced command, no forwarding or PTY
+  Private enrollment inbox $enrollment_dir for $account
+  Enrollment listener on TCP port 41773 as $account via $enrollment_plist
 PLAN
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
+elif [ "$binary_action" = upgrade ]; then
+    printf '  Replace the installed controller at %s to add enrollment support\n' "$installed_binary"
+fi
+if [ "$enrollment_loaded" = no ]; then
+    printf '  Start the enrollment listener at %s\n' "$enrollment_service"
 fi
 if [ "$password_redacted" = yes ]; then
     printf '  Verify worker password state with administrator privileges before applying\n'
@@ -656,7 +756,7 @@ directory_status "$install_dir"
 lock=$install_dir/.provision.lock
 if exists "$lock"; then root_path "$lock" file; fi
 shlock -f "$lock" -p "$$" || fail 'another provisioning process holds the worker lock'
-stage= ssh_stage= remove_rule=no
+stage= ssh_stage= enrollment_stage= remove_rule=no
 cleanup() {
     if [ "$remove_rule" = yes ] &&
         [ -f "$sshd_rule" ] && [ ! -L "$sshd_rule" ] &&
@@ -664,6 +764,7 @@ cleanup() {
         rm -f "$sshd_rule"
     fi
     if [ -n "$ssh_stage" ]; then rm -f "$ssh_stage"; fi
+    if [ -n "$enrollment_stage" ]; then rm -f "$enrollment_stage"; fi
     if [ -n "$stage" ]; then rm -rf "$stage"; fi
     rm -f "$lock"
 }
@@ -689,8 +790,11 @@ stage_input() {
     [ "$(digest <"$staged")" = "$hash" ] || fail "input changed after preview at $path"
 }
 
-if [ "$binary_action" = install ]; then
+if [ "$binary_action" != retain ]; then
     stage_input "$binary" "$binary_hash" "$stage/vog-offload"
+    chmod 755 "$stage/vog-offload"
+    "$stage/vog-offload" __enrollment-serve --check >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support enrollment'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
@@ -772,7 +876,6 @@ GROUP
     [ -n "$group_record" ] || fail "Open Directory did not create the $account group"
     changed=1
 fi
-
 if [ -z "$user_record" ]; then
     # Exclude AuthMethod and Password fields so import sets up no password
     # authentication. Ignore concurrent conflicting names and numeric IDs.
@@ -797,8 +900,27 @@ if [ "$(stat -f %u "$state")" = 0 ]; then
 fi
 state_status
 
+if ! exists "$enrollment_dir"; then
+    mkdir -m 700 "$enrollment_dir"
+    changed=1
+fi
+enrollment_status
+if [ "$(stat -f %u "$enrollment_dir")" = 0 ]; then
+    chown "$uid:$uid" "$enrollment_dir"
+    changed=1
+fi
+enrollment_status
+
 if [ "$binary_action" = install ]; then
     publish "$installed_binary" 755 "$stage/vog-offload"
+elif [ "$binary_action" = upgrade ]; then
+    if [ "$enrollment_loaded" = yes ]; then
+        fail 'cannot replace the controller while the enrollment listener is loaded'
+    fi
+    controller_status
+    mv -f "$stage/vog-offload" "$installed_binary" || fail 'cannot replace the installed controller'
+    binary_action=retain
+    changed=1
 fi
 publish "$install_dir/nono" 755 "$stage/nono"
 publish "$install_dir/lifecycle-profile.json" 644 "$stage/lifecycle-profile.json"
@@ -817,6 +939,23 @@ if ! exists "$access_lock"; then
 fi
 access_status
 
+if ! exists "$enrollment_plist"; then
+    ensure_directory "${enrollment_plist%/*}"
+    root_path "${enrollment_plist%/*}" directory
+    enrollment_stage=$(mktemp "${enrollment_plist%/*}/.vog-offload.XXXXXXXX")
+    render_enrollment_plist >"$enrollment_stage"
+    plutil -lint "$enrollment_stage" >/dev/null || fail 'invalid enrollment launchd configuration'
+    publish "$enrollment_plist" 644 "$enrollment_stage"
+fi
+enrollment_status
+if [ "$enrollment_loaded" = no ]; then
+    launchctl bootstrap system "$enrollment_plist" || fail 'cannot start the enrollment listener'
+    enrollment_status
+    [ "$enrollment_loaded" = yes ] || fail 'cannot verify that launchd loaded the enrollment listener'
+    changed=1
+fi
+verify_enrollment_listener
+
 check_remote_login_plan
 if [ "$planned_membership" = missing ] && [ "$current_membership" = missing ]; then
     [ -n "$user_record" ] && [ -n "$group_record" ] && exists "$access_lock" ||
@@ -834,6 +973,16 @@ if [ "$changed" -eq 0 ]; then
 else
     printf '%s\n' 'Worker installation applied.'
 fi
+while IFS= read -r endpoint; do
+    printf 'Loopback enrollment is listening at %s.\n' "$endpoint"
+done <<<"$loopback_listeners"
+if [ -n "$tailnet_listeners" ]; then
+    while IFS= read -r endpoint; do
+        printf 'Tailnet enrollment is listening at %s.\n' "$endpoint"
+    done <<<"$tailnet_listeners"
+else
+    printf '%s\n' 'Tailnet enrollment is unavailable. Check that Tailscale is connected and its status is available to voffworker, then rerun sudo voff worker provision to recheck.'
+fi
 
 if launchctl print-disabled system 2>/dev/null | grep -Fq '"com.openssh.sshd" => disabled'; then
     printf '%s\n' 'Remote Login is disabled. Review System Settings > General > Sharing > Remote Login.'
@@ -845,7 +994,7 @@ fi
 if [ -z "$planned_group" ]; then
     printf '%s\n' 'Review the host Remote Login access list before enabling access.'
 fi
-printf '%s\n' 'Authorize each submitter on this worker with sudo voff worker authorize submitter.'
+printf '%s\n' 'Approve pending access requests on this worker with sudo voff worker authorize submitter.'
 printf '%s\n' 'On each authorized submitter, run voff submitter pair worker with the worker address and independently verified SSH host public key to discover its name.'
 printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
 printf '%s\n' 'Run the lifecycle and isolation checks before admitting jobs.'

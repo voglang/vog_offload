@@ -1,6 +1,9 @@
 mod access;
-mod access_remote;
 mod client;
+mod enrollment_client;
+mod enrollment_interface;
+mod enrollment_network;
+mod enrollment_server;
 mod local_address;
 mod provision;
 mod worker;
@@ -14,6 +17,7 @@ Provision this machine as a submitter or worker. Pair a worker from the submitte
 
 On the submitter
   voff submitter provision [--name NAME] [--preview]
+  voff submitter share-key [--address HOST]
   voff submitter pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
@@ -23,19 +27,16 @@ On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
   sudo voff worker status
   sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
-  voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
-  voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
-
-To authorize or revoke remotely, run from an administrator's machine and pass
---admin-host ALIAS for each worker's administrative SSH account.
+  sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT] [--expires YYYYMMDDHHMMSSZ] [--preview]
+  sudo voff worker revoke submitter [--name NAME] [--preview]
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 With one paired worker, status and jobs use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
-Use --name NAME for the role being provisioned. Provisioning and pairing
-prompt for omitted inputs in a terminal. Use --help after a command to see
-its options and defaults.
+Use --name NAME for the role being provisioned. Provisioning, sharing keys
+and pairing prompt for omitted inputs in a terminal. Use --help after a
+command to see its options and defaults.
 
 Internal worker endpoint
   voff worker WORKER.json
@@ -46,18 +47,19 @@ The lifecycle smoke runs a fixed synthetic build on the configured worker.";
 const SUBMITTER_USAGE: &str = "\
 Run on the submitter as the regular user.
   voff submitter provision --help
-  voff submitter pair worker --help";
+  voff submitter share-key --help
+  voff submitter pair worker --help
+
+Share a pending enrollment request over Tailscale or loopback, have the worker
+administrator approve it, then pair by authenticating to the worker.";
 
 const WORKER_USAGE: &str = "\
 Run on the worker as administrator.
   voff worker provision --help
   voff worker status --help
   voff worker uninstall --help
-  voff worker authorize submitter --help
-  voff worker revoke submitter --help
-
-To authorize or revoke remotely, pass --admin-host ALIAS for each worker's
-administrative SSH account from an administrator's machine.";
+  sudo voff worker authorize submitter --help
+  sudo voff worker revoke submitter --help";
 
 const WORKER_STATUS_USAGE: &str = "\
 List active, inactive, and uncertain jobs for all submitters on this worker.
@@ -186,6 +188,9 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [role] if role == "submitter" => println!("{SUBMITTER_USAGE}"),
         [role, flag] if role == "worker" && is_help(flag) => println!("{WORKER_USAGE}"),
         [role, flag] if role == "submitter" && is_help(flag) => println!("{SUBMITTER_USAGE}"),
+        [role, action, opts @ ..] if role == "submitter" && action == "share-key" => {
+            return enrollment_client::share_key(opts);
+        }
         [role, action, opts @ ..] if role == "worker" && action == "status" => match opts {
             [] => return local_worker_status(),
             [flag] if is_help(flag) => println!("{WORKER_STATUS_USAGE}"),
@@ -211,12 +216,16 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 && matches!(action.as_str(), "authorize" | "revoke") =>
         {
             if opts.iter().any(|option| option == "--admin-host") {
-                return access_remote::admin(action, opts);
+                return Err(format!(
+                    "unknown option --admin-host. Run sudo voff worker {action} submitter on the worker host."
+                ));
             }
             return access::admin(action, opts);
         }
         [cmd, config] if cmd == "worker" => return worker::serve(Path::new(config)),
         [cmd, config, job] if cmd == "execute" => return worker::execute(Path::new(config), job),
+        [cmd] if cmd == "__enrollment-serve" => return enrollment_server::serve(),
+        [cmd, flag] if cmd == "__enrollment-serve" && flag == "--check" => return Ok(()),
         [cmd, config, submitter] if cmd == "__discover-worker" => {
             let name = client::discover_worker(Path::new(config), submitter)?;
             println!("{name}");

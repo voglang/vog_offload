@@ -16,10 +16,10 @@ use the local OpenSSH server's Ed25519 host public key. If the local key is
 missing, provide an independently verified key file. Remote or unconfirmed
 addresses always need an independently verified key file. Use --host-key FILE
 to supply the file explicitly.
-After the worker administrator runs voff worker authorize submitter, pairing
-discovers the worker name over pinned SSH. Supply --worker NAME to pair offline
-or before authorization.
-Use --preview to inspect the plan. Preview also discovers the name when omitted.
+After the worker administrator approves the access request, pairing connects
+over pinned SSH and verifies the worker's reported name. Supply --worker NAME
+to require a particular name from that connection.
+Use --preview to inspect the plan. Preview also verifies the connection.
 Application requires confirmation. Run voff status --host NAME to verify access.
 EOF
         return
@@ -32,7 +32,8 @@ In a terminal, provisioning asks for the submitter name on first run unless you 
 --name. Press Return to use the local hostname. Without a terminal, the
 hostname is the default. Reruns keep the saved name and key.
 Use --preview to inspect the plan. Application requires confirmation.
-Use voff submitter pair worker on this machine after provisioning the submitter.
+Use voff submitter share-key to create an access request for the worker administrator.
+After approval, run voff submitter pair worker on this machine.
 EOF
 }
 
@@ -430,8 +431,8 @@ setup_identity() {
         printf '\nSubmitter identity is ready.\n'
     fi
     printf '\nSubmitter name: %s\nPublic key: %s\n' "$submitter" "$public_key"
-    printf 'Give the worker administrator the submitter name and public key to authorize access.\n'
-    printf 'Then run voff submitter pair worker on this machine to discover and configure the worker.\n'
+    printf 'Run voff submitter share-key to create an access request for the worker administrator.\n'
+    printf 'After approval, run voff submitter pair worker on this machine.\n'
 }
 
 check_route_identity() {
@@ -510,7 +511,7 @@ validate_route_storage() {
 }
 
 add_route() {
-    local alias setup state artifacts known_hosts ssh_config client_config pinned_key fingerprint endpoint
+    local alias setup state artifacts known_hosts ssh_config client_config pinned_key fingerprint endpoint reported_worker
     check_route_identity
     prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
     if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
@@ -518,11 +519,13 @@ add_route() {
         fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
     fi
     read_host_key
-    if [[ -z "$worker" ]]; then
-        worker=$(discover_worker) ||
-            fail 'could not discover the worker name. Verify that the worker administrator has authorized this submitter, or supply --worker NAME to pair offline'
+    reported_worker=$(discover_worker) ||
+        fail 'could not authenticate to the worker. Verify its address and host key and confirm that the worker administrator has approved this submitter'
+    check_name worker "$reported_worker"
+    if [[ -n "$worker" && "$worker" != "$reported_worker" ]]; then
+        fail "expected worker $worker from --worker NAME, but the authenticated worker reported $reported_worker"
     fi
-    check_name worker "$worker"
+    worker=$reported_worker
     alias=vog-offload-$worker
     setup=$offload_parent/$worker
     state=$state_root/$worker
@@ -562,8 +565,7 @@ add_route() {
         printf '\nPreview only. No changes applied.\n'
         return
     fi
-    printf '\nIf you need access, give the worker administrator submitter name %s and public key %s.\n' "$submitter" "$public_key"
-    printf 'After the worker administrator authorizes access, run voff status --host %q to verify it.\n' "$worker"
+    printf '\nRun voff status --host %q to list your jobs on this worker.\n' "$worker"
 }
 
 if "$route_only"; then add_route; else setup_identity; fi

@@ -11,7 +11,10 @@ use std::path::Path;
 use std::process::Command;
 
 mod authorization;
+mod enrollment;
 pub(crate) use authorization::authorization_input;
+pub(crate) use enrollment::record_enrollment_request;
+use enrollment::{choose_request, valid_fingerprint, PendingRequest, Queue};
 
 const INSTALL_DIR: &str = "/Library/VogOffload";
 const LEDGER: &str = "authorized_keys";
@@ -24,14 +27,14 @@ const KEY_TYPE: &str = "ssh-ed25519";
 const KEY_PREFIX: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const HELP: &str = "Usage:
-  sudo voff worker authorize submitter [--name NAME] [--public-key FILE]
-      [--expires YYYYMMDDHHMMSSZ] [--preview]
+  sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT]
+      [--expires YYYYMMDDHHMMSSZ | --discard] [--preview]
   sudo voff worker revoke submitter [--name NAME] [--preview]
 
-In a terminal, enter omitted required inputs and confirm the displayed plan.
-Authorization uses the invoking user's provisioned public key when the name
-matches the saved submitter name. With both flags omitted, that name is the
-default. Pass --public-key FILE (or - for stdin) to use a different key.
+Choose a pending enrollment request by name and key fingerprint.
+Without selection flags, choose from the list in a terminal.
+Review and confirm the displayed plan in a terminal to grant access.
+Use --discard to remove a pending request without granting access.
 An expiry uses UTC. Without --expires, access lasts until revoked.
 The authorization binds an Ed25519 public key to the submitter's name.";
 
@@ -435,7 +438,11 @@ impl Ledger<'_> {
         if contents.len() as u64 > LEDGER_LIMIT {
             return Err("authorization ledger is full".into());
         }
-        let template = self.directory.join(".authorized_keys.XXXXXXXXXXXX");
+        self.publish_managed(LEDGER, 0o644, contents)
+    }
+
+    fn publish_managed(&self, name: &str, mode: u32, contents: &str) -> Result<(), String> {
+        let template = self.directory.join(format!(".{name}.XXXXXXXXXXXX"));
         let mut temporary = CString::new(template.as_os_str().as_bytes())
             .map_err(|_| "invalid authorization directory")?
             .into_bytes_with_nul();
@@ -450,10 +457,10 @@ impl Ledger<'_> {
             if unsafe { libc::fchown(file.as_raw_fd(), self.uid, self.gid) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
             file.write_all(contents.as_bytes())?;
             file.sync_all()?;
-            fs::rename(path, self.directory.join(LEDGER))?;
+            fs::rename(path, self.directory.join(name))?;
             File::open(self.directory)?.sync_all()
         })();
         if result.is_err() {
@@ -464,7 +471,7 @@ impl Ledger<'_> {
 }
 
 // Match the installer's macOS ACL check, including inherited entries.
-fn no_acl(path: &Path) -> Result<(), String> {
+pub(crate) fn no_acl(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let listing = Command::new("/bin/ls")
@@ -613,8 +620,8 @@ pub(crate) fn field(
 }
 
 pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
-    let (mut name, mut path, mut expiry, mut apply) = (None, None, None, None);
-    let mut preview = false;
+    let (mut name, mut fingerprint, mut expiry) = (None, None, None);
+    let (mut preview, mut discard) = (false, false);
     let mut remaining = args.iter().map(String::as_str);
     while let Some(flag) = remaining.next() {
         let slot = match flag {
@@ -626,10 +633,13 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
                 preview = true;
                 continue;
             }
+            "--discard" if action == "authorize" && !discard => {
+                discard = true;
+                continue;
+            }
             "--name" => &mut name,
-            "--public-key" if action == "authorize" => &mut path,
+            "--fingerprint" if action == "authorize" => &mut fingerprint,
             "--expires" if action == "authorize" => &mut expiry,
-            "--apply" => &mut apply,
             _ => return Err(format!("unknown or repeated option {flag}\n{HELP}")),
         };
         let value = remaining
@@ -638,51 +648,62 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("{flag} requires a value"))?;
         crate::once(slot, value, flag)?;
     }
-    if preview && apply.is_some() {
-        return Err("--preview and --apply cannot be combined".into());
+    if expiry.is_some_and(|expiry| !valid_expiry(expiry)) {
+        return Err("--expires requires a valid UTC time in YYYYMMDDHHMMSSZ form".into());
     }
-    if apply.is_some_and(|token| {
-        token.len() != 64
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) {
-        return Err("invalid access plan token".into());
+    if discard && expiry.is_some() {
+        return Err("--discard and --expires cannot be combined".into());
+    }
+    if name.is_some_and(|name| !valid_name(name)) {
+        return Err("invalid submitter name".into());
+    }
+    if action == "authorize" && name.is_some() != fingerprint.is_some() {
+        return Err(
+            "select a pending request with both --name NAME and --fingerprint SHA256:FINGERPRINT"
+                .into(),
+        );
+    }
+    if fingerprint.is_some_and(|fingerprint| !valid_fingerprint(fingerprint)) {
+        return Err("--fingerprint requires an OpenSSH SHA256 fingerprint".into());
     }
     if unsafe { libc::geteuid() } != 0 {
         return Err("worker access administration requires root. Rerun with sudo.".into());
     }
-    let interactive = io::stdin().is_terminal() && apply.is_none();
-    if !interactive && !preview && apply.is_none() {
+    let interactive = io::stdin().is_terminal();
+    if !interactive && !preview {
         return Err(
             "application requires an interactive terminal (use --preview to see the plan)".into(),
         );
     }
-    if expiry.is_some_and(|expiry| !valid_expiry(expiry)) {
-        return Err("--expires requires a valid UTC time in YYYYMMDDHHMMSSZ form".into());
-    }
-    let (name, key) = if action == "authorize" {
-        let (name, key) = authorization_input(name, path, interactive)?;
-        (
-            name,
-            Some(key[KEY_TYPE.len() + 1..key.len() - 1].to_owned()),
-        )
-    } else {
-        let name = field("--name NAME", "Submitter name: ", name, interactive)?;
-        if !valid_name(&name) {
-            return Err("invalid submitter name".into());
+    let ledger = Ledger::installed();
+    if action == "authorize" {
+        let selector = name.zip(fingerprint);
+        if selector.is_none() && !interactive {
+            return Err(
+                "noninteractive preview requires --name NAME and --fingerprint SHA256:FINGERPRINT"
+                    .into(),
+            );
         }
-        (name, None)
-    };
+        let queue = Queue::installed(&ledger)?;
+        ledger.check_retirement()?;
+        let Some(selected) = queue.read()?.select(selector, choose_request)? else {
+            println!("No changes applied.");
+            return Ok(());
+        };
+        if discard {
+            return discard_enrollment(&ledger, &queue, &selected, preview);
+        }
+        return approve_enrollment(&ledger, &queue, &selected, expiry, preview);
+    }
+    let name = field("--name NAME", "Submitter name: ", name, interactive)?;
+    if !valid_name(&name) {
+        return Err("invalid submitter name".into());
+    }
     let request = Request {
         name,
-        key,
-        expiry: expiry.map(str::to_owned),
+        key: None,
+        expiry: None,
     };
-    let ledger = Ledger::installed();
-    if let Some(token) = apply {
-        return apply_plan(&ledger, &request, token);
-    }
     let plan = {
         let _lock = ledger.lock()?;
         ledger.check_retirement()?;
@@ -692,28 +713,89 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
     if plan.replacement.is_none() {
         println!("No changes needed.");
     }
-    if preview {
-        println!("Plan token: {}", plan.token);
+    if preview || plan.replacement.is_none() || !confirm_plan()? {
         return Ok(());
     }
+    let _administration = ledger.lock_administration()?;
+    let _lock = ledger.lock()?;
+    apply_plan(&ledger, &request, &plan.token)?;
+    Ok(())
+}
+
+fn approve_enrollment(
+    ledger: &Ledger<'_>,
+    queue: &Queue,
+    selected: &PendingRequest,
+    expiry: Option<&str>,
+    preview: bool,
+) -> Result<(), String> {
+    let request = selected.grant(expiry);
+    let plan = {
+        let _access = ledger.lock()?;
+        ledger.check_retirement()?;
+        queue.read()?.check_selected(selected)?;
+        request.plan(ledger)?
+    };
+    println!("{}", plan.description);
     if plan.replacement.is_none() {
+        println!(
+            "Access is already granted with these settings. Approval clears this pending request."
+        );
+    }
+    if preview || !confirm_plan()? {
         return Ok(());
     }
-    if !matches!(
+    let _administration = ledger.lock_administration()?;
+    let _access = ledger.lock()?;
+    let _enrollment = queue.lock_for_approval()?;
+    let mut inbox = queue.read()?;
+    inbox.remove(selected)?;
+    // Publish the grant first so an interrupted cleanup leaves a retryable request.
+    apply_plan(ledger, &request, &plan.token)?;
+    queue.dispose_locked(&inbox).map_err(|err| {
+        format!("Worker access is granted, but the pending request could not be cleared: {err}")
+    })?;
+    println!("Enrollment request approved for {}.", request.name);
+    Ok(())
+}
+
+fn discard_enrollment(
+    ledger: &Ledger<'_>,
+    queue: &Queue,
+    selected: &PendingRequest,
+    preview: bool,
+) -> Result<(), String> {
+    println!(
+        "Discard pending enrollment request for {}",
+        selected.description()
+    );
+    if preview || !confirm_plan()? {
+        return Ok(());
+    }
+    let _administration = ledger.lock_administration()?;
+    let _enrollment = queue.lock_for_approval()?;
+    let mut inbox = queue.read()?;
+    inbox.remove(selected)?;
+    queue.dispose_locked(&inbox)?;
+    println!("Pending enrollment request discarded.");
+    Ok(())
+}
+
+fn confirm_plan() -> Result<bool, String> {
+    let confirmed = matches!(
         input("Apply this plan? [y/N] ")?
             .to_ascii_lowercase()
             .as_str(),
         "y" | "yes"
-    ) {
+    );
+    if !confirmed {
         println!("No changes applied.");
-        return Ok(());
     }
-    apply_plan(&ledger, &request, &plan.token)
+    Ok(confirmed)
 }
 
 fn apply_plan(ledger: &Ledger<'_>, request: &Request, token: &str) -> Result<(), String> {
-    let _administration = ledger.lock_administration()?;
-    let _lock = ledger.lock()?;
+    // The caller holds the administration and access locks.
     let plan = request.plan(ledger)?;
     if plan.token != token {
         return Err("worker access plan changed. Preview again before applying.".into());

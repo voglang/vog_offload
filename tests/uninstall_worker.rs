@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCRIPT: &str = concat!(
@@ -30,14 +31,16 @@ struct Worker {
 
 impl Worker {
     fn new(account: &str, submitter: Option<&str>) -> Self {
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("vog-uninstall-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "vog-uninstall-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
+        ));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         let root_str = root.to_str().unwrap();
         let mut script = SCRIPT.to_owned();
@@ -72,6 +75,7 @@ impl Worker {
             ("operator/.config", 0o700),
             ("library", 0o755),
             ("library/install", 0o755),
+            ("library/LaunchDaemons", 0o755),
             ("db", 0o755),
             ("db/data", 0o755),
             ("db/data/home", 0o755),
@@ -183,7 +187,8 @@ case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
             "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|\
-            "$FIXTURE/db/vog-offload-archive/"*/data/state|"$FIXTURE/db/vog-offload-archive/"*/data/state/*) ids='601 601' ;;
+            "$FIXTURE/db/vog-offload-archive/"*/data/state|"$FIXTURE/db/vog-offload-archive/"*/data/state/*|\
+            "$FIXTURE/library/install/enrollment"|"$FIXTURE/db/vog-offload-archive/"*/install/enrollment) ids='601 601' ;;
             *) ids='0 0' ;;
         esac
         case "$3" in
@@ -214,11 +219,24 @@ exec /bin/ls "$@"
 if [ "${FAIL_QUIESCED_PROCESS_CHECK-no}" = yes ] && [ ! -f "$FIXTURE/library/install/ssh-entry" ]; then
     exit 2
 fi
+found=no
+if [ -f "$FIXTURE/directory/enrollment-loaded" ]; then
+    printf '%s\n' '4321 vog-offload' '4322 tailscale' '4323 fixture-grandchild'
+    found=yes
+fi
 if [ "${ACTIVE_PROCESS-no}" = yes ]; then
     printf '%s\n' '1234 fixture-process'
-else
-    exit 1
+    found=yes
 fi
+[ "$found" = yes ]
+"#,
+            ),
+            (
+                "ps",
+                r#"
+[ "$*" = '-axo pid=,ppid=' ]
+[ -f "$FIXTURE/directory/enrollment-loaded" ]
+printf '%s\n' '1234 1' '4321 1' '4322 4321' '4323 4322'
 "#,
             ),
             (
@@ -394,8 +412,21 @@ exec /usr/bin/shlock "$@"
             (
                 "launchctl",
                 r#"
-printf '%s\n' "$*" >>"$FIXTURE/directory/launchctl"
-exit 95
+case "$*" in
+    'print system/org.voglang.voff-enrollment')
+        [ -f "$FIXTURE/directory/enrollment-loaded" ] || exit 1
+        printf '\tpath = %s\n\tpid = 4321\n' "$FIXTURE/library/LaunchDaemons/org.voglang.voff-enrollment.plist"
+        ;;
+    'bootout system/org.voglang.voff-enrollment')
+        [ -f "$FIXTURE/directory/enrollment-loaded" ]
+        [ -f "$FIXTURE/directory/user" ]
+        [ -f "$FIXTURE/library/install/enrollment/pending_enrollments" ]
+        [ -f "$FIXTURE/library/.vog-offload-retiring" ]
+        if [ "${FAIL_ENROLLMENT_BOOTOUT-no}" = yes ]; then exit 95; fi
+        rm "$FIXTURE/directory/enrollment-loaded"
+        ;;
+    *) printf '%s\n' "$*" >>"$FIXTURE/directory/launchctl"; exit 95 ;;
+esac
 "#,
             ),
         ] {
@@ -421,6 +452,37 @@ exit 95
 
     fn pending(&self) -> PathBuf {
         self.root.join("library/.vog-offload-retiring")
+    }
+
+    fn seed_enrollment(&self) -> PathBuf {
+        let inbox = self.root.join("library/install/enrollment");
+        DirBuilder::new().mode(0o700).create(&inbox).unwrap();
+        self.file(
+            inbox.join("pending_enrollments"),
+            b"pending request\n",
+            0o600,
+        );
+        self.file("directory/enrollment-loaded", b"", 0o600);
+        let plist = self
+            .root
+            .join("library/LaunchDaemons/org.voglang.voff-enrollment.plist");
+        let binary = self.root.join("library/install/vog-offload");
+        self.file(
+            &plist,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>org.voglang.voff-enrollment</string>
+<key>UserName</key><string>voffworker</string>
+<key>GroupName</key><string>voffworker</string>
+<key>ProgramArguments</key><array><string>{}</string><string>__enrollment-serve</string></array>
+</dict></plist>
+"#,
+                binary.display()
+            ),
+            0o644,
+        );
+        plist
     }
 
     fn seed_interrupted_parent_rename(&self) {
@@ -533,6 +595,8 @@ fn assert_retired(worker: &Worker) {
         "directory/user",
         "directory/group",
         "directory/launchctl",
+        "directory/enrollment-loaded",
+        "library/LaunchDaemons/org.voglang.voff-enrollment.plist",
     ] {
         assert!(!worker.root.join(path).exists(), "unexpected {path}");
     }
@@ -641,6 +705,52 @@ fn planned_archive(output: &Output) -> PathBuf {
 }
 
 #[test]
+fn uninstalls_enrollment_only_after_confirmation_and_can_retry_a_failed_stop() {
+    let worker = Worker::new("voffworker", None);
+    let plist = worker.seed_enrollment();
+    let inbox = worker.root.join("library/install/enrollment");
+    let loaded = worker.root.join("directory/enrollment-loaded");
+
+    let preview = worker.run(&["--preview", "--delete-data"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("Stop the enrollment listener"), "{plan}");
+    assert!(plan.contains("and its pending requests"), "{plan}");
+    assert!(!plan.contains("Activity check"), "{plan}");
+    assert!(plist.is_file() && loaded.is_file() && inbox.is_dir());
+
+    let declined = worker.run(&["--delete-data"], b"n\n", None);
+    assert!(declined.status.success(), "{declined:?}");
+    assert!(plist.is_file() && loaded.is_file() && inbox.is_dir());
+    assert_active(&worker);
+
+    let busy = worker.run(&["--delete-data"], b"DELETE\n", Some("ACTIVE_PROCESS"));
+    assert!(!busy.status.success(), "{busy:?}");
+    let error = String::from_utf8_lossy(&busy.stderr);
+    assert!(error.contains("fixture-process"), "{error}");
+    assert!(
+        !error.contains("tailscale") && !error.contains("fixture-grandchild"),
+        "{error}"
+    );
+    assert!(plist.is_file() && loaded.is_file() && inbox.is_dir());
+    assert_active(&worker);
+
+    let failed = worker.run(
+        &["--delete-data"],
+        b"DELETE\n",
+        Some("FAIL_ENROLLMENT_BOOTOUT"),
+    );
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot stop the enrollment listener"));
+    assert!(plist.is_file() && loaded.is_file() && inbox.is_dir());
+    assert!(worker.pending().is_file() && worker.job().is_dir());
+
+    let resumed = worker.run(&["--delete-data"], b"DELETE\n", None);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert_retired(&worker);
+}
+
+#[test]
 fn previews_declines_and_archives_current_and_legacy_workers() {
     for (account, owner) in [
         ("voffworker", None),
@@ -648,6 +758,9 @@ fn previews_declines_and_archives_current_and_legacy_workers() {
         ("vogworker", Some("legacy-owner")),
     ] {
         let worker = Worker::new(account, owner);
+        if account == "voffworker" {
+            worker.seed_enrollment();
+        }
         let preview = worker.run(&["--preview"], b"", None);
         assert!(preview.status.success(), "{preview:?}");
         assert!(preview.stderr.is_empty(), "{preview:?}");

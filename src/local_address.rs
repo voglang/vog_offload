@@ -62,7 +62,7 @@ impl Interfaces {
 }
 
 // `address` is null or one of the sockaddr pointers returned by getifaddrs.
-unsafe fn interface_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
+pub(crate) unsafe fn interface_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
     if address.is_null() {
         return None;
     }

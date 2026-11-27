@@ -9,6 +9,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCRIPT: &str = include_str!("../scripts/provision-worker");
@@ -23,13 +24,15 @@ struct WorkerFixture {
 
 impl WorkerFixture {
     fn new() -> Self {
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "vog-worker-{}-{}",
+            "vog-worker-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
         ));
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         let path = root.to_str().unwrap().to_owned();
@@ -65,7 +68,13 @@ impl WorkerFixture {
             .replace(intel_homebrew, &format!("{path}/intel-homebrew-nono"))
             .replace(user_check, "0");
         let fixture = Self { root, script };
-        for name in ["commands", "ssh", "ssh/sshd_config.d", "account"] {
+        for name in [
+            "commands",
+            "ssh",
+            "ssh/sshd_config.d",
+            "account",
+            "LaunchDaemons",
+        ] {
             fs::create_dir(fixture.root.join(name)).unwrap();
         }
         fs::write(
@@ -119,10 +128,14 @@ esac
             r#"
 case "${*: -1}" in
     "$FIXTURE"*)
-        if [ "${*: -1}" = "$FIXTURE/data/state" ] && [ -f "$FIXTURE/account/state-owner" ]; then
-            read -r uid gid <"$FIXTURE/account/state-owner"
-        else
-            uid=0 gid=0
+        uid=0 gid=0
+        case "${*: -1}" in
+            "$FIXTURE/data/state") owner=state-owner ;;
+            "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
+            *) owner= ;;
+        esac
+        if [ -n "$owner" ] && [ -f "$FIXTURE/account/$owner" ]; then
+            read -r uid gid <"$FIXTURE/account/$owner"
         fi
         case "$2" in
             "%u %g %Lp %l") set -- "$1" "$uid $gid %Lp %l" "$3" ;;
@@ -137,8 +150,12 @@ exec /usr/bin/stat "$@"
         fixture.tool(
             "chown",
             r#"
-[ "$2" = "$FIXTURE/data/state" ]
-printf '%s\n' "${1/:/ }" >"$FIXTURE/account/state-owner"
+case "$2" in
+    "$FIXTURE/data/state") owner=state-owner ;;
+    "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
+    *) exit 98 ;;
+esac
+printf '%s\n' "${1/:/ }" >"$FIXTURE/account/$owner"
 "#,
         );
         fixture.tool(
@@ -260,10 +277,44 @@ printf '%s\n' voffworker >>"$FIXTURE/account/ssh-members"
 case "$*" in
     'print-disabled system') printf '%s\n' '"com.openssh.sshd" => disabled' ;;
     'print system/com.openssh.sshd') exit 1 ;;
+    'print system/org.voglang.voff-enrollment')
+        [ -f "$FIXTURE/account/enrollment-loaded" ] || exit 1
+        printf '\tpath = %s\n\tpid = 2610\n' "$FIXTURE/LaunchDaemons/org.voglang.voff-enrollment.plist"
+        ;;
+    "bootstrap system $FIXTURE/LaunchDaemons/org.voglang.voff-enrollment.plist")
+        [ -f "$FIXTURE/install/.access.lock" ] && [ -f "$FIXTURE/account/user" ]
+        [ "$(cat "$FIXTURE/account/enrollment-owner")" = '601 601' ]
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$3")" = voffworker ]
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :GroupName' "$3")" = voffworker ]
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$3")" = "$FIXTURE/install/vog-offload" ]
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$3")" = __enrollment-serve ]
+        if [ "${FAIL_ENROLLMENT_BOOTSTRAP-}" = yes ]; then exit 99; fi
+        : >"$FIXTURE/account/enrollment-loaded"
+        printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-starts"
+        ;;
     *) printf '%s\n' "$*" >>"$FIXTURE/account/launchctl-changes"; exit 97 ;;
 esac
 "#,
         );
+        fixture.tool(
+            "lsof",
+            r#"
+[ "$*" = '-nP -a -p 2610 -iTCP:41773 -sTCP:LISTEN -Fn' ]
+[ -f "$FIXTURE/account/enrollment-loaded" ]
+[ "${FAIL_ENROLLMENT_LISTEN-no}" = no ]
+printf '%s\n' 'p2610' 'n127.0.0.1:41773' 'n[::1]:41773'
+if [ "${ONLY_LOOPBACK_ENROLLMENT-no}" = yes ]; then
+    printf '%s\n' 'n*:41773' 'n100.63.1.2:41773' 'n100.128.1.2:41773' 'n[fd7a:115c:a1e1::2]:41773'
+    exit 0
+fi
+if [ "${DELAY_ENROLLMENT_DISCOVERY-no}" = yes ] && [ ! -f "$FIXTURE/account/discovery-started" ]; then
+    : >"$FIXTURE/account/discovery-started"
+    exit 0
+fi
+printf '%s\n' 'n100.64.1.2:41773' 'n[fd7a:115c:a1e0::2]:41773'
+"#,
+        );
+        fixture.tool("sleep", "[ \"$*\" = 0.25 ]");
         fixture.tool(
             "sshd",
             r#"
@@ -751,6 +802,103 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(!drift.status.success(), "{drift:?}");
     assert!(String::from_utf8_lossy(&drift.stderr).contains("existing file differs"));
     assert_eq!(fs::read_to_string(config).unwrap(), "{}\n");
+}
+
+#[test]
+fn enrollment_provision_upgrades_an_old_controller_and_resumes_bootstrap() {
+    let fixture = WorkerFixture::new();
+    let initial = fixture.run(None);
+    assert!(initial.status.success(), "{initial:?}");
+
+    let controller = fixture.root.join("install/vog-offload");
+    let plist = fixture
+        .root
+        .join("LaunchDaemons/org.voglang.voff-enrollment.plist");
+    let loaded = fixture.root.join("account/enrollment-loaded");
+    let ledger = fixture.root.join("install/authorized_keys");
+    let ledger_before = fs::read(&ledger).unwrap();
+    for path in [
+        &plist,
+        &loaded,
+        &fixture.root.join("account/enrollment-starts"),
+    ] {
+        fs::remove_file(path).unwrap();
+    }
+    let old_controller = b"#!/bin/sh\nexit 2\n";
+    fs::write(&controller, old_controller).unwrap();
+
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("to add enrollment support"), "{plan}");
+    assert!(plan.contains("TCP port 41773 as voffworker"), "{plan}");
+    assert_eq!(fs::read(&controller).unwrap(), old_controller);
+    assert!(!plist.exists());
+
+    let failed = fixture.run(Some("FAIL_ENROLLMENT_BOOTSTRAP"));
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("cannot start the enrollment listener")
+    );
+    assert_eq!(
+        fs::read(&controller).unwrap(),
+        fs::read("/usr/bin/true").unwrap()
+    );
+    assert!(plist.is_file());
+    assert!(!loaded.exists());
+
+    let not_listening = fixture.run(Some("FAIL_ENROLLMENT_LISTEN"));
+    assert!(!not_listening.status.success(), "{not_listening:?}");
+    assert!(String::from_utf8_lossy(&not_listening.stderr)
+        .contains("not listening on loopback TCP port 41773"));
+    assert!(loaded.is_file());
+
+    let resumed = fixture.run(Some("DELAY_ENROLLMENT_DISCOVERY"));
+    assert!(resumed.status.success(), "{resumed:?}");
+    let status = String::from_utf8_lossy(&resumed.stdout);
+    for expected in [
+        "Loopback enrollment is listening at 127.0.0.1:41773.",
+        "Loopback enrollment is listening at [::1]:41773.",
+        "Tailnet enrollment is listening at 100.64.1.2:41773.",
+        "Tailnet enrollment is listening at [fd7a:115c:a1e0::2]:41773.",
+    ] {
+        assert!(status.contains(expected), "{status}");
+    }
+    assert!(loaded.is_file());
+    assert_eq!(fs::read(&ledger).unwrap(), ledger_before);
+    let starts = fs::read_to_string(fixture.root.join("account/enrollment-starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "{starts}");
+    let existing = fixture.run(None);
+    assert!(existing.status.success(), "{existing:?}");
+    assert!(String::from_utf8_lossy(&existing.stdout).contains("No changes applied."));
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/enrollment-starts")).unwrap(),
+        starts
+    );
+
+    let loopback_only = fixture.run(Some("ONLY_LOOPBACK_ENROLLMENT"));
+    assert!(loopback_only.status.success(), "{loopback_only:?}");
+    let status = String::from_utf8_lossy(&loopback_only.stdout);
+    assert!(
+        status.contains("Loopback enrollment is listening"),
+        "{status}"
+    );
+    assert!(
+        status.contains("Tailnet enrollment is unavailable"),
+        "{status}"
+    );
+    assert!(
+        status.contains("rerun sudo voff worker provision"),
+        "{status}"
+    );
+    assert!(
+        !status.contains("Tailnet enrollment is listening"),
+        "{status}"
+    );
 }
 
 #[test]
