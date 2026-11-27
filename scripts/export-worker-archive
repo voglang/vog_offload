@@ -1,0 +1,221 @@
+# Functions embedded by the CLI before the uninstall script.
+
+as_archive_operator() {
+    local operator_uid=$1
+    shift
+    [[ "$operator_uid" =~ ^[1-9][0-9]*$ ]] || return 1
+    if [ "$(id -u)" = "$operator_uid" ]; then
+        "$@"
+    else
+        sudo -n -u "#$operator_uid" -- "$@"
+    fi
+}
+
+worker_archive_destination() {
+    local path=$1 operator_uid=$2 existing_ok=$3 create_parent=$4 digest=${5-}
+    local verify_only=${6-no} program
+    program=$(cat <<'PERL'
+use strict;
+use warnings;
+use Cwd qw(getcwd);
+use Digest::SHA;
+use Errno qw(ENOENT);
+use Fcntl qw(:DEFAULT :mode);
+use File::Temp qw(tempfile);
+use IO::Handle;
+
+my ($path, $uid, $existing_ok, $create_parent, $digest, $verify_only) = @ARGV;
+my ($directory, $name) = $path =~ m{\A(.*)/([A-Za-z0-9_][A-Za-z0-9_.-]*\.tar\.gz)\z}s;
+sub reject { die "worker uninstall: $_[0] at $path\n"; }
+reject('invalid archive destination') unless defined $name && $path =~ m{\A/};
+$directory ||= '/';
+reject('archive helper is not running as the operator') unless $< == $uid && $> == $uid && $uid > 0;
+umask 077;
+
+sub entry {
+    my @info = lstat($_[0]);
+    reject("cannot inspect $_[0]: $!") unless @info || $! == ENOENT;
+    return @info;
+}
+
+if (!chdir $directory) {
+    reject("cannot open archive directory: $!") unless $! == ENOENT && $create_parent eq 'yes';
+    my ($parent, $child) = $directory =~ m{\A(.*)/([^/]+)\z}s;
+    reject('invalid archive directory') unless defined $parent;
+    $parent ||= '/';
+    chdir($parent) && (getcwd() // '') eq $parent && -w '.' && -x '.'
+        or reject('archive directory needs a writable canonical parent');
+    reject('archive directory is a symbolic link') if -l $child;
+    exit 0 if $digest eq '';
+    mkdir($child, 0700) or reject("cannot create archive directory: $!");
+    chdir($child) or reject("cannot open archive directory: $!");
+}
+(getcwd() // '') eq $directory && -x '.' && ($verify_only eq 'yes' || -w '.')
+    or reject('archive directory is not accessible at its canonical path');
+
+sub private_file {
+    my ($file, @info) = @_;
+    S_ISREG($info[2]) && ($info[2] & 07777) == 0600 && $info[4] == $uid
+        or reject("$file is not a private operator-owned regular file");
+    open(my $listing, '-|', '/bin/ls', '-lde', '--', $file) or reject("cannot inspect ACL on $file");
+    my @lines = <$listing>;
+    close($listing) && @lines == 1 or reject("cannot verify that $file has no ACL");
+}
+
+my $prefix = ".$name.partial-";
+my ($temporary, @temporary_info);
+sub same_file { $_[0] == $_[2] && $_[1] == $_[3] }
+$SIG{INT} = $SIG{TERM} = sub { reject('archive publication interrupted') };
+END {
+    if (defined $temporary) {
+        my @info = lstat($temporary);
+        unlink($temporary) if @info && same_file(@info[0, 1], @temporary_info[0, 1]);
+    }
+}
+
+my @output = entry($name);
+if (@output) {
+    reject('archive destination already exists') unless $existing_ok eq 'yes';
+    private_file($name, @output);
+    reject('archive destination has unexpected hard links') unless $output[3] == 1 || $output[3] == 2;
+}
+exit 0 if $digest eq '';
+reject('verified archive is missing or has other links')
+    if $verify_only eq 'yes' && (!@output || $output[3] != 1);
+
+if (!@output) {
+    my $target;
+    ($target, $temporary) = tempfile($prefix . 'XXXXXXXX', DIR => '.', UNLINK => 0);
+    @temporary_info = stat($target);
+    private_file($temporary, @temporary_info);
+    while (1) {
+        my $read = sysread(STDIN, my $bytes, 1024 * 1024);
+        defined $read or reject("cannot read staged archive: $!");
+        last if $read == 0;
+        my $written = 0;
+        while ($written < $read) {
+            my $part = syswrite($target, $bytes, $read - $written, $written);
+            $part or reject("cannot write archive: $!");
+            $written += $part;
+        }
+    }
+    $target->sync && seek($target, 0, 0) or reject("cannot flush archive: $!");
+    Digest::SHA->new(256)->addfile($target)->hexdigest eq $digest
+        or reject('temporary archive digest does not match the staged archive');
+    close($target) or reject("cannot close archive: $!");
+    my @prepared = entry($temporary);
+    @prepared && $prepared[3] == 1 && same_file(@prepared[0, 1], @temporary_info[0, 1])
+        or reject('temporary archive changed before publication');
+    # link publishes the complete file and fails if any entry claims the name.
+    link($temporary, $name) or reject("cannot publish archive exclusively: $!");
+    @output = entry($name);
+    @output && same_file(@output[0, 1], @temporary_info[0, 1])
+        or reject('archive changed during publication');
+}
+
+sysopen(my $published, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    or reject("cannot read published archive: $!");
+my @opened = stat($published);
+private_file($name, @opened);
+same_file(@opened[0, 1], @output[0, 1]) && ($opened[3] == 1 || $opened[3] == 2)
+    or reject('published archive changed during verification');
+Digest::SHA->new(256)->addfile($published)->hexdigest eq $digest
+    or reject('published archive digest does not match the staged archive');
+
+# Recover an interruption after linking and before removing the temporary name.
+if ($opened[3] == 2 && $verify_only ne 'yes') {
+    opendir(my $entries, '.') or reject("cannot inspect archive directory: $!");
+    my @matches = grep {
+        my @info = entry($_);
+        @info && same_file(@info[0, 1], @opened[0, 1])
+    } grep { /^\Q$prefix\E[A-Za-z0-9_]{8}\z/ } readdir($entries);
+    @matches == 1 && unlink($matches[0]) or reject('archive destination has an unexpected hard link');
+}
+my @final = entry($name);
+@final && $final[3] == 1 && same_file(@final[0, 1], @opened[0, 1])
+    && (getcwd() // '') eq $directory or reject('published archive changed during verification');
+exit 0 if $verify_only eq 'yes';
+my $archive_dir;
+sysopen($archive_dir, '.', O_RDONLY | O_DIRECTORY) && $archive_dir->sync
+    or reject("cannot flush archive directory: $!");
+PERL
+) || return 1
+    as_archive_operator "$operator_uid" /usr/bin/perl -e "$program" -- \
+        "$path" "$operator_uid" "$existing_ok" "$create_parent" "$digest" "$verify_only"
+}
+
+check_worker_archive_destination() {
+    worker_archive_destination "$1" "$2" "${3-no}" "${4-no}" </dev/null
+}
+
+verify_worker_archive_destination() {
+    [[ "$3" =~ ^[a-f0-9]{64}$ ]] || return 1
+    worker_archive_destination "$1" "$2" yes no "$3" yes </dev/null
+}
+
+export_worker_archive() {
+    local stage=$1 operator_uid=$2 destination=$3 create_parent=${4-no}
+    local source=$stage/data/state sealed=$stage/.jobs.tar.gz temporary digest manifest=
+    local members=(-T /dev/null)
+    if ! exists "$sealed"; then
+        if exists "$source"; then
+            manifest=$(mktemp "$stage/.job-files.XXXXXXXX") ||
+                fail "cannot list staged job data under $stage"
+            if ! /usr/bin/perl - "$stage" "$source" >"$manifest" <<'PERL'
+use strict;
+use warnings;
+use File::Find;
+use Fcntl qw(:mode);
+my ($stage, $source) = @ARGV;
+$SIG{__WARN__} = sub { die @_ };
+my ($device) = stat($stage) or die "cannot inspect staging filesystem: $!\n";
+-d $source && !-l $source or die "invalid staged job directory: $source\n";
+my %links;
+find({no_chdir => 1, wanted => sub {
+    my ($dev, $inode, $mode, $count) = lstat($_) or die "cannot inspect $_: $!\n";
+    $dev == $device or die "job data crosses a filesystem at $_\n";
+    my $relative = 'state' . substr($_, length($source));
+    if ($relative =~ m{\Astate/(?:registry\.lock|control/[a-f0-9]{32}/lease\.lock)\z}) {
+        S_ISREG($mode) && $count == 1 or die "unexpected worker lock at $_\n";
+        return;
+    }
+    S_ISDIR($mode) || S_ISLNK($mode) || S_ISREG($mode)
+        or die "cannot archive special file $_\n";
+    if (S_ISREG($mode) && $count > 1) {
+        $links{$inode} //= [$count, $_];
+        --$links{$inode}[0];
+    }
+    print "$relative\0" or die "cannot write job archive file list: $!\n";
+}}, $source);
+for my $remaining (values %links) {
+    $remaining->[0] == 0 or die "job file has a hard link outside staged state: $remaining->[1]\n";
+}
+close(STDOUT) or die "cannot flush job archive file list: $!\n";
+PERL
+            then
+                rm -f "$manifest"
+                fail "cannot safely archive job data under $source"
+            fi
+            members=(-C "$stage/data" --null --no-recursion -T "$manifest")
+        fi
+        temporary=$(mktemp "$stage/.jobs.tar.gz.XXXXXXXX") ||
+            fail "cannot prepare a job archive under $stage"
+        # Archive ordinary file data and link records without host-specific metadata.
+        if ! tar -czf "$temporary" --format pax --options 'gzip:!timestamp' \
+                --one-file-system --no-mac-metadata --no-acls --no-xattrs --no-fflags "${members[@]}" ||
+            ! gzip -t "$temporary"; then
+            if [ -n "$manifest" ]; then rm -f "$manifest"; fi
+            rm -f "$temporary"
+            fail "could not package job data from $source"
+        fi
+        if [ -n "$manifest" ]; then rm -f "$manifest"; fi
+        mv "$temporary" "$sealed" || fail "cannot seal the staged job archive at $sealed"
+    fi
+    root_path "$sealed" file 600
+    digest=$(shasum -a 256 "$sealed") || fail "cannot read the staged job archive at $sealed"
+    digest=${digest%% *}
+    # Only the root shell opens the trusted source. The operator process reads
+    # the bytes from stdin and performs all filesystem operations on its side.
+    worker_archive_destination "$destination" "$operator_uid" yes "$create_parent" "$digest" <"$sealed" ||
+        fail "archive publication is pending. Staged job data is preserved at $stage"
+}

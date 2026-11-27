@@ -11,21 +11,43 @@ fail() {
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff worker uninstall [--preview]
+Usage: voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
 
-Inspect or retire the worker provisioned on this Mac. Apply with sudo after
-reviewing and confirming the plan. Worker job files and authorizations are
-archived outside the active installation.
+Retire the local worker, including its service account and SSH access.
+Choose Archive, Delete, or Cancel. Archive is the default and saves the
+job data under the invoking user's ~/voff-archive. Use --archive-dir PATH
+to select a different directory. Its parent must already exist.
+Deleting job data requires typing DELETE.
+Run with sudo to apply, or use --preview to show the plan without changes.
 HELP
     exit 0
 fi
 
 preview=no
-if [ "$#" -eq 1 ] && [ "$1" = --preview ]; then
-    preview=yes
-elif [ "$#" -ne 0 ]; then
-    fail 'usage: voff worker uninstall [--preview]'
-fi
+requested=
+archive_base=
+usage='usage: voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]'
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --preview)
+            [ "$preview" = no ] || fail "$usage"
+            preview=yes
+            ;;
+        --archive-dir)
+            [ "$#" -gt 1 ] && [ -z "$requested" ] && [ -n "$2" ] && [[ "$2" != --* ]] ||
+                fail "$usage"
+            requested=archive
+            archive_base=$2
+            shift
+            ;;
+        --delete-data)
+            [ -z "$requested" ] || fail "$usage"
+            requested=delete
+            ;;
+        *) fail "$usage" ;;
+    esac
+    shift
+done
 [ "$(uname -s)" = Darwin ] || fail 'worker uninstall requires macOS'
 if [ "$preview" = no ] && [ "$EUID" -ne 0 ]; then
     fail 'apply requires administrator privileges. Rerun sudo voff worker uninstall to review and confirm'
@@ -279,10 +301,10 @@ check_remote_login() {
 }
 
 check_install_contents() {
-    local path
-    if ! exists "$install"; then return; fi
-    root_path "$install" directory 755
-    for path in "$install"/* "$install"/.[!.]* "$install"/..?*; do
+    local directory=$1 path
+    if ! exists "$directory"; then return; fi
+    root_path "$directory" directory 755
+    for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
         exists "$path" || continue
         case "${path##*/}" in
             account-identity|worker.json|authorized_keys|lifecycle-profile.json) root_path "$path" file 644 ;;
@@ -333,7 +355,7 @@ check_move() {
     if exists "$source"; then
         ! exists "$destination" || fail "both active and archived paths exist for $source"
         check_archive_device "$source"
-    elif [ "$resuming" = yes ] && exists "$destination"; then
+    elif [ "$journal_version" -ne 0 ] && exists "$destination"; then
         root_path "$destination" "$kind" "$mode"
     fi
 }
@@ -342,12 +364,97 @@ check_archive_device() {
     local path=$1 device
     device=$(stat -f %d "$path") || fail "cannot inspect the filesystem at $path"
     [ "$device" = "$archive_device" ] ||
-        fail "cannot atomically archive $path on a different filesystem"
+        fail "cannot stage or remove $path on a different filesystem"
+}
+
+check_stage_contents() {
+    local path name
+    root_path "$archive" directory 700
+    check_archive_device "$archive"
+    for path in "$archive"/* "$archive"/.[!.]* "$archive"/..?*; do
+        exists "$path" || continue
+        name=${path##*/}
+        case "$name" in
+            data) check_data "$path" ;;
+            install) check_install_contents "$path" ;;
+            ssh-entry) root_path "$path" file 755 ;;
+            authorized_keys|000-vog-offload.conf) root_path "$path" file 644 ;;
+            .jobs.tar.gz) root_path "$path" file 600 ;;
+            *)
+                [[ "$name" =~ ^(provision-guard|[.]jobs[.]tar[.]gz|[.]job-files)[.][A-Za-z0-9]{8}$ ]] ||
+                    fail "unexpected content at $path; review the worker retirement staging"
+                root_path "$path" file 600
+                ;;
+        esac
+    done
+}
+
+validate_archive_path() {
+    local path=$1
+    [[ "$path" = /* && "$path" != *[[:cntrl:]]* ]] ||
+        fail "archive path must be absolute and contain no control characters"
+    case "$path/" in
+        "$install/"*|"$data/"*|"$ssh_dir/"*|"$archive_root/"*)
+            fail "archive path overlaps managed worker files at $path"
+            ;;
+    esac
+}
+
+read_pending() {
+    local record extra fields=()
+    root_path "$pending" file
+    if [ "$EUID" -ne 0 ]; then
+        fail 'a worker uninstall is pending. Run sudo voff worker uninstall --preview to inspect the plan'
+    fi
+    while IFS= read -r record || [ -n "$record" ]; do
+        fields[ ${#fields[@]} ]=$record
+        [ "${#fields[@]}" -le 4 ] || fail "invalid uninstall record at $pending"
+    done <"$pending"
+    if [ "${fields[0]-}" = voff-uninstall-v2 ]; then
+        root_path "$pending" file 600
+        [ "${#fields[@]}" -eq 4 ] || fail "invalid uninstall record at $pending"
+        read -r saved_account uid user_guid group_guid saved_worker extra <<<"${fields[1]}"
+        [ -z "$extra" ] || fail "invalid uninstall record at $pending"
+        read -r saved_disposition phase saved_operator saved_digest extra <<<"${fields[2]}"
+        [[ -z "$extra" && ( "$phase" = retiring || "$phase" = disposed ) &&
+            "$saved_operator" =~ ^(0|[1-9][0-9]{0,9})$ ]] ||
+            fail "invalid uninstall record at $pending"
+        saved_destination=${fields[3]}
+        case "$saved_disposition" in
+            archive)
+                [[ "$saved_operator" != 0 && "$saved_operator" != "$uid" ]] ||
+                    fail "invalid archive operator in $pending"
+                validate_archive_path "$saved_destination"
+                local filename=${saved_destination##*/}
+                [[ "$filename" = "$saved_worker-"* && "$filename" = *.tar.gz ]] ||
+                    fail "invalid archive destination in $pending"
+                [[ ( "$phase" = retiring && "$saved_digest" = - ) ||
+                    ( "$phase" = disposed && "$saved_digest" =~ ^[a-f0-9]{64}$ ) ]] ||
+                    fail "invalid archive digest in $pending"
+                ;;
+            delete)
+                [[ -z "$saved_destination" && "$saved_digest" = - ]] ||
+                    fail "invalid deletion record at $pending"
+                ;;
+            *) fail "invalid uninstall disposition at $pending" ;;
+        esac
+        journal_version=2
+    else
+        root_path "$pending" file 644
+        [ "${#fields[@]}" -eq 1 ] || fail "invalid uninstall record at $pending"
+        read -r saved_account uid user_guid group_guid saved_worker extra <<<"${fields[0]}"
+        [ -z "$extra" ] || fail "invalid uninstall record at $pending"
+        journal_version=1
+    fi
+    [[ ( "$saved_account" = voffworker || "$saved_account" = vogworker ) &&
+        "$saved_worker" =~ $name_pattern ]] || fail "invalid uninstall record at $pending"
+    validate_identity
+    saved_uid=$uid saved_user_guid=$user_guid saved_group_guid=$group_guid
 }
 
 inspect() {
-    local saved_account saved_uid saved_user_guid saved_group_guid saved_worker extra record path
-    absent=no resuming=no
+    local saved_account saved_uid saved_user_guid saved_group_guid saved_worker path
+    absent=no journal_version=0 phase=retiring
     root_parents "$install_parent"
     root_parents "$data_parent"
     root_parents "$ssh_parent"
@@ -359,18 +466,7 @@ inspect() {
         check_archive_device "$archive_root"
     fi
     if exists "$pending"; then
-        root_path "$pending" file 644
-        record=$(cat "$pending") || fail "cannot read $pending"
-        [[ "$record" != *$'\n'* ]] || fail "invalid uninstall record at $pending"
-        read -r saved_account uid user_guid group_guid saved_worker extra <<<"$record"
-        [[ ( "$saved_account" = voffworker || "$saved_account" = vogworker ) &&
-            "$saved_worker" =~ $name_pattern && -z "$extra" ]] || fail "invalid uninstall record at $pending"
-        validate_identity
-        resuming=yes
-        if [ "$EUID" -ne 0 ]; then
-            fail "uninstall is pending for $saved_worker. Run sudo voff worker uninstall --preview to inspect the private archive"
-        fi
-        saved_uid=$uid saved_user_guid=$user_guid saved_group_guid=$group_guid
+        read_pending
     elif ! exists "$install" && ! exists "$rule"; then
         if exists "$data"; then
             root_path "$data" directory 755
@@ -381,16 +477,35 @@ inspect() {
         return
     fi
 
-    check_install_contents
+    if [ "$phase" = disposed ]; then
+        account=$saved_account worker=$saved_worker
+        archive=$archive_root/$user_guid
+        archive_data=$archive/data
+        check_account
+        check_remote_login
+        [[ "$user_present" = no && "$group_present" = no &&
+            "$member_name" = no && "$member_guid" = no ]] ||
+            fail 'worker identity or Remote Login access reappeared after retirement'
+        check_data "$data"
+        for path in "$install" "$rule" "$home" "$state"; do
+            ! exists "$path" || fail "active worker path reappeared after retirement at $path"
+        done
+        if exists "$archive"; then
+            check_stage_contents
+        fi
+        return
+    fi
+
+    check_install_contents "$install"
     local source=$install
-    if [ "$resuming" = yes ] && ! exists "$install"; then
+    if [ "$journal_version" -ne 0 ] && ! exists "$install"; then
         root_path "$archive_root/$user_guid" directory 700
         source=$archive_root/$user_guid/install
         root_path "$source" directory 755
     fi
     read_identity "$source/account-identity"
     read_config "$source/worker.json"
-    if [ "$resuming" = yes ]; then
+    if [ "$journal_version" -ne 0 ]; then
         [ "$account $uid $user_guid $group_guid $worker" = \
             "$saved_account $saved_uid $saved_user_guid $saved_group_guid $saved_worker" ] ||
             fail "worker identity has changed since uninstall began"
@@ -398,14 +513,16 @@ inspect() {
 
     archive=$archive_root/$user_guid
     archive_data=$archive/data
-    if [ "$resuming" = yes ]; then
-        root_path "$archive" directory 700
-        check_archive_device "$archive"
-        check_data "$archive_data"
-    elif [ "$EUID" -eq 0 ] && exists "$archive"; then
-        root_path "$archive" directory 700
-        check_archive_device "$archive"
-        require_empty "$archive"
+    if exists "$archive"; then
+        if [ "$journal_version" -ne 0 ]; then
+            check_stage_contents
+        else
+            root_path "$archive" directory 700
+            check_archive_device "$archive"
+            require_empty "$archive"
+        fi
+    elif [ "$journal_version" -eq 1 ]; then
+        fail "missing staging directory for the pending uninstall at $archive"
     fi
     check_account
     check_remote_login
@@ -432,18 +549,17 @@ inspect() {
 # process or a live lease is uncertain and is preserved with the other records.
 activity() {
     local flag status processes control job lease
-    if [ "$user_present" = yes ]; then
-        for flag in -u -U; do
-            if processes=$(pgrep -l "$flag" "$uid"); then
-                printf 'processes are active for %s (UID %s):\n' "$account" "$uid"
-                printf '%s\n' "$processes" | sed 's/[^[:print:]]/?/g'
-                return
-            else
-                status=$?
-                [ "$status" -eq 1 ] || fail "cannot check processes for $account"
-            fi
-        done
-    fi
+    [ "$phase" = disposed ] && return 0
+    for flag in -u -U; do
+        if processes=$(pgrep -l "$flag" "$uid"); then
+            printf 'processes are active for %s (UID %s):\n' "$account" "$uid"
+            printf '%s\n' "$processes" | sed 's/[^[:print:]]/?/g'
+            return
+        else
+            status=$?
+            [ "$status" -eq 1 ] || fail "cannot check processes for $account"
+        fi
+    done
     if [ "$EUID" -ne 0 ]; then
         printf '%s\n' 'job leases require administrator privileges to inspect'
         return
@@ -488,24 +604,21 @@ refuse_busy() {
 
 print_plan() {
     printf 'Worker uninstall plan\n  Worker %s using %s (UID %s)\n' "$worker" "$account" "$uid"
-    if [ "$resuming" = yes ]; then
+    if [ "$journal_version" -ne 0 ]; then
         printf '  Resume the pending uninstall recorded at %s\n' "$pending"
     fi
-    printf '  Preserve managed files under the root-private archive %s\n' "$archive"
-    if exists "$entry"; then
-        printf '  Disable the forced command by moving %s to %s/ssh-entry\n' "$entry" "$archive"
+    if [ "$choice_changed" = yes ] && [ "$saved_disposition" = archive ]; then
+        printf '  Replace the pending archive plan for %s\n' "$saved_destination"
     fi
-    if exists "$keys"; then
-        printf '  Disable worker key authentication by moving %s to %s/authorized_keys\n' "$keys" "$archive"
-    fi
+    print_data_plan
+    [ "$phase" = disposed ] && return 0
+    if exists "$entry"; then printf '  Remove the forced command at %s\n' "$entry"; fi
+    if exists "$keys"; then printf '  Remove worker key authorizations at %s\n' "$keys"; fi
     if [ "$member_name" = yes ] || [ "$member_guid" = yes ]; then
         printf '  Remove the worker membership from the local Remote Login access list (%s)\n' "$ssh_group"
     fi
     if exists "$home"; then
-        printf '  Preserve the worker home by moving %s to %s/home\n' "$home" "$archive_data"
-    fi
-    if exists "$state"; then
-        printf '  Preserve job records and workspaces by moving %s to %s/state\n' "$state" "$archive_data"
+        printf '  Remove the empty worker home at %s\n' "$home"
     fi
     if exists "$data"; then
         printf '  Retain the worker data directory %s\n' "$data"
@@ -517,23 +630,166 @@ print_plan() {
         printf '  Delete the matching local group %s (%s)\n' "$account" "$group_guid"
     fi
     if exists "$rule"; then
-        printf '  Move the managed SSH rule %s to %s/000-vog-offload.conf\n' "$rule" "$archive"
+        printf '  Remove the managed SSH rule at %s\n' "$rule"
     fi
     if exists "$install"; then
-        printf '  Move the remaining worker installation %s to %s/install\n' "$install" "$archive"
+        printf '  Remove the remaining worker installation at %s\n' "$install"
     fi
     printf '  Leave the host-wide Remote Login setting as configured\n'
+}
+
+job_directory_count() {
+    local directory=$1 job count=0
+    [ ! -L "$directory" ] && [ -d "$directory" ] && [ -r "$directory" ] &&
+        [ -x "$directory" ] || return 1
+    for job in "$directory"/*; do
+        if [[ "${job##*/}" =~ ^[a-f0-9]{32}$ && ! -L "$job" && -d "$job" ]]; then
+            count=$((count + 1))
+        fi
+    done
+    printf '%s\n' "$count"
+}
+
+print_data_plan() {
+    if [ "$phase" = disposed ]; then
+        if [ "$disposition" = archive ]; then
+            printf '  Job data archived at %s\n' "$destination_file"
+        else
+            printf '  Finish removing the staged job data\n'
+        fi
+        printf '  Clear retirement staging at %s\n' "$archive"
+        return
+    fi
+    local source=$state job_count workspace_count allocated
+    if exists "$archive_data/state"; then source=$archive_data/state; fi
+    if exists "$source"; then
+        printf '  Job data at %s\n' "$source"
+        if job_count=$(job_directory_count "$source/control"); then
+            printf '  Job records: %s\n' "$job_count"
+        fi
+        if workspace_count=$(job_directory_count "$source/workspaces"); then
+            printf '  Job workspaces: %s\n' "$workspace_count"
+        fi
+        if allocated=$(du -s -k -x "$source" 2>/dev/null); then
+            printf '  Worker job data: %s KiB allocated\n' "${allocated%%[[:space:]]*}"
+        fi
+    else
+        printf '  No worker job data found at %s\n' "$source"
+    fi
+    if [ "$disposition" = delete ]; then
+        printf '  Permanently delete worker job data.\n'
+    elif [ -n "$destination_file" ]; then
+        printf '  Archive job data to %s\n' "$destination_file"
+    else
+        printf '  Archive job data under the invoking user’s ~/voff-archive by default.\n'
+    fi
+}
+
+read_operator_home() {
+    local record
+    record=$(dscacheutil -q user -a uid "$operator_uid") ||
+        fail "cannot look up the home directory for operator UID $operator_uid"
+    [ "$(attribute "$record" uid)" = "$operator_uid" ] ||
+        fail "cannot verify the account for operator UID $operator_uid"
+    operator_home=$(attribute "$record" dir)
+    validate_archive_path "$operator_home"
+}
+
+resolve_directory() {
+    as_archive_operator "$operator_uid" /bin/bash --noprofile --norc -c \
+        'cd -P -- "$1" && pwd -P' archive-directory "$1" 2>/dev/null
+}
+
+resolve_archive_base() {
+    local requested_base=$1 parent leaf
+    case "$requested_base" in
+        ''|'~'|'~/'*)
+            read_operator_home
+            case "$requested_base" in
+                '') requested_base=$operator_home/voff-archive ;;
+                '~') requested_base=$operator_home ;;
+                '~/'*) requested_base=$operator_home/${requested_base#\~/} ;;
+            esac
+            ;;
+        /*) ;;
+        *) requested_base=$PWD/$requested_base ;;
+    esac
+    validate_archive_path "$requested_base"
+    while [[ "$requested_base" != / && "$requested_base" = */ ]]; do
+        requested_base=${requested_base%/}
+    done
+    if resolved_base=$(resolve_directory "$requested_base"); then
+        validate_archive_path "$resolved_base"
+        return
+    fi
+    parent=${requested_base%/*}
+    leaf=${requested_base##*/}
+    [[ -n "$leaf" && "$leaf" != . && "$leaf" != .. ]] ||
+        fail "cannot resolve archive directory at $requested_base"
+    parent=$(resolve_directory "${parent:-/}") ||
+        fail "cannot resolve the parent of the archive directory at $requested_base"
+    resolved_base=${parent%/}/$leaf
+    validate_archive_path "$resolved_base"
+}
+
+prepare_archive_plan() {
+    local stamp token
+    [[ "$operator_uid" =~ ^[1-9][0-9]{0,9}$ && "$operator_uid" != "$uid" ]] ||
+        fail 'run sudo voff worker uninstall from the account that should own the archive'
+    resolve_archive_base "$archive_base"
+    stamp=$(date -u +%Y%m%dT%H%M%SZ) || fail 'cannot obtain an archive timestamp'
+    token=$(uuidgen) || fail 'cannot generate a unique archive name'
+    [[ "$token" =~ $guid_pattern ]] || fail 'cannot generate a unique archive name'
+    destination_file=${resolved_base%/}/$worker-$stamp-${token##*-}.tar.gz
+    check_worker_archive_destination "$destination_file" "$operator_uid" no yes
+}
+
+select_plan() {
+    local invoking_uid=$EUID
+    if [ "$EUID" -eq 0 ]; then invoking_uid=${SUDO_UID:-0}; fi
+    operator_uid=$invoking_uid
+    destination_file=
+    archive_digest=-
+    choice_changed=no
+    if [ "$journal_version" -eq 2 ]; then
+        disposition=$saved_disposition
+        operator_uid=$saved_operator
+        destination_file=$saved_destination
+        archive_digest=$saved_digest
+        if [[ -z "$requested" || ( "$requested" = delete && "$disposition" = delete ) ]]; then
+            return
+        fi
+        if [ "$requested" = archive ] && [ "$disposition" = archive ]; then
+            resolve_archive_base "$archive_base"
+            if [ "${resolved_base%/}" = "${destination_file%/*}" ]; then return; fi
+        fi
+        [ "$phase" = retiring ] ||
+            fail 'the pending uninstall already committed its data disposition'
+        choice_changed=yes
+        disposition=$requested
+        operator_uid=$invoking_uid
+        destination_file=
+        if [ "$disposition" = archive ]; then prepare_archive_plan; fi
+    elif [ "$requested" = delete ]; then
+        disposition=delete
+    else
+        disposition=archive
+        if [ "$requested" = archive ] || [[ "$preview" = yes && "$operator_uid" != 0 ]]; then
+            prepare_archive_plan
+        fi
+    fi
 }
 
 plan_fingerprint() {
     local path
     printf '%s\n' "$worker" "$account" "$uid" "$user_guid" "$group_guid" \
-        "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$resuming"
+        "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$journal_version" "$phase"
     for path in "$entry" "$keys" "$data" "$home" "$state" "$archive_data" \
         "$archive_data/home" "$archive_data/state" "$rule" "$install"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
     if exists "$keys"; then shasum -a 256 "$keys"; fi
+    if exists "$pending"; then shasum -a 256 "$pending"; fi
 }
 
 inspect
@@ -541,6 +797,7 @@ if [ "$absent" = yes ]; then
     printf '%s\n' 'No managed worker installation found.'
     exit 0
 fi
+select_plan
 print_plan
 busy=$(activity) || exit 1
 if [ "$preview" = yes ]; then
@@ -549,11 +806,42 @@ if [ "$preview" = yes ]; then
     exit 0
 fi
 [ -z "$busy" ] || refuse_busy active
-planned=$(plan_fingerprint) || fail 'cannot record the reviewed plan'
-printf 'Apply this plan? [y/N] '
-if ! IFS= read -r answer || [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
+
+cancel() {
     printf '\n%s\n' 'No changes applied.'
     exit 0
+}
+
+if [ "$journal_version" -ne 2 ] && [ -z "$requested" ]; then
+    printf 'Choose [A]rchive, [D]elete, or [C]ancel [A] '
+    IFS= read -r answer || cancel
+    case "$answer" in
+        ''|[aA]|[aA][rR][cC][hH][iI][vV][eE])
+            printf 'Archive directory [~/voff-archive] '
+            IFS= read -r answer || cancel
+            archive_base=$answer
+            prepare_archive_plan
+            print_data_plan
+            ;;
+        [dD]|[dD][eE][lL][eE][tT][eE])
+            disposition=delete
+            destination_file=
+            print_data_plan
+            ;;
+        [cC]|[cC][aA][nN][cC][eE][lL]) cancel ;;
+        *) fail 'choose Archive, Delete, or Cancel' ;;
+    esac
+fi
+
+planned=$(plan_fingerprint) || fail 'cannot record the reviewed plan'
+if [ "$disposition" = delete ]; then
+    printf 'Permanently delete the worker job data and uninstall %s? Type DELETE to confirm. ' "$worker"
+    IFS= read -r answer && [ "$answer" = DELETE ] || cancel
+else
+    [ -n "$destination_file" ] ||
+        fail 'run sudo voff worker uninstall from the account that should own the archive'
+    printf 'Apply this plan? [y/N] '
+    IFS= read -r answer && [[ "$answer" = [yY] || "$answer" = [yY][eE][sS] ]] || cancel
 fi
 
 # The persistent host lock survives the final installation rename. Lock the
@@ -581,7 +869,7 @@ trap 'exit 143' TERM
 if exists "$install"; then
     root_path "$install" directory 755
     if exists "$provision_lock"; then root_path "$provision_lock" file 600; fi
-    if [ "$resuming" = yes ] && [ -f "$provision_lock" ] &&
+    if [ "$journal_version" -ne 0 ] && [ -f "$provision_lock" ] &&
         [ "$(cat "$provision_lock")" = 1 ]; then
         : # A pending retirement holds the old provisioning lock across retries.
     else
@@ -603,86 +891,135 @@ current=$(plan_fingerprint) || fail 'cannot recheck the reviewed plan'
 busy=$(activity) || exit 1
 [ -z "$busy" ] || refuse_busy active
 
-if [ "$resuming" = no ]; then
-    if ! exists "$archive_root"; then mkdir -m 700 "$archive_root"; fi
-    root_path "$archive_root" directory 700
-    check_archive_device "$archive_root"
-    if ! exists "$archive"; then mkdir -m 700 "$archive"; fi
-    root_path "$archive" directory 700
-    check_archive_device "$archive"
+write_pending() {
+    local next_phase=$1
     journal_stage=$(mktemp "$install_parent/.vog-offload-retiring.XXXXXXXX")
-    printf '%s %s %s %s %s\n' "$account" "$uid" "$user_guid" "$group_guid" "$worker" >"$journal_stage"
-    chmod 644 "$journal_stage"
-    mv -n "$journal_stage" "$pending"
+    printf 'voff-uninstall-v2\n%s %s %s %s %s\n%s %s %s %s\n%s\n' \
+        "$account" "$uid" "$user_guid" "$group_guid" "$worker" \
+        "$disposition" "$next_phase" "$operator_uid" "$archive_digest" "$destination_file" >"$journal_stage"
+    chmod 600 "$journal_stage"
+    sync
+    if [ "$journal_version" -eq 0 ]; then
+        mv -n "$journal_stage" "$pending"
+    else
+        mv -f "$journal_stage" "$pending"
+    fi
     ! exists "$journal_stage" || fail "cannot publish the uninstall record at $pending"
     journal_stage=
-fi
+    sync
+    journal_version=2
+    phase=$next_phase
+}
 
-# Older provisioners ignore the host retirement record. Keep their PID
-# lock held by launchd until the installation leaves its active location.
-if [ "$legacy_locked" = yes ]; then
-    legacy_stage=$(mktemp "$archive/provision-guard.XXXXXXXX")
-    printf '%s\n' 1 >"$legacy_stage"
-    mv -f "$legacy_stage" "$provision_lock"
-    legacy_stage=
-    legacy_locked=no
-fi
-
-archive_move() {
+stage_move() {
     local source=$1 destination=$2
     if ! exists "$source"; then return; fi
-    ! exists "$destination" || fail "archive destination already exists at $destination"
+    ! exists "$destination" || fail "staging destination already exists at $destination"
     check_archive_device "$source"
     check_archive_device "${destination%/*}"
     mv -n "$source" "$destination" || fail "cannot move $source to $destination"
     ! exists "$source" || fail "could not move $source to $destination"
 }
 
-archive_move "$entry" "$archive/ssh-entry"
-archive_move "$keys" "$archive/authorized_keys"
-busy=$(activity) || exit 1
-[ -z "$busy" ] || refuse_busy quiesced
+retire_worker() {
+    if ! exists "$archive_root"; then mkdir -m 700 "$archive_root"; fi
+    root_path "$archive_root" directory 700
+    check_archive_device "$archive_root"
+    if ! exists "$archive"; then mkdir -m 700 "$archive"; fi
+    root_path "$archive" directory 700
+    check_archive_device "$archive"
 
-# Keep the account-only Match rule in force until the account is gone.
-# Delete only the worker's values, retaining the access group and all peers.
-planned_remote_guid=$remote_guid
-check_account
-check_remote_login
-[ "$remote_guid" = "$planned_remote_guid" ] || fail 'the Remote Login access group changed'
-if [ "$member_name" = yes ]; then
-    dscl /Local/Default -delete "/Groups/$ssh_group" GroupMembership "$account" ||
-        fail "cannot remove $account from the Remote Login group"
-fi
-if [ "$member_guid" = yes ]; then
-    dscl /Local/Default -delete "/Groups/$ssh_group" GroupMembers "$user_guid" ||
-        fail "cannot remove the worker GUID from the Remote Login group"
-fi
-check_remote_login
-[ "$remote_guid" = "$planned_remote_guid" ] && [ "$member_name" = no ] && [ "$member_guid" = no ] ||
-    fail 'could not verify removal of the worker Remote Login membership'
+    # Older provisioners ignore the retirement record. Keep their PID lock
+    # held by launchd until the installation leaves its active location.
+    if [ "$legacy_locked" = yes ]; then
+        legacy_stage=$(mktemp "$archive/provision-guard.XXXXXXXX")
+        printf '%s\n' 1 >"$legacy_stage"
+        mv -f "$legacy_stage" "$provision_lock"
+        legacy_stage=
+        legacy_locked=no
+    fi
 
-busy=$(activity) || exit 1
-[ -z "$busy" ] || refuse_busy quiesced
-if exists "$home" || exists "$state"; then
-    # The live container remains in /private/var/db. Retire its children
-    # separately so an interrupted move can be resumed from either location.
-    if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
-    root_path "$archive_data" directory 755
-    archive_move "$home" "$archive_data/home"
-    archive_move "$state" "$archive_data/state"
-fi
-if [ "$user_present" = yes ]; then
-    dscl /Local/Default -delete "/Users/$account" || fail "cannot delete local user $account"
+    stage_move "$entry" "$archive/ssh-entry"
+    stage_move "$keys" "$archive/authorized_keys"
+    busy=$(activity) || exit 1
+    [ -z "$busy" ] || refuse_busy quiesced
+
+    # Keep the account-only Match rule in force until the account is gone.
+    # Delete only the worker's values, retaining the access group and peers.
+    local planned_remote_guid=$remote_guid
     check_account
-    [ "$user_present" = no ] || fail "could not verify deletion of local user $account"
+    check_remote_login
+    [ "$remote_guid" = "$planned_remote_guid" ] || fail 'the Remote Login access group changed'
+    if [ "$member_name" = yes ]; then
+        dscl /Local/Default -delete "/Groups/$ssh_group" GroupMembership "$account" ||
+            fail "cannot remove $account from the Remote Login group"
+    fi
+    if [ "$member_guid" = yes ]; then
+        dscl /Local/Default -delete "/Groups/$ssh_group" GroupMembers "$user_guid" ||
+            fail "cannot remove the worker GUID from the Remote Login group"
+    fi
+    check_remote_login
+    [ "$remote_guid" = "$planned_remote_guid" ] && [ "$member_name" = no ] && [ "$member_guid" = no ] ||
+        fail 'could not verify removal of the worker Remote Login membership'
+
+    busy=$(activity) || exit 1
+    [ -z "$busy" ] || refuse_busy quiesced
+    if exists "$home" || exists "$state"; then
+        # Retire each child separately in case the data container is a firmlink.
+        if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
+        root_path "$archive_data" directory 755
+        stage_move "$home" "$archive_data/home"
+        stage_move "$state" "$archive_data/state"
+    fi
+    if [ "$user_present" = yes ]; then
+        dscl /Local/Default -delete "/Users/$account" || fail "cannot delete local user $account"
+        check_account
+        [ "$user_present" = no ] || fail "could not verify deletion of local user $account"
+    fi
+    if [ "$group_present" = yes ]; then
+        dscl /Local/Default -delete "/Groups/$account" || fail "cannot delete local group $account"
+        check_account
+        [ "$group_present" = no ] || fail "could not verify deletion of local group $account"
+    fi
+    stage_move "$rule" "$archive/000-vog-offload.conf"
+    stage_move "$install" "$archive/install"
+    busy=$(activity) || exit 1
+    [ -z "$busy" ] || refuse_busy quiesced
+}
+
+if [ "$phase" = retiring ]; then
+    if [ "$journal_version" -ne 2 ] || [ "$choice_changed" = yes ]; then
+        if [ "$disposition" = archive ]; then
+            check_worker_archive_destination "$destination_file" "$operator_uid" no yes
+        fi
+        write_pending retiring
+    fi
+    retire_worker
+    if [ "$disposition" = archive ]; then
+        if ! (export_worker_archive "$archive" "$operator_uid" "$destination_file" yes); then
+            fail "job data remains staged at $archive_data/state. Restore access or free space at $destination_file, then retry sudo voff worker uninstall. Use --archive-dir to choose a different location"
+        fi
+        archive_digest=$(shasum -a 256 "$archive/.jobs.tar.gz") ||
+            fail 'cannot verify the digest of the staged archive'
+        archive_digest=${archive_digest%% *}
+    fi
+    # The committed disposition lets cleanup resume even if staging is removed.
+    write_pending disposed
 fi
-if [ "$group_present" = yes ]; then
-    dscl /Local/Default -delete "/Groups/$account" || fail "cannot delete local group $account"
-    check_account
-    [ "$group_present" = no ] || fail "could not verify deletion of local group $account"
+
+if [ "$disposition" = archive ]; then
+    verify_worker_archive_destination "$destination_file" "$operator_uid" "$archive_digest" ||
+        fail "cannot verify the committed job archive at $destination_file. Restore that archive and retry sudo voff worker uninstall"
 fi
-archive_move "$rule" "$archive/000-vog-offload.conf"
-archive_move "$install" "$archive/install"
-rm -f "$archive/install/.provision.lock" || fail 'cannot clear the archived provisioning lock'
+if exists "$archive"; then
+    check_stage_contents
+    rm -rf -x "$archive" || fail "cannot clear worker retirement staging at $archive"
+    ! exists "$archive" || fail "worker retirement staging remains at $archive"
+    sync
+fi
 rm -f "$pending" || fail "cannot clear the completed uninstall record at $pending"
-printf 'Worker %s uninstalled. Archived files are at %s\n' "$worker" "$archive"
+if [ "$disposition" = archive ]; then
+    printf 'Worker %s uninstalled. Job data archived at %s\n' "$worker" "$destination_file"
+else
+    printf 'Worker %s uninstalled. Job data deleted.\n' "$worker"
+fi

@@ -260,8 +260,13 @@ files, add the service account to the existing group, and verify membership.
 System-wide Remote Login remains a separate host administrator setting.
 
 Worker uninstall retires the service account and its managed SSH access.
-Show the scope and archive destination before confirmation. Preserve job
-evidence and authorization records in an administrator-owned archive.
+Show the job data at stake and offer archive, permanent deletion, or
+cancellation. Default to a private archive in the invoking operator’s
+`~/voff-archive`. Let the operator choose another folder. Archive job
+records and workspace contents, and remove the worker’s installation
+and access configuration. Show the full destination before archiving
+and require explicit confirmation for permanent deletion. An interrupted
+retirement must retain the data needed to resume the confirmed operation.
 Submitter data belongs to the submitting user even on a self-offload host.
 
 The isolation smoke checks the identity

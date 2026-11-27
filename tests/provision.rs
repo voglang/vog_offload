@@ -51,7 +51,9 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     );
     assert!(help.contains("sudo voff worker status"), "{help}");
     assert!(
-        help.contains("sudo voff worker uninstall [--preview]"),
+        help.contains(
+            "sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]"
+        ),
         "{help}"
     );
     assert!(help.contains("To authorize or revoke remotely"), "{help}");
@@ -217,13 +219,18 @@ fn both_binaries_offer_worker_uninstall_help_without_shell_startup_files() {
             assert!(output.stderr.is_empty(), "{output:?}");
             let help = String::from_utf8_lossy(&output.stdout);
             assert!(
-                help.contains("Usage: voff worker uninstall [--preview]"),
+                help.contains(
+                    "Usage: voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]"
+                ),
                 "{help}"
             );
-            assert!(
-                help.contains("archived outside the active installation"),
-                "{help}"
-            );
+            for expected in [
+                "Archive, Delete, or Cancel",
+                "~/voff-archive",
+                "typing DELETE",
+            ] {
+                assert!(help.contains(expected), "{help}");
+            }
         }
     }
 }

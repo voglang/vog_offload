@@ -22,7 +22,7 @@ On the submitter
 On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
   sudo voff worker status
-  sudo voff worker uninstall [--preview]
+  sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
   voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
   voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 

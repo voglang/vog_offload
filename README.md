@@ -30,7 +30,7 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 | --- | --- | --- |
 | Worker, as administrator | `sudo voff worker status` | Inspect local jobs across submitters and see where their files use disk space. |
 | Worker, as administrator | `sudo voff worker provision` | Create or verify the local `voffworker` account, files and SSH endpoint. |
-| Worker, as administrator | `sudo voff worker uninstall` | Review the removal plan, archive worker data and retire the local service account. |
+| Worker, as administrator | `sudo voff worker uninstall` | Choose whether to archive or delete job data, then retire the local worker. |
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
 | Submitter | `voff submitter provision` | Create or verify this machine’s submitter name and SSH key pair. |
@@ -188,13 +188,27 @@ On the worker Mac, use the current CLI to inspect what will be removed:
 ./target/release/voff worker uninstall --preview
 ```
 
-When ready, run `sudo ./target/release/voff worker uninstall` and review
-the plan before confirming. The command archives the worker installation,
-home, state and authorization records individually in a private
-administrator-owned directory, leaving the data directory empty. It retires
-the dedicated local account and its SSH access.
-The plan identifies the archive location. A Mac that also submits jobs
-keeps its submitter identity, routes and collected artifacts.
+Run `sudo ./target/release/voff worker uninstall` to choose what happens to
+the jobs. Press Return to select **Archive**, choose a folder, and review
+the full destination before confirming. The default folder is
+`~/voff-archive` in the home of the person who invoked sudo. The private
+`.tar.gz` file belongs to that person and contains the worker’s job records,
+logs and workspace outputs. Each archive name identifies the worker and
+the time of retirement.
+
+Use `--archive-dir PATH` to choose the archive folder in advance. Its parent
+must exist. The destination filesystem must support private file permissions
+and hard links. If export fails, voff preserves the staged jobs. You can
+retry with another archive folder after reviewing the revised plan.
+Use `--delete-data` to select permanent deletion. Review the paths in
+the plan and type `DELETE` to confirm deletion. Cancel or leave the
+final confirmation blank to exit.
+
+Uninstall also retires the worker account, SSH access and installed
+tools. A Mac that also submits jobs keeps its submitter identity,
+pairings and collected artifacts. If an uninstall was interrupted,
+rerun the command to review the work still pending. A retirement begun
+by an older version offers the same archive-or-delete choice.
 
 Before retirement, check jobs with `sudo voff worker status` on a current
 worker or `voff status --host NAME` from each paired submitter of a legacy
@@ -204,13 +218,12 @@ If it reports a busy account, use the UID shown in the plan with `pgrep -U UID`
 and `pgrep -u UID`. If only the per-user daemon remains, verify that the UID
 belongs to the dedicated worker account and that no jobs are active, then run
 `sudo launchctl bootout user/UID` with that UID. This stops services for that
-account. Rerun `sudo ./target/release/voff worker uninstall` to resume an
-interrupted uninstall.
+account.
 
 For a worker previously provisioned as `vogworker`, including the
-single-submitter prototype, use the uninstall plan above to archive its
-installation and job data. Then run `sudo ./target/release/voff worker provision`
-to create `voffworker` and authorize the submitter keys for the new installation.
+single-submitter prototype, use the uninstall plan above to retire it. Then
+run `sudo ./target/release/voff worker provision` to create `voffworker`
+and authorize the submitter keys for the new installation.
 Pairing now uses SSH account `voffworker`.
 
 If a submitter saved a pairing whose `ssh_config` contains `User vogworker`,

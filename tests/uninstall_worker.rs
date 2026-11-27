@@ -1,13 +1,20 @@
 #![cfg(target_os = "macos")]
 
+mod common;
+
+use common::run_in_terminal;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCRIPT: &str = include_str!("../scripts/uninstall-worker");
+const SCRIPT: &str = concat!(
+    include_str!("../scripts/export-worker-archive"),
+    "\n",
+    include_str!("../scripts/uninstall-worker"),
+);
 const USER_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000001";
 const GROUP_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000002";
 const PEER_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000003";
@@ -60,6 +67,8 @@ impl Worker {
         for (path, mode) in [
             ("commands", 0o700),
             ("directory", 0o700),
+            ("operator", 0o700),
+            ("operator/.config", 0o700),
             ("library", 0o755),
             ("library/install", 0o755),
             ("db", 0o755),
@@ -88,10 +97,12 @@ impl Worker {
             b"fixture job state\n",
             0o600,
         );
+        fixture.file("db/data/state/registry.lock", b"", 0o600);
         fixture.file(fixture.job().join("lease.lock"), b"", 0o600);
         let workspace = fixture.root.join("db/data/state/workspaces").join(JOB);
         DirBuilder::new().mode(0o700).create(&workspace).unwrap();
         fixture.file(workspace.join("artifact"), b"fixture artifact\n", 0o600);
+        fixture.file(workspace.join("lease.lock"), b"workspace file\n", 0o600);
         fixture.file("library/install/.access.lock", b"", 0o600);
         fixture.file("library/install/vog-offload", b"#!/bin/sh\nexit 0\n", 0o755);
         fixture.file("library/install/authorized_keys", AUTHORIZATIONS, 0o644);
@@ -101,6 +112,7 @@ impl Worker {
             0o644,
         );
         fixture.file("directory/account", account, 0o600);
+        fixture.file("operator/.config/submitter", b"submitter fixture\n", 0o600);
         fixture.file(
             "directory/ssh-names",
             format!("operator\n{account}\n"),
@@ -271,6 +283,38 @@ esac
 "#,
             ),
             (
+                "dscacheutil",
+                r#"
+[ "$*" = "-q user -a uid $SUDO_UID" ]
+printf 'name: operator\nuid: %s\ngid: 20\ndir: %s/operator\n' "$SUDO_UID" "$FIXTURE"
+"#,
+            ),
+            (
+                "id",
+                r#"
+[ "$*" = -u ]
+printf '0\n'
+"#,
+            ),
+            (
+                "sudo",
+                r##"
+[ "$1" = -n ] && [ "$2" = -u ] && [ "$3" = "#$SUDO_UID" ] && [ "$4" = -- ]
+shift 4
+exec "$@"
+"##,
+            ),
+            (
+                "tar",
+                r#"
+if [ "${FAIL_ARCHIVE_BUILD-no}" = yes ]; then
+    printf '%s\n' 'fixture tar failure' >&2
+    exit 1
+fi
+exec /usr/bin/tar "$@"
+"#,
+            ),
+            (
                 "mv",
                 r#"
 case "${2-}" in
@@ -318,12 +362,20 @@ exit 95
         self.root.join("db/data/state/control").join(JOB)
     }
 
-    fn archive(&self) -> PathBuf {
+    fn stage(&self) -> PathBuf {
         self.root.join("db/vog-offload-archive").join(USER_GUID)
     }
 
+    fn archive_dir(&self) -> PathBuf {
+        self.root.join("operator/voff-archive")
+    }
+
+    fn pending(&self) -> PathBuf {
+        self.root.join("library/.vog-offload-retiring")
+    }
+
     fn seed_interrupted_parent_rename(&self) {
-        let archive = self.archive();
+        let archive = self.stage();
         for path in [archive.parent().unwrap(), &archive] {
             DirBuilder::new().mode(0o700).create(path).unwrap();
         }
@@ -352,11 +404,13 @@ exit 95
         );
     }
 
-    fn run(&self, args: &[&str], input: &[u8], flag: Option<&str>) -> Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("/bin/bash");
         command
             .env_clear()
             .env("FIXTURE", &self.root)
+            .env("SUDO_UID", unsafe { libc::geteuid() }.to_string())
+            .env("HOME", self.root.join("db/data/home"))
             .args([
                 "--noprofile",
                 "--norc",
@@ -364,7 +418,13 @@ exit 95
                 &self.script,
                 "worker uninstall",
             ])
-            .args(args)
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str], input: &[u8], flag: Option<&str>) -> Output {
+        let mut command = self.command(args);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -394,12 +454,13 @@ fn assert_active(worker: &Worker) {
         assert!(worker.root.join(path).is_file(), "missing {path}");
     }
     assert!(worker.job().join("receipt.json").is_file());
-    assert!(!worker.archive().exists());
-    assert!(!worker.root.join("library/.vog-offload-retiring").exists());
+    assert!(!worker.stage().exists());
+    assert!(!worker.archive_dir().exists());
+    assert!(!worker.pending().exists());
     assert!(!worker.root.join("directory/deletions").exists());
 }
 
-fn assert_archived(worker: &Worker) {
+fn assert_retired(worker: &Worker) {
     for path in [
         "library/install",
         "library/.vog-offload-retiring",
@@ -416,44 +477,7 @@ fn assert_archived(worker: &Worker) {
     assert_eq!(metadata.ino(), worker.data_inode);
     assert_eq!(metadata.mode() & 0o777, 0o755);
     assert!(fs::read_dir(data).unwrap().next().is_none());
-    let archive = worker.archive();
-    for path in [&archive, archive.parent().unwrap()] {
-        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o700);
-    }
-    assert!(archive.join("ssh-entry").is_file());
-    assert!(archive.join("000-vog-offload.conf").is_file());
-    assert!(archive.join("install/worker.json").is_file());
-    assert!(archive.join("install/vog-offload").is_file());
-    assert!(!archive.join("install/.provision.lock").exists());
-    for path in ["data", "data/home"] {
-        let metadata = fs::symlink_metadata(archive.join(path)).unwrap();
-        assert!(metadata.is_dir(), "missing archived directory {path}");
-        assert_eq!(metadata.mode() & 0o777, 0o755);
-    }
-    assert_eq!(
-        fs::read_to_string(archive.join("authorized_keys")).unwrap(),
-        AUTHORIZATIONS
-    );
-    assert_eq!(
-        fs::read_to_string(
-            archive
-                .join("data/state/control")
-                .join(JOB)
-                .join("receipt.json")
-        )
-        .unwrap(),
-        "fixture job state\n"
-    );
-    assert_eq!(
-        fs::read(
-            archive
-                .join("data/state/workspaces")
-                .join(JOB)
-                .join("artifact")
-        )
-        .unwrap(),
-        b"fixture artifact\n"
-    );
+    assert!(!worker.stage().exists());
     assert_eq!(
         fs::read_to_string(worker.root.join("directory/ssh-names")).unwrap(),
         "operator\n"
@@ -467,12 +491,91 @@ fn assert_archived(worker: &Worker) {
         "unrelated SSH policy\n"
     );
     assert_eq!(
+        fs::read(worker.root.join("operator/.config/submitter")).unwrap(),
+        b"submitter fixture\n"
+    );
+    assert_eq!(
         fs::read_to_string(worker.root.join("directory/deletions"))
             .unwrap()
             .lines()
             .count(),
         4
     );
+}
+
+fn assert_archive_contents(directory: &Path) -> PathBuf {
+    let mut entries = fs::read_dir(directory).unwrap();
+    let archive = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    assert!(
+        archive.to_str().unwrap().ends_with(".tar.gz"),
+        "{archive:?}"
+    );
+    let metadata = fs::symlink_metadata(&archive).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+    let listing = Command::new("/usr/bin/tar")
+        .arg("-tzf")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(listing.status.success(), "{listing:?}");
+    let listing = String::from_utf8(listing.stdout).unwrap();
+    assert!(
+        listing.lines().all(|path| path.starts_with("state/")),
+        "{listing}"
+    );
+    for lock in [
+        "state/registry.lock".to_owned(),
+        format!("state/control/{JOB}/lease.lock"),
+    ] {
+        assert!(listing.lines().all(|path| path != lock), "{listing}");
+    }
+    for (path, bytes) in [
+        (
+            format!("state/control/{JOB}/receipt.json"),
+            b"fixture job state\n".as_slice(),
+        ),
+        (
+            format!("state/workspaces/{JOB}/artifact"),
+            b"fixture artifact\n".as_slice(),
+        ),
+        (
+            format!("state/workspaces/{JOB}/lease.lock"),
+            b"workspace file\n".as_slice(),
+        ),
+    ] {
+        let contents = Command::new("/usr/bin/tar")
+            .arg("-xOzf")
+            .arg(&archive)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(contents.status.success(), "{contents:?}");
+        assert_eq!(contents.stdout, bytes);
+    }
+    archive
+}
+
+fn assert_default_archive(worker: &Worker) -> PathBuf {
+    let directory = worker.archive_dir();
+    let metadata = fs::symlink_metadata(&directory).unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    assert_archive_contents(&directory)
+}
+
+fn planned_archive(output: &Output) -> PathBuf {
+    let plan = String::from_utf8_lossy(&output.stdout);
+    let path = plan
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("  Archive job data to "))
+        .unwrap_or_else(|| panic!("no archive destination in {plan}"));
+    PathBuf::from(path)
 }
 
 #[test]
@@ -489,48 +592,198 @@ fn previews_declines_and_archives_current_and_legacy_workers() {
         let plan = String::from_utf8_lossy(&preview.stdout);
         for expected in [
             format!("fixture-worker using {account}"),
-            "Preserve job records and workspaces".into(),
+            worker.archive_dir().display().to_string(),
+            "Job records: 1".into(),
+            "Job workspaces: 1".into(),
             "Remove the worker membership".into(),
             "Preview only. No changes applied.".into(),
         ] {
             assert!(plan.contains(&expected), "{plan}");
         }
-        for child in ["home", "state"] {
-            let source = worker.root.join("db/data").join(child);
-            let destination = worker.archive().join("data").join(child);
-            assert!(
-                plan.contains(&format!(
-                    "moving {} to {}",
-                    source.display(),
-                    destination.display()
-                )),
-                "{plan}"
-            );
-        }
         assert!(!plan.contains("Apply this plan?"), "{plan}");
+        assert!(!plan.contains("Choose [A]rchive"), "{plan}");
+        assert_eq!(
+            planned_archive(&preview).parent(),
+            Some(worker.archive_dir().as_path())
+        );
         assert_active(&worker);
-        let declined = worker.run(&[], b"n\n", None);
-        assert!(declined.status.success(), "{declined:?}");
-        assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
-        assert_active(&worker);
+        for input in [b"".as_slice(), b"c\n", b"\n", b"a\n\nn\n"] {
+            let declined = worker.run(&[], input, None);
+            assert!(declined.status.success(), "{declined:?}");
+            assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
+            assert_active(&worker);
+        }
 
-        let applied = worker.run(&[], b"yes\n", None);
+        let applied = run_in_terminal(&mut worker.command(&[]), b"\n\nyes\n");
         assert!(applied.status.success(), "{applied:?}");
-        assert!(String::from_utf8_lossy(&applied.stdout).contains("fixture-worker uninstalled"));
-        assert_archived(&worker);
+        let archive = assert_default_archive(&worker);
+        assert_retired(&worker);
+        let result = String::from_utf8_lossy(&applied.stdout);
+        for expected in [
+            "Choose [A]rchive",
+            "Archive directory",
+            "fixture-worker uninstalled",
+            archive.to_str().unwrap(),
+        ] {
+            assert!(result.contains(expected), "{result}");
+        }
+        let digest_input = fs::read(&archive).unwrap();
 
-        let repeated = worker.run(&[], b"yes\n", None);
+        let repeated = worker.run(&[], b"", None);
         assert!(repeated.status.success(), "{repeated:?}");
         assert!(String::from_utf8_lossy(&repeated.stdout)
             .contains("No managed worker installation found."));
-        assert_archived(&worker);
+        assert_eq!(fs::read(archive).unwrap(), digest_input);
+        assert_retired(&worker);
     }
+}
+
+#[test]
+fn archives_to_an_explicit_directory_containing_spaces() {
+    let worker = Worker::new("voffworker", None);
+    let destination = worker.root.join("operator/private archives");
+    let path = destination.to_str().unwrap();
+    let preview = worker.run(&["--archive-dir", path, "--preview"], b"yes\n", None);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(
+        planned_archive(&preview).parent(),
+        Some(destination.as_path())
+    );
+    assert!(!destination.exists());
+    assert_active(&worker);
+
+    let denied = worker.run(&["--archive-dir", path], b"", None);
+    assert!(denied.status.success(), "{denied:?}");
+    assert!(!destination.exists());
+    assert_active(&worker);
+
+    let applied = worker.run(&["--archive-dir", path], b"yes\n", None);
+    assert!(applied.status.success(), "{applied:?}");
+    let archive = assert_archive_contents(&destination);
+    assert_eq!(planned_archive(&applied), archive);
+    assert!(!worker.archive_dir().exists());
+    assert_retired(&worker);
+}
+
+#[test]
+fn resolves_an_interactive_archive_directory_against_the_operator_home() {
+    let worker = Worker::new("voffworker", None);
+    let destination = worker.root.join("operator/private archives");
+    let applied = run_in_terminal(&mut worker.command(&[]), b"a\n~/private archives\nyes\n");
+    assert!(applied.status.success(), "{applied:?}");
+    let archive = assert_archive_contents(&destination);
+    assert_eq!(planned_archive(&applied), archive);
+    assert!(!worker.archive_dir().exists());
+    assert_retired(&worker);
+}
+
+#[test]
+fn requires_exact_delete_confirmation_for_either_selection_method() {
+    for (args, select_delete) in [(&[][..], "d\n"), (&["--delete-data"][..], "")] {
+        let worker = Worker::new("voffworker", None);
+        let preview = worker.run(&["--delete-data", "--preview"], b"DELETE\n", None);
+        assert!(preview.status.success(), "{preview:?}");
+        let plan = String::from_utf8_lossy(&preview.stdout);
+        assert!(
+            plan.contains("Permanently delete worker job data."),
+            "{plan}"
+        );
+        assert!(plan.contains("Preview only. No changes applied."), "{plan}");
+        assert!(!plan.contains("Type DELETE"), "{plan}");
+        assert_active(&worker);
+
+        for answer in ["", "yes\n", "delete\n", "DELETE \n"] {
+            let input = format!("{select_delete}{answer}");
+            let declined = worker.run(args, input.as_bytes(), None);
+            assert!(declined.status.success(), "{declined:?}");
+            assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
+            assert_active(&worker);
+        }
+        let input = format!("{select_delete}DELETE\n");
+        let applied = worker.run(args, input.as_bytes(), None);
+        assert!(applied.status.success(), "{applied:?}");
+        assert!(String::from_utf8_lossy(&applied.stdout).contains("Job data deleted."));
+        assert!(!worker.archive_dir().exists());
+        assert_retired(&worker);
+    }
+}
+
+#[test]
+fn resumes_a_pending_delete_only_with_delete_confirmation() {
+    let worker = Worker::new("voffworker", None);
+    worker.seed_interrupted_parent_rename();
+    let interrupted = worker.run(
+        &["--delete-data"],
+        b"DELETE\n",
+        Some("INTERRUPT_ARCHIVE_STATE"),
+    );
+    assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
+    let pending = fs::read(worker.pending()).unwrap();
+    assert!(worker.job().join("receipt.json").is_file());
+    let declined = worker.run(&[], b"yes\n", None);
+    assert!(declined.status.success(), "{declined:?}");
+    let declined = String::from_utf8_lossy(&declined.stdout);
+    assert!(declined.contains("Type DELETE"), "{declined}");
+    assert!(declined.contains("No changes applied."), "{declined}");
+    assert_eq!(fs::read(worker.pending()).unwrap(), pending);
+    assert!(worker.job().join("receipt.json").is_file());
+
+    let resumed = worker.run(&[], b"DELETE\n", None);
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(!worker.archive_dir().exists());
+    assert_retired(&worker);
+}
+
+#[test]
+fn refuses_unsafe_archive_directories_without_changing_the_worker() {
+    let worker = Worker::new("voffworker", None);
+    let linked = worker.root.join("operator/linked archive");
+    let destination = worker.root.join("db/data/home");
+    symlink(&destination, &linked).unwrap();
+
+    for (path, diagnostic) in [
+        (
+            worker.root.join("operator/control\ncharacter"),
+            "contain no control characters",
+        ),
+        (
+            worker.root.join("operator/missing/nested"),
+            "cannot resolve the parent",
+        ),
+        (destination.clone(), "overlaps managed worker files"),
+        (linked.clone(), "overlaps managed worker files"),
+    ] {
+        let refused = worker.run(&["--archive-dir", path.to_str().unwrap()], b"yes\n", None);
+        assert!(!refused.status.success(), "{path:?}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(diagnostic),
+            "{refused:?}"
+        );
+        assert_active(&worker);
+    }
+    assert_eq!(fs::read_link(linked).unwrap(), destination);
+    assert!(fs::read_dir(destination).unwrap().next().is_none());
+
+    let conflicting = worker.run(
+        &[
+            "--archive-dir",
+            worker.root.to_str().unwrap(),
+            "--delete-data",
+        ],
+        b"DELETE\n",
+        None,
+    );
+    assert!(!conflicting.status.success(), "{conflicting:?}");
+    assert!(
+        String::from_utf8_lossy(&conflicting.stderr).contains("--archive-dir PATH | --delete-data")
+    );
+    assert_active(&worker);
 }
 
 #[test]
 fn refuses_live_processes_live_leases_and_mismatched_account_identity() {
     let worker = Worker::new("voffworker", None);
-    let busy = worker.run(&[], b"yes\n", Some("ACTIVE_PROCESS"));
+    let busy = worker.run(&[], b"\n\nyes\n", Some("ACTIVE_PROCESS"));
     assert!(!busy.status.success(), "{busy:?}");
     let error = String::from_utf8_lossy(&busy.stderr);
     assert!(
@@ -545,7 +798,7 @@ fn refuses_live_processes_live_leases_and_mismatched_account_identity() {
         .open(worker.job().join("lease.lock"))
         .unwrap();
     lease.lock().unwrap();
-    let busy = worker.run(&[], b"yes\n", None);
+    let busy = worker.run(&[], b"\n\nyes\n", None);
     assert!(!busy.status.success(), "{busy:?}");
     assert!(String::from_utf8_lossy(&busy.stderr).contains("holds an execution lease"));
     assert_active(&worker);
@@ -556,7 +809,7 @@ fn refuses_live_processes_live_leases_and_mismatched_account_identity() {
         .unwrap()
         .replace(USER_GUID, PEER_GUID);
     fs::write(user, wrong_user).unwrap();
-    let mismatch = worker.run(&[], b"yes\n", None);
+    let mismatch = worker.run(&[], b"\n\nyes\n", None);
     assert!(!mismatch.status.success(), "{mismatch:?}");
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("does not match the saved identity"));
     assert_active(&worker);
@@ -605,7 +858,7 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
             .open(worker.root.join(lock_path))
             .unwrap();
         lock.lock().unwrap();
-        let refused = worker.run(&[], b"yes\n", None);
+        let refused = worker.run(&[], b"\n\nyes\n", None);
         assert!(!refused.status.success(), "{refused:?}");
         let error = String::from_utf8_lossy(&refused.stderr);
         assert!(error.contains(diagnostic), "{error}");
@@ -614,7 +867,7 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
 
     let unmanaged = "library/install/operator-note";
     worker.file(unmanaged, b"leave this in place\n", 0o600);
-    let refused = worker.run(&[], b"yes\n", None);
+    let refused = worker.run(&[], b"\n\nyes\n", None);
     assert!(!refused.status.success(), "{refused:?}");
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -628,24 +881,34 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
     assert_unchanged();
 
     fs::remove_file(worker.root.join(unmanaged)).unwrap();
-    let retry = worker.run(&[], b"yes\n", None);
+    let retry = worker.run(&[], b"\n\nyes\n", None);
     assert!(retry.status.success(), "{retry:?}");
-    assert_archived(&worker);
+    assert_default_archive(&worker);
+    assert_retired(&worker);
 }
 
 #[test]
 fn resumes_a_previous_release_then_after_each_archive_interruption() {
     let worker = Worker::new("voffworker", None);
     worker.seed_interrupted_parent_rename();
-    let pending = worker.root.join("library/.vog-offload-retiring");
+    let pending = worker.pending();
+    let legacy_record = fs::read(&pending).unwrap();
     let preview = worker.run(&["--preview"], b"", None);
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(plan.contains("Resume the pending uninstall"), "{plan}");
     assert!(worker.root.join("db/data/home").is_dir());
-    assert!(!worker.archive().join("data").exists());
+    assert!(!worker.stage().join("data").exists());
+    assert_eq!(fs::read(&pending).unwrap(), legacy_record);
 
-    let interrupted = worker.run(&[], b"yes\n", Some("INTERRUPT_ARCHIVE_STATE"));
+    let cancelled = worker.run(&[], b"c\n", None);
+    assert!(cancelled.status.success(), "{cancelled:?}");
+    assert!(worker.root.join("db/data/home").is_dir());
+    assert!(!worker.stage().join("data").exists());
+    assert_eq!(fs::read(&pending).unwrap(), legacy_record);
+    assert!(!worker.archive_dir().exists());
+
+    let interrupted = worker.run(&[], b"\n\nyes\n", Some("INTERRUPT_ARCHIVE_STATE"));
     assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
     assert!(pending.is_file());
     assert!(!worker.root.join("library/install/ssh-entry").exists());
@@ -657,12 +920,14 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
     assert!(worker.root.join("directory/user").is_file());
     assert!(worker.job().join("receipt.json").exists());
     assert!(!worker.root.join("db/data/home").exists());
-    assert!(worker.archive().join("data/home").is_dir());
-    assert!(!worker.archive().join("data/state").exists());
+    assert!(worker.stage().join("data/home").is_dir());
+    assert!(!worker.stage().join("data/state").exists());
     assert_eq!(
-        fs::read_to_string(worker.archive().join("authorized_keys")).unwrap(),
+        fs::read_to_string(worker.stage().join("authorized_keys")).unwrap(),
         AUTHORIZATIONS
     );
+    let archive = planned_archive(&interrupted);
+    assert!(!archive.exists());
 
     let lease = OpenOptions::new()
         .read(true)
@@ -674,25 +939,30 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
     assert!(!refused.status.success(), "{refused:?}");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("holds an execution lease"));
     assert!(worker.job().join("receipt.json").is_file());
-    assert!(!worker.archive().join("data/state").exists());
+    assert!(!worker.stage().join("data/state").exists());
     drop(lease);
 
-    let interrupted = worker.run(&[], b"yes\n", Some("INTERRUPT_CLEAR_JOURNAL"));
-    assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
+    let failed = worker.run(&[], b"yes\n", Some("FAIL_ARCHIVE_BUILD"));
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("fixture tar failure"));
     assert!(pending.is_file());
+    assert!(!archive.exists());
     assert!(!worker.root.join("library/install").exists());
-    assert!(worker.archive().join("install/worker.json").is_file());
+    assert!(worker.stage().join("install/worker.json").is_file());
+    let staged_job = worker.stage().join("data/state/control").join(JOB);
+    assert_eq!(
+        fs::read(staged_job.join("receipt.json")).unwrap(),
+        b"fixture job state\n"
+    );
+
+    let preview = worker.run(&["--preview"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(planned_archive(&preview), archive);
 
     let archived_lease = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(
-            worker
-                .archive()
-                .join("data/state/control")
-                .join(JOB)
-                .join("lease.lock"),
-        )
+        .open(staged_job.join("lease.lock"))
         .unwrap();
     archived_lease.lock().unwrap();
     let refused = worker.run(&[], b"yes\n", None);
@@ -701,9 +971,49 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
     assert!(pending.is_file());
     drop(archived_lease);
 
+    if !worker.archive_dir().exists() {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(worker.archive_dir())
+            .unwrap();
+    }
+    worker.file(&archive, b"existing archive content\n", 0o600);
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(fs::read(&archive).unwrap(), b"existing archive content\n");
+    assert!(pending.is_file());
+    assert!(staged_job.join("receipt.json").is_file());
+
+    let alternate = worker.root.join("operator/recovery archive");
+    let interrupted = worker.run(
+        &["--archive-dir", alternate.to_str().unwrap()],
+        b"yes\n",
+        Some("INTERRUPT_CLEAR_JOURNAL"),
+    );
+    assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
+    assert!(pending.is_file());
+    assert!(!worker.stage().exists());
+    let recovered = assert_archive_contents(&alternate);
+    let published_bytes = fs::read(&recovered).unwrap();
+    assert_eq!(fs::read(&archive).unwrap(), b"existing archive content\n");
+
+    let refused = worker.run(&["--delete-data"], b"DELETE\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(pending.is_file());
+
+    worker.file(&recovered, b"changed archive content\n", 0o600);
+    let refused = worker.run(&[], b"yes\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(pending.is_file());
+    assert_eq!(fs::read(&recovered).unwrap(), b"changed archive content\n");
+    worker.file(&recovered, &published_bytes, 0o600);
+
     let resumed = worker.run(&[], b"yes\n", None);
     assert!(resumed.status.success(), "{resumed:?}");
-    assert_archived(&worker);
+    assert_eq!(assert_archive_contents(&alternate), recovered);
+    assert_eq!(fs::read(&recovered).unwrap(), published_bytes);
+    assert_eq!(fs::read(&archive).unwrap(), b"existing archive content\n");
+    assert_retired(&worker);
 }
 
 #[test]
@@ -711,7 +1021,7 @@ fn refuses_unknown_data_without_changing_an_active_worker() {
     let worker = Worker::new("voffworker", None);
     let note = "db/data/.operator-note";
     worker.file(note, b"leave this in place\n", 0o600);
-    let refused = worker.run(&[], b"yes\n", None);
+    let refused = worker.run(&[], b"\n\nyes\n", None);
     assert!(!refused.status.success(), "{refused:?}");
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -730,9 +1040,9 @@ fn refuses_unsafe_or_duplicate_archive_data_during_resume() {
     let worker = Worker::new("voffworker", None);
     worker.seed_interrupted_parent_rename();
     let active_data = worker.root.join("db/data");
-    let archive_data = worker.archive().join("data");
+    let archive_data = worker.stage().join("data");
     std::os::unix::fs::symlink(&active_data, &archive_data).unwrap();
-    let refused = worker.run(&[], b"yes\n", None);
+    let refused = worker.run(&[], b"\n\nyes\n", None);
     assert!(!refused.status.success(), "{refused:?}");
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -746,7 +1056,7 @@ fn refuses_unsafe_or_duplicate_archive_data_during_resume() {
     for path in [&archive_data, &archive_data.join("home")] {
         DirBuilder::new().mode(0o755).create(path).unwrap();
     }
-    let refused = worker.run(&[], b"yes\n", None);
+    let refused = worker.run(&[], b"\n\nyes\n", None);
     assert!(!refused.status.success(), "{refused:?}");
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(

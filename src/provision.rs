@@ -1,7 +1,11 @@
 use std::{env, ffi::OsString, os::unix::process::CommandExt, process::Command};
 
 const WORKER_SCRIPT: &str = include_str!("../scripts/provision-worker");
-const UNINSTALL_SCRIPT: &str = include_str!("../scripts/uninstall-worker");
+const UNINSTALL_SCRIPT: &str = concat!(
+    include_str!("../scripts/export-worker-archive"),
+    "\n",
+    include_str!("../scripts/uninstall-worker")
+);
 const LIFECYCLE_RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const LIFECYCLE_PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
@@ -16,10 +20,9 @@ fn shell(script: &str, command_name: &str) -> Command {
     command
 }
 
-pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
-    let executable = env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
-    let mut command = shell(WORKER_SCRIPT, "voff worker provision");
-    // Read operator-supplied installation inputs as the account that invoked sudo.
+fn worker_admin_shell(script: &str, name: &str) -> Command {
+    let mut command = shell(script, name);
+    // Both admin commands cross into the invoking user's filesystem as that user.
     if unsafe { libc::geteuid() } == 0 {
         if let Ok(uid) = env::var("SUDO_UID") {
             if uid.bytes().all(|byte| byte.is_ascii_digit()) && uid.parse::<u32>().is_ok() {
@@ -27,7 +30,12 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
             }
         }
     }
-    let error = command
+    command
+}
+
+pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
+    let executable = env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
+    let error = worker_admin_shell(WORKER_SCRIPT, "voff worker provision")
         .arg(executable)
         .arg(LIFECYCLE_RECIPE)
         .arg(LIFECYCLE_PROFILE)
@@ -37,7 +45,7 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
 }
 
 pub(crate) fn uninstall_worker(args: &[OsString]) -> Result<(), String> {
-    let error = shell(UNINSTALL_SCRIPT, "voff worker uninstall")
+    let error = worker_admin_shell(UNINSTALL_SCRIPT, "voff worker uninstall")
         .args(args)
         .exec();
     Err(format!("start worker uninstall: {error}"))
