@@ -8,6 +8,13 @@ the job by its submitter, topic and reason. The operator verifies the
 declared output and cleans up that job. The build runs once. Throughout
 the exercise a second operator can use FGX and keep their job private.
 
+A machine can serve as submitter, worker, or both. In v1 a submitter
+can select its own machine as the named worker. Self-offload uses the
+configured worker entry point, authenticates the submitter, and runs
+under the dedicated worker account and the same per-job isolation policy.
+The submitter stages a snapshot and collects verified outputs even when
+both roles share a filesystem.
+
 Delivering that workflow requires attribution, durable job identity and
 reconnectable execution, per-job isolation, verified collection, external
 deployment configuration, one repeatable setup path, and a smoke command
@@ -291,6 +298,12 @@ in that state could duplicate side effects. The lost-reply smoke covers
 submitter recovery while the worker retains its execution record.
 
 ### Qualifying the FGX deployment
+
+Run the first lifecycle smoke from FGX with FGX selected as its worker.
+Verify the worker identity and execution account, reconnect from a fresh
+submitter process, and check that changes to the staged copy leave the
+submitter's original fixture intact. Repeat from a separate submitter
+against the same FGX worker.
 
 Qualify a new route on FGX alongside the current service. Exercise a
 standard job, interrupt and reconnect the client, collect and independently
