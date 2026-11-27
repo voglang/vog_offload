@@ -48,6 +48,38 @@ impl Fixture {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let host_key = root.join("host.pub");
+        let helper = root.join("discover");
+        fs::write(
+            &helper,
+            r#"#!/bin/bash
+set -eu
+[[ $# == 3 && "$1" == __discover-worker && "$3" == fixture-operator ]]
+config=$2
+printf '%s\n' "${config%/*}" > "$fixture_root/probe-path"
+[[ $(ls -ld "${config%/*}") == drwx------* ]]
+[[ $(ls -ld "$config") == -rw-------* ]]
+[[ $(ls -ld "${config%/*}/known_hosts") == -rw-------* ]]
+grep -Fqx 'Host vog-offload-discovery' "$config"
+grep -Fqx "    HostName $fixture_discovery_address" "$config"
+grep -Fqx '    HostKeyAlias vog-offload-discovery' "$config"
+grep -Fqx '    BatchMode yes' "$config"
+grep -Fqx '    IdentityAgent none' "$config"
+grep -Fqx '    HostKeyAlgorithms ssh-ed25519' "$config"
+grep -Fqx '    StrictHostKeyChecking yes' "$config"
+grep -Fqx '    GlobalKnownHostsFile /dev/null' "$config"
+grep -Fqx "    UserKnownHostsFile \"${config%/*}/known_hosts\"" "$config"
+grep -Fqx "    IdentityFile \"$fixture_home/.ssh/vog-offload/id_ed25519\"" "$config"
+expected_key=$(awk '{print $1, $2}' "$fixture_host_key")
+grep -Fqx "vog-offload-discovery $expected_key" "${config%/*}/known_hosts"
+if [[ "${fixture_discovery_failure:-}" == yes ]]; then
+    printf '%s\n' 'synthetic SSH failure' >&2
+    exit 1
+fi
+printf '%s\n' "$fixture_discovered_worker"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         Self {
             root,
             home,
@@ -113,7 +145,11 @@ hostname() {
 
     fn route(&self) -> Command {
         let mut command = self.command();
-        command.arg("--route-only");
+        command
+            .env("VOFF_PAIR_EXE", self.root.join("discover"))
+            .env("fixture_discovery_address", "127.0.0.1")
+            .env("fixture_discovered_worker", "local")
+            .arg("--route-only");
         command
     }
 
@@ -134,6 +170,12 @@ hostname() {
 
     fn binding_dir(&self) -> PathBuf {
         self.home.join(".config/vog-offload/.submitter")
+    }
+
+    fn assert_probe_cleaned(&self) {
+        let probe = fs::read_to_string(self.root.join("probe-path")).unwrap();
+        assert!(Path::new(probe.trim_end()).starts_with(self.binding_dir()));
+        assert!(!Path::new(probe.trim_end()).exists(), "{probe}");
     }
 }
 
@@ -206,14 +248,18 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     let fixture = Fixture::new();
     fixture.install_identity();
     let preview = run_in_terminal(
-        fixture.route().args(["--worker", "remote", "--preview"]),
+        fixture
+            .route()
+            .env("fixture_discovery_address", "worker.example")
+            .env("fixture_discovered_worker", "remote")
+            .arg("--preview"),
         format!("worker.example\n{}\n", fixture.host_key.display()).as_bytes(),
     );
     assert!(preview.status.success(), "{preview:?}");
     let prompts = String::from_utf8_lossy(&preview.stderr);
     assert!(!prompts.contains("Submitter name"), "{prompts}");
     assert!(!prompts.contains("Worker name:"), "{prompts}");
-    assert!(prompts.contains("Worker address"), "{prompts}");
+    assert!(prompts.starts_with("Worker address"), "{prompts}");
     assert!(prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(plan.contains("Submitter fixture-operator"), "{plan}");
@@ -224,20 +270,22 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     assert!(!plan.contains("Apply this plan?"), "{plan}");
     assert!(plan.contains("Preview only. No changes applied."), "{plan}");
     assert!(!plan.contains("Saved pairing"), "{plan}");
+    fixture.assert_probe_cleaned();
 
-    let declined = run_in_terminal(&mut fixture.route(), b"local\nlocalhost\nn\n");
+    let declined = run_in_terminal(&mut fixture.route(), b"localhost\nn\n");
     assert!(declined.status.success(), "{declined:?}");
     let prompts = String::from_utf8_lossy(&declined.stderr);
-    assert!(prompts.starts_with("Worker name: "), "{prompts}");
-    assert!(prompts.contains("Worker address"), "{prompts}");
+    assert!(prompts.starts_with("Worker address"), "{prompts}");
+    assert!(!prompts.contains("Worker name:"), "{prompts}");
     assert!(!prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&declined.stdout);
     assert!(plan.contains("Submitter fixture-operator"), "{plan}");
     let worker = plan.find("Worker local at vogworker@127.0.0.1:22").unwrap();
     assert!(worker < plan.find("Apply this plan?").unwrap(), "{plan}");
     assert!(plan.contains("No changes applied."), "{plan}");
+    fixture.assert_probe_cleaned();
 
-    let cancelled = run_in_terminal(&mut fixture.route(), b"local\n");
+    let cancelled = run_in_terminal(&mut fixture.route(), b"");
     assert!(!cancelled.status.success(), "{cancelled:?}");
     let error = String::from_utf8_lossy(&cancelled.stderr);
     assert!(
@@ -254,6 +302,85 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("missing --address HOST"));
     assert!(!fixture.home.join(".config/vog-offload/local").exists());
     assert!(!fixture.home.join(".config/vog-offload/remote").exists());
+}
+
+#[test]
+fn discovery_failure_is_cleaned_up_and_explicit_name_pairs_offline() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let failed = fixture
+        .route()
+        .args(["--address", "localhost", "--preview"])
+        .env("fixture_discovery_failure", "yes")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(failed.stdout.is_empty(), "{failed:?}");
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("synthetic SSH failure"), "{error}");
+    assert!(
+        error.contains("authorized this submitter") && error.contains("--worker NAME"),
+        "{error}"
+    );
+    fixture.assert_probe_cleaned();
+    fs::remove_file(fixture.root.join("probe-path")).unwrap();
+
+    let invalid = fixture
+        .route()
+        .args(["--address", "localhost", "--preview"])
+        .env("fixture_discovered_worker", "../untrusted")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert!(invalid.stdout.is_empty(), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid worker name"));
+    fixture.assert_probe_cleaned();
+    fs::remove_file(fixture.root.join("probe-path")).unwrap();
+
+    let offline = fixture
+        .configured_route("offline-name", "localhost")
+        .arg("--preview")
+        .env("fixture_discovery_failure", "yes")
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    assert!(String::from_utf8_lossy(&offline.stdout).contains("Worker offline-name"));
+    assert!(!fixture.root.join("probe-path").exists());
+    assert!(!fixture.home.join(".local").exists());
+}
+
+#[test]
+fn discovered_worker_is_saved_under_its_reported_name_after_confirmation() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let applied = run_in_terminal(
+        fixture
+            .route()
+            .args(["--address", "localhost"])
+            .env("fixture_discovered_worker", "reported-worker"),
+        b"y\n",
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    let plan = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        plan.contains("Saved pairing for submitter fixture-operator and worker reported-worker"),
+        "{plan}"
+    );
+    fixture.assert_probe_cleaned();
+
+    let worker = fixture.home.join(".config/vog-offload/reported-worker");
+    let client = read_client_config(&worker);
+    assert_eq!(
+        client["hosts"]["reported-worker"]["worker"],
+        "reported-worker"
+    );
+    let pinned = fs::read_to_string(worker.join("known_hosts")).unwrap();
+    assert!(
+        pinned.starts_with("vog-offload-reported-worker ssh-ed25519 "),
+        "{pinned}"
+    );
+    let config = fs::read_to_string(worker.join("ssh_config")).unwrap();
+    assert!(!config.contains("vog-offload-discovery"), "{config}");
 }
 
 #[test]
@@ -613,8 +740,8 @@ fn refuses_to_replace_a_route_with_a_separate_identity() {
     }
 
     let result = fixture
-        .route()
-        .args(["--worker", "existing", "--preview"])
+        .configured_route("existing", "localhost")
+        .arg("--preview")
         .output()
         .unwrap();
     assert!(!result.status.success(), "{result:?}");

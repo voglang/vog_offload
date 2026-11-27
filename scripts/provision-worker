@@ -712,6 +712,6 @@ else
     printf '%s\n' 'Review the host Remote Login access list before enabling access.'
 fi
 printf '%s\n' 'Authorize each submitter on this worker with sudo voff worker authorize submitter.'
-printf 'On each submitter, run voff submitter pair worker --worker %q with the worker address and independently verified SSH host public key.\n' "$worker"
+printf '%s\n' 'On each authorized submitter, run voff submitter pair worker with the worker address and independently verified SSH host public key to discover its name.'
 printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
 printf '%s\n' 'Run the lifecycle and isolation checks before admitting jobs.'

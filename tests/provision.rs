@@ -242,6 +242,14 @@ fn submitter_and_pairing_help_describe_their_own_inputs() {
     assert!(help.contains("--worker NAME"), "{help}");
     assert!(help.contains("--address HOST"), "{help}");
     assert!(help.contains("--host-key FILE"), "{help}");
+    assert!(
+        help.contains("discovers the worker name over pinned SSH"),
+        "{help}"
+    );
+    assert!(
+        help.contains("Supply --worker NAME to pair offline"),
+        "{help}"
+    );
     assert!(help.contains("Run on the submitter"), "{help}");
     assert!(help.contains("voff status --host NAME"), "{help}");
     assert!(!help.contains("--name"), "{help}");

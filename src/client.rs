@@ -14,6 +14,8 @@ use std::{
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
+const DISCOVERY_ALIAS: &str = "vog-offload-discovery";
+const WORKER_ACCOUNT: &str = "vogworker";
 
 struct Fixture {
     topic: &'static str,
@@ -941,6 +943,39 @@ fn provisioned_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+fn discover_worker_with(
+    config: &Path,
+    submitter: &str,
+    mut transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
+) -> Result<String, String> {
+    if !provisioned_name(submitter) {
+        return Err("invalid local submitter name".into());
+    }
+    if !config.is_absolute() || !provisioned_path(config, false)? {
+        return Err("worker discovery requires an absolute SSH configuration file".into());
+    }
+    let mut route = Route {
+        ssh_alias: DISCOVERY_ALIAS.into(),
+        ssh_config: Some(config.to_owned()),
+        worker: String::new(),
+        account: WORKER_ACCOUNT.into(),
+    };
+    let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
+    route.worker = identity["worker"]
+        .as_str()
+        .filter(|name| provisioned_name(name))
+        .ok_or("worker returned an invalid name for a local pairing")?
+        .to_owned();
+    check_identity(&identity, &route, Some(submitter)).map_err(|_| {
+        format!("worker discovery expected execution account {WORKER_ACCOUNT} and authenticated submitter {submitter}")
+    })?;
+    Ok(route.worker)
+}
+
+pub(crate) fn discover_worker(config: &Path, submitter: &str) -> Result<String, String> {
+    discover_worker_with(config, submitter, ssh)
+}
+
 fn provisioned_path(path: &Path, directory: bool) -> Result<bool, String> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -1119,6 +1154,97 @@ mod tests {
             "hosts": {"synthetic":{"ssh_alias":"synthetic","worker":"worker-fixture","account":account}}
         }).to_string().as_bytes()).unwrap();
         path
+    }
+
+    #[test]
+    fn worker_discovery_checks_the_pinned_route_and_returns_its_worker_name() {
+        let temp = Temp::new();
+        let config = temp.0.join("ssh_config");
+        atomic_write(&config, b"synthetic SSH config\n").unwrap();
+        let mut calls = 0;
+        let name = discover_worker_with(&config, "local-submit", |route, request| {
+            calls += 1;
+            assert_eq!(route.ssh_alias, "vog-offload-discovery");
+            assert_eq!(route.ssh_config.as_deref(), Some(config.as_path()));
+            assert_eq!(request, &json!({"v":1, "op":"check"}));
+            Ok(json!({"v":1, "ok":true, "result": {
+                "worker":"_Worker.lab-1", "account":"vogworker", "submitter":"local-submit"
+            }}))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(name, "_Worker.lab-1");
+    }
+
+    #[test]
+    fn worker_discovery_rejects_unsafe_names_and_mismatched_identity() {
+        let temp = Temp::new();
+        let config = temp.0.join("ssh_config");
+        atomic_write(&config, b"synthetic SSH config\n").unwrap();
+        let response = json!({"v":1, "ok":true, "result": {
+            "worker":"worker.lab", "account":"vogworker", "submitter":"local-submit"
+        }});
+        for (field, value, expected) in [
+            ("worker", json!(".submitter"), "invalid name"),
+            ("worker", json!("../worker"), "invalid name"),
+            ("worker", json!("worker\n2"), "invalid name"),
+            ("worker", json!("a".repeat(121)), "invalid name"),
+            ("worker", json!(null), "invalid name"),
+            ("account", json!("other"), "execution account vogworker"),
+            (
+                "submitter",
+                json!("other"),
+                "authenticated submitter local-submit",
+            ),
+            (
+                "submitter",
+                json!(null),
+                "authenticated submitter local-submit",
+            ),
+        ] {
+            let mut reply = response.clone();
+            reply["result"][field] = value;
+            let error = discover_worker_with(&config, "local-submit", |_, _| Ok(reply.clone()))
+                .unwrap_err();
+            assert!(error.contains(expected), "{field}: {error}");
+        }
+    }
+
+    #[test]
+    fn worker_discovery_propagates_version_transport_and_worker_errors() {
+        let temp = Temp::new();
+        let config = temp.0.join("ssh_config");
+        atomic_write(&config, b"synthetic SSH config\n").unwrap();
+        for (reply, expected) in [
+            (
+                Ok(json!({"v":2, "ok":true})),
+                "invalid worker protocol version",
+            ),
+            (
+                Ok(json!({"v":1, "ok":false, "error":"unauthorized"})),
+                "unauthorized",
+            ),
+            (
+                Err("SSH connection refused".into()),
+                "SSH connection refused",
+            ),
+        ] {
+            let error =
+                discover_worker_with(&config, "local-submit", |_, _| reply.clone()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        let symlink_path = temp.0.join("linked_config");
+        symlink(&config, &symlink_path).unwrap();
+        for path in [Path::new("relative-config"), symlink_path.as_path()] {
+            let error = discover_worker_with(path, "local-submit", |_, _| {
+                panic!("unsafe config reached SSH transport")
+            })
+            .unwrap_err();
+            assert!(
+                error.contains("SSH configuration file") || error.contains("unexpected file type"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

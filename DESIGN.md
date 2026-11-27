@@ -288,7 +288,11 @@ selected workers. Other submitters can be offline or unknown to it.
 Workers use the authenticated identity for job receipts and ownership
 checks. Run `voff submitter provision` and `voff worker provision` on the
 machine taking each role. On the submitter, `voff submitter pair worker`
-saves the worker address and verified host public key. The worker administrator grants access separately
+uses the address and verified SSH host key to query the authenticated
+worker for its provisioned name. Show that name and address together
+before saving the pairing. An explicit `--worker NAME` allows a
+submitter to prepare a pairing while the worker is offline or before
+authorization. The worker administrator grants access separately
 with `voff worker authorize submitter`.
 
 Revocation removes one submitter’s ability to issue new worker requests

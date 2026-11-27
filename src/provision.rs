@@ -53,7 +53,9 @@ pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> 
         }
     }
     if pairing {
-        command.arg("--route-only");
+        let executable =
+            env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
+        command.env("VOFF_PAIR_EXE", executable).arg("--route-only");
     }
     let error = command.args(args).exec();
     let action = if pairing {

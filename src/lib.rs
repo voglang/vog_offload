@@ -214,6 +214,10 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         }
         [cmd, config] if cmd == "worker" => return worker::serve(Path::new(config)),
         [cmd, config, job] if cmd == "execute" => return worker::execute(Path::new(config), job),
+        [cmd, config, submitter] if cmd == "__discover-worker" => {
+            let name = client::discover_worker(Path::new(config), submitter)?;
+            println!("{name}");
+        }
         [cmd, suite, opts @ ..] if cmd == "smoke" && suite == "lifecycle" => {
             let args = options(opts, true)?;
             return client::smoke(

@@ -155,11 +155,16 @@ copy on your path.
 
    To give a grant an expiry, supply `--expires YYYYMMDDHHMMSSZ` in UTC.
    Review the public key fingerprint in the plan before confirming.
-4. On each submitter run `voff submitter pair worker`. Supply the worker name and
-   address. For a remote worker, supply its independently verified
-   Ed25519 host public key. A MagicDNS name and a loopback address use
-   the same SSH protocol. Run `voff status --host NAME` with the paired
-   worker’s name to verify the connection and authorization.
+4. On each submitter run `voff submitter pair worker`. Enter the worker’s
+   address, such as its MagicDNS name, and supply its independently verified
+   Ed25519 SSH host public key. Pairing connects with the submitter key
+   and asks the worker for its provisioned name. Review the name and
+   address together before saving. Discovery also runs during `--preview`.
+   For self-offload over MagicDNS, use this Mac’s
+   `/etc/ssh/ssh_host_ed25519_key.pub` as the host key.
+   To prepare a pairing offline or before authorization, supply the known
+   worker name with `--worker NAME`. After authorization, run
+   `voff status --host NAME` to verify access.
 
 ### Revoke a lost or retired submitter
 

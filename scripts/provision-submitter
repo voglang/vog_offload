@@ -10,14 +10,15 @@ Usage: voff submitter pair worker [--worker NAME] [--address HOST] [--host-key F
 
 Run on the submitter to save a worker's address and SSH host key for the
 identity created by voff submitter provision.
-Supply the worker name and address as flags when running without a terminal.
+Supply --address HOST when running without a terminal.
 For a remote worker, provide its independently verified Ed25519 host public
 key file. For localhost, 127.0.0.1 or ::1, the default key comes from the local
 OpenSSH server.
-Use --preview to inspect the plan. Application requires confirmation.
-The worker administrator grants access separately with voff worker authorize
-submitter. Run voff status --host NAME to verify access after pairing and
-authorization.
+After the worker administrator runs voff worker authorize submitter, pairing
+discovers the worker name over pinned SSH. Supply --worker NAME to pair offline
+or before authorization.
+Use --preview to inspect the plan. Preview also discovers the name when omitted.
+Application requires confirmation. Run voff status --host NAME to verify access.
 EOF
         return
     fi
@@ -316,7 +317,7 @@ confirm_changes() {
 }
 
 begin_stage() {
-    stage=$(mktemp -d "$1/.provision.XXXXXXXX")
+    stage=$(mktemp -d "$1/.provision.XXXXXXXX") || fail "could not create a temporary directory under $1"
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 1' HUP INT TERM
 }
@@ -427,8 +428,8 @@ setup_identity() {
         printf '\nSubmitter identity is ready.\n'
     fi
     printf '\nSubmitter name: %s\nPublic key: %s\n' "$submitter" "$public_key"
-    printf 'Run voff submitter pair worker on this machine to configure a worker connection.\n'
     printf 'Give the worker administrator the submitter name and public key to authorize access.\n'
+    printf 'Then run voff submitter pair worker on this machine to discover and configure the worker.\n'
 }
 
 check_route_identity() {
@@ -464,6 +465,16 @@ read_host_key() {
     fingerprint=$(ssh-keygen -E sha256 -lf /dev/stdin <<< "$pinned_key") || fail "invalid SSH host key in $host_key"
 }
 
+discover_worker() (
+    local alias=vog-offload-discovery known_hosts ssh_config
+    begin_stage "$binding_dir"
+    known_hosts=$stage/known_hosts
+    ssh_config=$stage/ssh_config
+    render_known_hosts >"$known_hosts" || fail 'could not write the discovery host key pin'
+    render_ssh_config >"$ssh_config" || fail 'could not write the discovery SSH configuration'
+    "${VOFF_PAIR_EXE:?missing worker discovery executable}" __discover-worker "$ssh_config" "$submitter" </dev/null
+)
+
 prepare_route_storage() {
     local operation=$1
     prepare_base "$operation" "$state_parent"
@@ -479,7 +490,16 @@ prepare_route_storage() {
 add_route() {
     local alias setup state artifacts known_hosts ssh_config client_config pinned_key fingerprint endpoint
     check_route_identity
-    prompt_missing worker 'missing --worker NAME' 'Worker name'
+    prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
+    if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
+    if [[ ! "$address" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ && ! "$address" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]+$ ]]; then
+        fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
+    fi
+    read_host_key
+    if [[ -z "$worker" ]]; then
+        worker=$(discover_worker) ||
+            fail 'could not discover the worker name. Verify that the worker administrator has authorized this submitter, or supply --worker NAME to pair offline'
+    fi
     check_name worker "$worker"
     alias=vog-offload-$worker
     setup=$offload_parent/$worker
@@ -491,12 +511,6 @@ add_route() {
     if present "$setup"; then owned_path "$setup" directory "$uid" 700; fi
     reject_per_worker_identity
 
-    prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
-    if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
-    if [[ ! "$address" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ && ! "$address" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]+$ ]]; then
-        fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
-    fi
-    read_host_key
     endpoint=$address
     if [[ "$address" == *:* ]]; then endpoint=[$address]; fi
     printf 'Worker pairing plan\n'
