@@ -148,6 +148,8 @@ route cannot enforce the requested control, report it before dispatch.
 
 ### Job lifecycle
 
+- In v1, the authenticated submitter can explicitly cancel a job it
+  submitted. Other cancellation policy and behavior remain open.
 - Give each request a durable identity before network transmission.
   Repeating a request after a lost reply must return the existing
   operation. Keep worker exit, transfer failure and unknown execution
