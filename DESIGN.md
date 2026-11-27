@@ -1,10 +1,23 @@
 # Remote jobs for Vog development
 
-The unit of work is a job with a stable identity. A submitter sends a
-specific snapshot to a named worker and later retrieves declared results.
-The eval harness owns arm order, model prompts, grading and operator alerts.
-It should be possible to replace the submitter process between any two
-job operations.
+## First release
+
+The submitter chooses a known worker. An operator sends a build to FGX,
+closes the laptop after dispatch, and returns in a fresh session to find
+the job by its submitter, topic and reason. The operator verifies the
+declared output and cleans up that job. The build runs once. Throughout
+the exercise a second operator can use FGX and keep their job private.
+
+Delivering that workflow requires attribution, durable job identity and
+reconnectable execution, per-job isolation, verified collection, external
+deployment configuration and one repeatable setup path. The first release
+records observed contention so benchmark owners can judge their timings.
+The implementation language remains open.
+
+The submitter makes the placement decision, so fleet scheduling,
+autoscaling and event-triggered launches are deferred. `vog_eval_iter`
+owns workflow orchestration, including arm order, model prompts, grading
+and operator alerts. It uses the same job lifecycle as an ordinary build.
 
 ## Configuration and ownership
 
@@ -51,12 +64,17 @@ and collect one job, then verify its receipt retains the same attribution.
 
 ## Timing-sensitive runs on a shared worker
 
-Proposed: allow a submitter to mark a run `timing-sensitive`. Surface
-that intent in the job list while it runs. Optionally request a bounded
-wait for a quieter start. For example, a benchmark could wait up to two
-minutes for other executions tracked by this worker to finish. A zero
-wait lets the same benchmark start immediately and still record overlap.
-Ordinary jobs continue to share the worker.
+In v1, a submitter can mark a run `timing-sensitive`. Show that intent
+in the job list. On the receipt, record time waiting to start separately
+from execution time, the number of other tracked executions at start,
+and whether another execution overlapped later. Mark unknown coverage
+explicitly. A zero count covers the worker's own registry only.
+
+### Deferred quiet-start queue
+
+Revisit a bounded wait for quiet if the receipts show that contention
+regularly spoils measurements. For example, a benchmark could request up
+to two minutes for other tracked executions to finish before it starts.
 
 The worker should consider executing jobs when deciding to start.
 Queued work, a retained directory and a completed job awaiting collection
@@ -66,13 +84,7 @@ claim the same empty slot. While waiting, show the reason and deadline.
 When the wait expires, start under the ordinary scheduling policy and
 record whether overlap was observed or the observation was unavailable.
 
-Record queue time separately from execution time. Include the number of
-other tracked executions at start and whether any overlapped later, with
-unknown coverage marked explicitly. A zero count covers the worker's own
-registry; independent services and host activity can still affect timing.
-The benchmark owner decides whether to use or repeat a measurement.
-
-Exercise three cases: a busy worker clears before the deadline, the
+If the queue is introduced, exercise three cases: a busy worker clears before the deadline, the
 deadline expires under load, and another job starts mid-measurement.
 Verify the recorded conditions in each case and include a retained,
 completed job in the first case to catch false waits.
@@ -90,16 +102,16 @@ its execution profile. The controller records the effective backend and
 policy revision. If it cannot apply the requested profile, it reports
 that condition before starting the workload.
 
-Evaluate two candidates on FGX. A native nono profile can exercise the
-existing macOS toolchain; its grants must be specific to the current job.
-A fresh Linux VM per job supplies a separate guest kernel and a disposable
-workspace; the image, host shares and broker connection are part of its
-boundary. A long-lived VM shared by several jobs still needs an internal
-per-job boundary. Neither backend reserves the physical machine for a
-timing-sensitive run. [nono sandbox model](https://www.nono.sh/os-sandbox)
+Qualify native nono first on FGX using the existing macOS toolchain and
+grants scoped to the current job. Revisit a fresh Linux VM per job when a
+workload requires Linux or a required isolation check cannot be satisfied
+by the native profile. A VM would add a guest kernel and disposable
+workspace, with the image, host shares and broker connection forming part
+of its boundary. Both approaches share the physical worker's resources.
+[nono sandbox model](https://www.nono.sh/os-sandbox)
 · [Apple Virtualization](https://developer.apple.com/documentation/virtualization/running-linux-in-a-virtual-machine)
 
-Use the same qualification fixture on both candidates. Run two synthetic
+Keep the qualification fixture reusable for a future backend. Run two synthetic
 jobs at once. Each must complete a real build, use its own scratch files
 and collect its own results. Verify that both the workload and a child
 process are denied access to the sibling's test marker, a synthetic host
