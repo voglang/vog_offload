@@ -100,5 +100,39 @@ Example worker configuration with illustrative values:
 }
 ```
 
+### Qualify FGX self-offload
+
+Review the installation from both sides of the SSH connection.
+
+- On the worker, verify that the service account cannot replace the
+  installed binary, launcher, profile, worker configuration or SSH
+  authorization rule. Inspect their containing directories as well as
+  the files. The worker's configuration loader checks the account and
+  some file modes. An administrator verifies effective ownership and
+  permissions across the installation.
+- From the submitter account on FGX, use the dedicated SSH identity and
+  the independently verified host key. Keep the submitter credential
+  outside the service account. Confirm that this credential is bound
+  to the fixed worker endpoint and that forwarding and PTYs are disabled.
+- Qualify the installed recipe policy with disposable canary files. From
+  inside the same per-job sandbox, verify that the job can read and
+  write its own workspace, and that attempts to read a private sibling
+  canary or modify a control-directory canary fail. Verify the canary
+  contents afterwards. Use a synthetic private file for the owner-home
+  read check.
+
+With the FGX client configuration in place, run the following on FGX
+as the submitter. Use the same host entry for both commands.
+
+```sh
+vog-offload jobs --host FGX --config "$client_config"
+vog-offload smoke lifecycle --host FGX --config "$client_config"
+```
+
+Keep the emitted receipt outside the checkout alongside the isolation
+check results. Record the installed binary digest, effective worker
+account and policy revision with those results so a later operator can
+identify the installation that passed.
+
 This milestone handles only the built-in synthetic inputs, target and
 output. Keep access to the endpoint restricted during qualification.
