@@ -36,8 +36,17 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("voff smoke lifecycle"), "{help}");
-    assert!(help.contains("voff provision submitter"), "{help}");
-    assert!(help.contains("voff route add"), "{help}");
+    assert!(
+        help.contains("On the submitter\n  voff provision submitter"),
+        "{help}"
+    );
+    assert!(help.contains("voff pair worker"), "{help}");
+    assert!(!help.contains("voff route add"), "{help}");
+    assert!(
+        help.contains("On the worker as administrator\n  voff provision worker"),
+        "{help}"
+    );
+    assert!(help.contains("To authorize or revoke remotely"), "{help}");
     assert!(
         help.contains("Internal worker endpoint\n  voff worker WORKER.json"),
         "{help}"
@@ -83,7 +92,7 @@ fn rejects_an_unknown_worker_option() {
 }
 
 #[test]
-fn submitter_and_route_help_describe_their_own_inputs() {
+fn submitter_and_pairing_help_describe_their_own_inputs() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args(["provision", "submitter", "--help"])
         .output()
@@ -95,7 +104,7 @@ fn submitter_and_route_help_describe_their_own_inputs() {
     assert!(!help.contains("--worker"), "{help}");
 
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-        .args(["route", "add", "--help"])
+        .args(["pair", "worker", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -103,6 +112,8 @@ fn submitter_and_route_help_describe_their_own_inputs() {
     assert!(help.contains("--worker NAME"), "{help}");
     assert!(help.contains("--address HOST"), "{help}");
     assert!(help.contains("--host-key FILE"), "{help}");
+    assert!(help.contains("Run on the submitter"), "{help}");
+    assert!(help.contains("voff status --host NAME"), "{help}");
     assert!(!help.contains("--name"), "{help}");
 }
 
@@ -117,7 +128,7 @@ fn submitter_commands_ignore_shell_startup_files() {
             ["provision", "submitter", "--help"],
             "voff provision submitter",
         ),
-        (["route", "add", "--help"], "voff route add"),
+        (["pair", "worker", "--help"], "voff pair worker"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_voff"))
             .args(args)
@@ -145,7 +156,7 @@ fn missing_worker_provision_values_report_flags_without_a_terminal() {
 }
 
 #[test]
-fn old_submitter_route_flags_point_to_route_add() {
+fn provisioning_a_submitter_rejects_pairing_flags() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args([
             "provision",
@@ -157,7 +168,22 @@ fn old_submitter_route_flags_point_to_route_add() {
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("voff route add --worker NAME"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("voff pair worker --worker NAME"));
+}
+
+#[test]
+fn rejects_the_removed_route_add_command() {
+    for binary in [
+        env!("CARGO_BIN_EXE_voff"),
+        env!("CARGO_BIN_EXE_vog-offload"),
+    ] {
+        let output = Command::new(binary)
+            .args(["route", "add", "--help"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("voff pair worker"));
+    }
 }
 
 #[test]

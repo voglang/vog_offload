@@ -191,17 +191,18 @@ fn submitter_prompts_for_its_name_without_asking_about_workers() {
     assert_eq!(declined.stderr, preview.stderr);
     let plan = String::from_utf8_lossy(&declined.stdout);
     assert!(plan.contains("(local-operator)"), "{plan}");
-    assert!(plan.contains("Setup declined."), "{plan}");
+    assert!(plan.contains("No changes applied."), "{plan}");
 
     let cancelled = run_in_terminal(&mut fixture.command(), b"");
     assert!(!cancelled.status.success(), "{cancelled:?}");
-    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("setup cancelled"));
+    assert!(String::from_utf8_lossy(&cancelled.stderr)
+        .contains("cancelled while reading Submitter name"));
     assert!(!fixture.home.join(".config").exists());
     assert!(!fixture.identity_dir().exists());
 }
 
 #[test]
-fn route_prompts_for_missing_worker_inputs_and_stops_before_writing() {
+fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     let fixture = Fixture::new();
     fixture.install_identity();
     let preview = run_in_terminal(
@@ -215,12 +216,14 @@ fn route_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     assert!(prompts.contains("Worker address"), "{prompts}");
     assert!(prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    assert!(plan.contains("(fixture-operator)"), "{plan}");
+    assert!(plan.contains("Submitter fixture-operator"), "{plan}");
     assert!(
-        plan.contains("Route remote connects to vogworker@worker.example:22"),
+        plan.contains("Worker remote at vogworker@worker.example:22"),
         "{plan}"
     );
     assert!(!plan.contains("Apply this plan?"), "{plan}");
+    assert!(plan.contains("Preview only. No changes applied."), "{plan}");
+    assert!(!plan.contains("Saved pairing"), "{plan}");
 
     let declined = run_in_terminal(&mut fixture.route(), b"local\nlocalhost\nn\n");
     assert!(declined.status.success(), "{declined:?}");
@@ -229,17 +232,18 @@ fn route_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     assert!(prompts.contains("Worker address"), "{prompts}");
     assert!(!prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&declined.stdout);
-    assert!(plan.contains("(fixture-operator)"), "{plan}");
-    let route = plan
-        .find("Route local connects to vogworker@127.0.0.1:22")
-        .unwrap();
-    assert!(route < plan.find("Apply this plan?").unwrap(), "{plan}");
-    assert!(plan.contains("Setup declined."), "{plan}");
+    assert!(plan.contains("Submitter fixture-operator"), "{plan}");
+    let worker = plan.find("Worker local at vogworker@127.0.0.1:22").unwrap();
+    assert!(worker < plan.find("Apply this plan?").unwrap(), "{plan}");
+    assert!(plan.contains("No changes applied."), "{plan}");
 
     let cancelled = run_in_terminal(&mut fixture.route(), b"local\n");
     assert!(!cancelled.status.success(), "{cancelled:?}");
     let error = String::from_utf8_lossy(&cancelled.stderr);
-    assert!(error.contains("setup cancelled"), "{error}");
+    assert!(
+        error.contains("Worker pairing failed: cancelled while reading"),
+        "{error}"
+    );
     assert!(cancelled.stdout.is_empty(), "{cancelled:?}");
     let missing = fixture
         .route()
@@ -312,7 +316,7 @@ fn omitted_name_retains_the_existing_binding_and_explicit_changes_are_refused() 
     assert!(!changed.status.success(), "{changed:?}");
     let error = String::from_utf8_lossy(&changed.stderr);
     assert!(
-        error.contains("already registered as fixture-operator") && error.contains("/submitter"),
+        error.contains("is fixture-operator. Use the saved name") && error.contains("/submitter"),
         "{error}"
     );
     assert_eq!(fs::read(&binding).unwrap(), b"fixture-operator\n");
@@ -360,6 +364,21 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
 
     let applied = run_in_terminal(&mut command("worker.example"), b"Y\n");
     assert!(applied.status.success(), "{applied:?}");
+    let plan = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        plan.contains(
+            "Saved pairing for submitter fixture-operator and worker remote on this machine."
+        ),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("After the worker administrator authorizes access"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("run voff status --host remote to verify it"),
+        "{plan}"
+    );
     let other_host_key = fixture.root.join("other-host");
     let generated = Command::new("/usr/bin/ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])

@@ -963,15 +963,21 @@ fn provisioned_path(path: &Path, directory: bool) -> Result<bool, String> {
 fn provisioned_config(config_dir: &Path, host: Option<&str>) -> Result<(String, PathBuf), String> {
     if let Some(name) = host {
         if !provisioned_name(name) {
-            return Err("invalid provisioned worker name. Use --config for a custom route".into());
+            return Err("invalid worker name. Use --config for a custom client file".into());
         }
     }
     let root = config_dir.join("vog-offload");
     let missing = || {
-        format!(
-            "no provisioned worker found in {}. Run voff route add or pass --config",
+        match host {
+        Some(name) => format!(
+            "no local pairing for worker {name}. Expected {}. Run voff pair worker --worker {name} or pass --config",
+            root.join(name).join("client.json").display()
+        ),
+        None => format!(
+            "no paired workers found in {}. Run voff pair worker or pass --config",
             root.display()
-        )
+        ),
+    }
     };
     if !provisioned_path(config_dir, true)? || !provisioned_path(&root, true)? {
         return Err(missing());
@@ -982,10 +988,7 @@ fn provisioned_config(config_dir: &Path, host: Option<&str>) -> Result<(String, 
         if provisioned_path(&worker, true)? && provisioned_path(&config, false)? {
             return Ok((name.into(), config));
         }
-        return Err(format!(
-            "no provisioned worker {name}. Expected {}. Run voff route add --worker {name} or pass --config",
-            config.display()
-        ));
+        return Err(missing());
     }
 
     let entries = fs::read_dir(&root).map_err(|e| io_error(&root.display().to_string(), e))?;
@@ -1016,7 +1019,7 @@ fn provisioned_config(config_dir: &Path, host: Option<&str>) -> Result<(String, 
             let mut names: Vec<_> = workers.iter().map(|(name, _)| name.as_str()).collect();
             names.sort_unstable();
             Err(format!(
-                "multiple provisioned workers ({}). Select one with --host NAME",
+                "multiple paired workers ({}). Select one with --host NAME",
                 names.join(", ")
             ))
         }
@@ -1119,13 +1122,16 @@ mod tests {
     }
 
     #[test]
-    fn provisioned_worker_selection_requires_an_unambiguous_route() {
+    fn status_requires_an_unambiguous_worker_pairing() {
         let temp = Temp::new();
         let base = temp.0.join("nested/config");
         let root = base.join("vog-offload");
         assert!(provisioned_config(&base, None)
             .unwrap_err()
-            .contains("voff route add"));
+            .contains("voff pair worker"));
+        assert!(provisioned_config(&base, Some("FGX"))
+            .unwrap_err()
+            .contains("voff pair worker --worker FGX"));
 
         let first = root.join("FGX");
         DirBuilder::new()
@@ -1140,7 +1146,7 @@ mod tests {
         atomic_write(&first.join("client.json"), b"{}").unwrap();
         assert!(provisioned_config(&base, Some("unfinished"))
             .unwrap_err()
-            .contains("voff route add --worker unfinished"));
+            .contains("voff pair worker --worker unfinished"));
         assert_eq!(
             provisioned_config(&base, None).unwrap(),
             ("FGX".into(), first.join("client.json"))
@@ -1151,14 +1157,14 @@ mod tests {
         atomic_write(&second.join("client.json"), b"{}").unwrap();
         assert!(provisioned_config(&base, None)
             .unwrap_err()
-            .contains("multiple provisioned workers (FGX, backup)"));
+            .contains("multiple paired workers (FGX, backup)"));
         assert_eq!(
             provisioned_config(&base, Some("backup")).unwrap(),
             ("backup".into(), second.join("client.json"))
         );
         assert!(provisioned_config(&base, Some("../FGX"))
             .unwrap_err()
-            .contains("invalid provisioned worker name"));
+            .contains("invalid worker name"));
         symlink(first, root.join("linked")).unwrap();
         assert!(provisioned_config(&base, Some("linked"))
             .unwrap_err()

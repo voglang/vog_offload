@@ -9,24 +9,30 @@ use std::{env, ffi::OsString, path::Path, process::ExitCode};
 
 const USAGE: &str = "\
 Run and inspect Vog development jobs on configured workers.
-Set up a submitter or worker on this machine.
+Provision this machine as a submitter or worker. Pair a worker from the submitter.
 
-Operator commands
-  voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
+On the submitter
+  voff provision submitter [--name NAME] [--preview]
+  voff pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
+  voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
+
+On the worker as administrator
   voff provision worker [--name NAME] [OPTIONS] [--preview]
-  voff provision submitter [--name NAME] [--preview]
-  voff route add [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
   voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
   voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 
+To authorize or revoke remotely, run from an administrator's machine and pass
+--admin-host ALIAS for each worker's administrative SSH account.
+
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
-With one provisioned worker, status and jobs use it by default.
+With one paired worker, status and jobs use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
-Use --name NAME for the role being provisioned. In a terminal, setup asks
-for omitted inputs. Use --help after the role to see options and defaults.
+Use --name NAME for the role being provisioned. Provisioning and pairing
+prompt for omitted inputs in a terminal. Use --help after the role to see
+options and defaults.
 
 Internal worker endpoint
   voff worker WORKER.json
@@ -129,10 +135,12 @@ fn dispatch(args: Vec<OsString>, program: &str) -> Result<(), String> {
         [cmd, role, opts @ ..] if cmd == "provision" && role == "submitter" => {
             return provision::submitter(opts, false);
         }
-        [cmd, action, opts @ ..] if cmd == "route" && action == "add" => {
+        [cmd, role, opts @ ..] if cmd == "pair" && role == "worker" => {
             return provision::submitter(opts, true);
         }
-        [cmd, flag] if cmd == "provision" && (flag == "--help" || flag == "-h") => {
+        [cmd, flag]
+            if (cmd == "provision" || cmd == "pair") && (flag == "--help" || flag == "-h") =>
+        {
             println!("{USAGE}");
             return Ok(());
         }

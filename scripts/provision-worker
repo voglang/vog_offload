@@ -12,9 +12,9 @@ fail() {
 prompt_missing() {
     local variable=$1 requirement=$2 prompt=$3
     [[ -z "${!variable}" ]] || return 0
-    [[ -t 0 ]] || fail "$requirement (guided setup requires an interactive terminal)"
+    [[ -t 0 ]] || fail "$requirement (prompts require an interactive terminal)"
     printf '%s: ' "$prompt" >&2
-    IFS= read -r "$variable" || fail "setup cancelled while reading $prompt"
+    IFS= read -r "$variable" || fail "provisioning cancelled while reading $prompt"
     [[ -n "${!variable}" ]] || fail "$requirement"
 }
 
@@ -27,12 +27,12 @@ if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
 Usage: voff provision worker [--name NAME] [--profile PATH] [--nono PATH] [--preview]
 
-Provision the dedicated macOS account for the fixed lifecycle smoke.
-Setup needs the worker name and absolute paths to the lifecycle profile
-and nono executable. Enroll submitters with voff worker authorize submitter.
-In a terminal, setup asks for any required inputs you omit. Supply all
-required inputs when running without a terminal.
+Provision this Mac as a worker for the fixed lifecycle smoke. Supply the
+worker name and absolute paths to the lifecycle profile and nono executable.
+In a terminal, provisioning prompts for omitted required inputs.
 Use --preview to inspect the plan. Apply requires root and confirmation.
+Authorize submitters on this worker with voff worker authorize submitter.
+Run voff pair worker from each submitter to configure its connection.
 HELP
     exit 0
 fi
@@ -52,7 +52,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --worker) fail 'use --name NAME for the worker name' ;;
-        --submitter|--public-key) fail "enroll submitters with voff worker authorize submitter (received $1)" ;;
+        --submitter|--public-key) fail "authorize submitters with voff worker authorize submitter (received $1)" ;;
         --preview)
             [ "$preview" = no ] || fail 'repeated --preview'
             preview=yes
@@ -623,4 +623,7 @@ if [ -n "$restriction" ]; then
 else
     printf '%s\n' 'Review the host Remote Login access list before enabling access.'
 fi
-printf '%s\n' 'Use a separately verified host key and run the lifecycle and isolation checks before admitting jobs.'
+printf '%s\n' 'Authorize each submitter on this worker with sudo voff worker authorize submitter.'
+printf 'On each submitter, run voff pair worker --worker %q with the worker address and independently verified SSH host public key.\n' "$worker"
+printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
+printf '%s\n' 'Run the lifecycle and isolation checks before admitting jobs.'

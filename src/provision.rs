@@ -33,14 +33,14 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
     Err(format!("start worker provisioning: {error}"))
 }
 
-pub(crate) fn submitter(args: &[OsString], route: bool) -> Result<(), String> {
+pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--route-only") {
-        return Err("use voff route add to configure a worker route".into());
+        return Err("use voff pair worker on the submitter".into());
     }
     let mut command = shell(
         SUBMITTER_SCRIPT,
-        if route {
-            "voff route add"
+        if pairing {
+            "voff pair worker"
         } else {
             "voff provision submitter"
         },
@@ -50,9 +50,14 @@ pub(crate) fn submitter(args: &[OsString], route: bool) -> Result<(), String> {
             command.env(name, value);
         }
     }
-    if route {
+    if pairing {
         command.arg("--route-only");
     }
     let error = command.args(args).exec();
-    Err(format!("start submitter provisioning: {error}"))
+    let action = if pairing {
+        "worker pairing"
+    } else {
+        "submitter provisioning"
+    };
+    Err(format!("start {action}: {error}"))
 }

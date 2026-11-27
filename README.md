@@ -26,18 +26,18 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 
 ## Operator commands
 
-| Command | Purpose |
-| --- | --- |
-| `voff provision submitter` | Create or verify this machine's submitter name and SSH key pair. |
-| `voff provision worker` | Show the administrator the account, files and SSH access to be installed, then ask for confirmation. |
-| `voff route add` | Configure the submitter’s route to a worker and pin its SSH host key. |
-| `voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
-| `voff worker revoke submitter` | Withdraw one submitter’s access on the selected workers. |
-| `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
-| `voff status JOB_ID` | Inspect one job and its retained execution record. |
-| `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
+| Run on | Command | Purpose |
+| --- | --- | --- |
+| Worker, as administrator | `sudo voff provision worker` | Create or verify the local worker account, files and SSH endpoint. |
+| Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
+| Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
+| Submitter | `voff provision submitter` | Create or verify this machine’s submitter name and SSH key pair. |
+| Submitter | `voff pair worker` | Save a worker’s address and pin its SSH host key locally. |
+| Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
+| Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
+| Submitter | `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
 
-With one provisioned worker, `voff status` and `voff status JOB_ID` find
+With one paired worker, `voff status` and `voff status JOB_ID` find
 its configuration automatically. With several, select one with
 `--host NAME`. Use `--config CLIENT.json` for an external configuration.
 The lifecycle smoke takes both `--host NAME` and `--config CLIENT.json`.
@@ -61,7 +61,7 @@ An empty or relative value uses the default.
 
 ## Run the lifecycle smoke
 
-From a machine with a provisioned route, including a worker submitting
+From a submitter paired with a worker, including a worker submitting
 to itself, run:
 
 ```sh
@@ -105,10 +105,10 @@ alias, and the worker and account identities expected in its replies:
 }
 ```
 
-### Worker provisioning preview
+### Provision machines and pair a submitter with a worker
 
-Run submitter setup on the submitting machine and worker setup on the macOS
-execution host. For self-offload these are two accounts on the same Mac. Build with
+Run each provisioning command on the machine that will perform that role.
+For self-offload these are two accounts on the same Mac. Build with
 `cargo build --locked --release` and use the resulting
 `./target/release/voff` for the commands below, or use an installed
 copy on your path.
@@ -120,7 +120,7 @@ copy on your path.
    its machine.
 2. On each worker Mac, run `sudo voff provision worker`. Supply the worker
    name, the approved lifecycle profile, and the nono executable. A new
-   worker starts with an empty access list. Either role can be set up first.
+   worker starts with an empty access list. Either role can be provisioned first.
 3. As an administrator on the worker, authorize each submitter separately:
 
    ```sh
@@ -130,10 +130,11 @@ copy on your path.
 
    To give a grant an expiry, supply `--expires YYYYMMDDHHMMSSZ` in UTC.
    Review the public key fingerprint in the plan before confirming.
-4. On each submitter run `voff route add`. Supply the worker name and
+4. On each submitter run `voff pair worker`. Supply the worker name and
    address. For a remote worker, supply its independently verified
    Ed25519 host public key. A MagicDNS name and a loopback address use
-   the same SSH protocol. Run `voff status` to check the route.
+   the same SSH protocol. Run `voff status --host NAME` with the paired
+   worker’s name to verify the connection and authorization.
 
 ### Revoke a lost or retired submitter
 

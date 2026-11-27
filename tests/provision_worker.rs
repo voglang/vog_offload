@@ -295,7 +295,7 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     let cancelled = run_in_terminal(&mut fixture.command(), b"FGX-test\n");
     assert!(!cancelled.status.success(), "{cancelled:?}");
     let error = String::from_utf8_lossy(&cancelled.stderr);
-    assert!(error.contains("setup cancelled"), "{error}");
+    assert!(error.contains("provisioning cancelled"), "{error}");
     assert!(cancelled.stdout.is_empty(), "{cancelled:?}");
     for path in [
         "install",

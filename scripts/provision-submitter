@@ -6,34 +6,38 @@ umask 077
 usage() {
     if "$route_only"; then
         cat <<'EOF'
-Usage: voff route add [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
+Usage: voff pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
 
-Add a worker route using the identity from voff provision submitter.
+Run on the submitter to save a worker's address and SSH host key for the
+identity created by voff provision submitter.
 Supply the worker name and address as flags when running without a terminal.
 For a remote worker, provide its independently verified Ed25519 host public
 key file. For localhost, 127.0.0.1 or ::1, the default key comes from the local
 OpenSSH server.
 Use --preview to inspect the plan. Application requires confirmation.
+The worker administrator grants access separately with voff worker authorize
+submitter. Run voff status --host NAME to verify access after pairing and
+authorization.
 EOF
         return
     fi
     cat <<'EOF'
 Usage: voff provision submitter [--name NAME] [--preview]
 
-Run as the regular submitter. Setup creates an identity to use on your workers.
-In a terminal, setup asks for the submitter name on first run unless you pass
+Run as the regular user on the submitting machine to create its local identity.
+In a terminal, provisioning asks for the submitter name on first run unless you pass
 --name. Press Return to use the local hostname. Without a terminal, the
 hostname is the default. Reruns keep the saved name and key.
 Use --preview to inspect the plan. Application requires confirmation.
-Use voff route add to configure a worker after provisioning the identity.
+Use voff pair worker on this machine after provisioning the submitter.
 EOF
 }
 
 fail() {
     if "$route_only"; then
-        printf 'Worker route setup failed: %s\n' "$*" >&2
+        printf 'Worker pairing failed: %s\n' "$*" >&2
     else
-        printf 'Submitter setup failed: %s\n' "$*" >&2
+        printf 'Submitter provisioning failed: %s\n' "$*" >&2
     fi
     exit 1
 }
@@ -41,9 +45,9 @@ fail() {
 prompt_missing() {
     local variable=$1 requirement=$2 prompt=$3
     [[ -z "${!variable}" ]] || return 0
-    [[ -t 0 ]] || fail "$requirement (guided setup requires an interactive terminal)"
+    [[ -t 0 ]] || fail "$requirement (prompts require an interactive terminal)"
     printf '%s: ' "$prompt" >&2
-    IFS= read -r "$variable" || fail "setup cancelled while reading $prompt"
+    IFS= read -r "$variable" || fail "cancelled while reading $prompt"
     [[ -n "${!variable}" ]] || fail "$requirement"
 }
 
@@ -64,7 +68,7 @@ while [[ $# -gt 0 ]]; do
         --help|-h) usage; exit 0 ;;
         --preview) preview=true; shift ;;
         --worker)
-            "$route_only" || fail 'use voff route add --worker NAME after provisioning the submitter identity'
+            "$route_only" || fail 'use voff pair worker --worker NAME after provisioning the submitter identity'
             [[ -z "$worker" ]] || fail 'repeated --worker'
             check_name worker "${2-}"
             worker=$2
@@ -76,10 +80,10 @@ while [[ $# -gt 0 ]]; do
             submitter=$2
             shift 2 ;;
         --submitter)
-            if "$route_only"; then fail 'voff route add uses the saved submitter identity'; fi
+            if "$route_only"; then fail 'voff pair worker uses the saved submitter identity'; fi
             fail 'use --name NAME for the submitter name' ;;
         --address|--host-key)
-            "$route_only" || fail "use $1 with voff route add after provisioning the submitter identity"
+            "$route_only" || fail "use $1 with voff pair worker after provisioning the submitter identity"
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail "$1 needs a value"
             if [[ "$1" == --address ]]; then
                 [[ -z "$address" ]] || fail 'repeated --address'
@@ -104,7 +108,7 @@ case "$platform" in
     Linux)
         home_record=$(getent passwd "$uid") || fail 'could not resolve the login home directory'
         IFS=: read -r _ _ _ _ _ home _ <<< "$home_record" ;;
-    *) fail 'this setup supports macOS and Linux' ;;
+    *) fail 'supported platforms are macOS and Linux' ;;
 esac
 # Use path characters that are literal in both JSON strings and quoted
 # OpenSSH arguments, including spaces.
@@ -246,7 +250,7 @@ plan_directory() {
 check_content() {
     local path=$1 render=$2
     owned_path "$path" file "$uid" 600
-    cmp -s "$path" <("$render") || fail "existing file differs from the provisioning plan at $path"
+    cmp -s "$path" <("$render") || fail "existing file differs from the plan at $path"
 }
 
 plan_file() {
@@ -299,10 +303,10 @@ confirm_changes() {
     if "$preview"; then return 1; fi
     [[ -t 0 ]] || fail 'application requires an interactive terminal (use --preview for a read-only plan)'
     printf '\nApply this plan? [y/N] '
-    read -r answer || fail 'setup cancelled while awaiting confirmation'
+    read -r answer || fail 'cancelled while awaiting confirmation'
     case "$answer" in
         [yY]|[yY][eE][sS]) return 0 ;;
-        *) printf 'Setup declined.\n'; exit 0 ;;
+        *) printf 'No changes applied.\n'; exit 0 ;;
     esac
 }
 
@@ -326,7 +330,7 @@ read_submitter() {
     owned_path "$submitter_binding" file "$uid" 600
     IFS= read -r existing_name < "$submitter_binding" || fail "could not read the submitter name at $submitter_binding"
     [[ "$existing_name" =~ $name_pattern ]] || fail "invalid submitter name at $submitter_binding"
-    [[ -z "$submitter" || "$submitter" == "$existing_name" ]] || fail "the identity is already registered as $existing_name at $submitter_binding; use the existing name"
+    [[ -z "$submitter" || "$submitter" == "$existing_name" ]] || fail "the submitter name saved at $submitter_binding is $existing_name. Use the saved name"
     submitter=$existing_name
     check_content "$submitter_binding" render_submitter
 }
@@ -354,7 +358,7 @@ choose_submitter_name() {
         else
             printf 'Submitter name: ' >&2
         fi
-        IFS= read -r submitter || fail 'setup cancelled while reading Submitter name'
+        IFS= read -r submitter || fail 'cancelled while reading Submitter name'
     fi
     submitter=${submitter:-$machine_name}
     [[ -n "$submitter" ]] || fail 'no usable local hostname. Supply --name NAME'
@@ -418,7 +422,8 @@ setup_identity() {
         printf '\nSubmitter identity is ready.\n'
     fi
     printf '\nSubmitter name: %s\nPublic key: %s\n' "$submitter" "$public_key"
-    printf 'To configure a worker, run voff route add.\n'
+    printf 'Run voff pair worker on this machine to configure a worker connection.\n'
+    printf 'Give the worker administrator the submitter name and public key to authorize access.\n'
 }
 
 check_route_identity() {
@@ -489,8 +494,9 @@ add_route() {
     read_host_key
     endpoint=$address
     if [[ "$address" == *:* ]]; then endpoint=[$address]; fi
-    printf 'Worker route plan for %s (%s)\n' "$login" "$submitter"
-    printf '  Route %s connects to vogworker@%s:22\n' "$worker" "$endpoint"
+    printf 'Worker pairing plan\n'
+    printf '  Submitter %s (local user %s)\n' "$submitter" "$login"
+    printf '  Worker %s at vogworker@%s:22\n' "$worker" "$endpoint"
     printf '  Use submitter identity %s\n' "$identity"
     printf '  Pin the SSH host key from %s\n  %s\n' "$host_key" "$fingerprint"
     changes=false
@@ -510,10 +516,14 @@ add_route() {
         install_file "$known_hosts" render_known_hosts
         ssh -G -T -F "$ssh_config" "$alias" </dev/null >/dev/null || fail "OpenSSH could not read $ssh_config"
         install_file "$client_config" render_client_config
-        printf '\nWorker route is ready.\n'
+        printf '\nSaved pairing for submitter %s and worker %s on this machine.\n' "$submitter" "$worker"
     fi
-    printf '\nGive the worker administrator submitter name %s and public key %s.\n' "$submitter" "$public_key"
-    printf 'After enrollment, verify the route with voff status --host %q.\n' "$worker"
+    if "$preview"; then
+        printf '\nPreview only. No changes applied.\n'
+        return
+    fi
+    printf '\nIf you need access, give the worker administrator submitter name %s and public key %s.\n' "$submitter" "$public_key"
+    printf 'After the worker administrator authorizes access, run voff status --host %q to verify it.\n' "$worker"
 }
 
 if "$route_only"; then add_route; else setup_identity; fi

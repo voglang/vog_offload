@@ -219,10 +219,10 @@ attribution, recovery of both outcomes from the saved cursor, and one
 operator-visible notification per eligible event
 when the harness exercises its delivery integration.
 
-## Provisioning a worker
+## Provisioning, pairing and authorization
 
 Provision the account once per execution host. Submitter-only machines
-need only the client. The setup preview identifies the account, its
+need only the client. The provisioning preview identifies the account, its
 permissions and any administrator action required. On rerun, verify the
 existing account before using it. The isolation smoke checks the identity
 of the running controller and verifies that it cannot read a synthetic
@@ -237,15 +237,18 @@ for consent to apply it. Preview ends after showing the plan.
 The `--name` flag names the role being provisioned. Provisioning a
 submitter creates one SSH key pair, reusable across workers. Its private
 key stays on that machine. The local hostname is the suggested submitter
-name and the chosen name persists across setup reruns and hostname
+name and the chosen name persists across provisioning reruns and hostname
 changes. A worker can be provisioned before any submitter exists.
 
 Each worker administrator decides which submitter keys that worker
 accepts. Authorizing a machine binds its public key and name at the
 selected workers. Other submitters can be offline or unknown to it.
 Workers use the authenticated identity for job receipts and ownership
-checks. A submitter adds a route using the worker address and verified
-host public key. Reachability and route setup confer no worker access.
+checks. Run `voff provision submitter` and `voff provision worker` on the
+machine taking each role. Run `voff pair worker` on the submitter to save
+the worker address and verified host public key. Pairing writes the local
+connection settings. The worker administrator grants access separately
+with `voff worker authorize submitter`.
 
 Revocation removes one submitter’s ability to issue new worker requests
 and preserves its job records. Previously accepted work can finish.
