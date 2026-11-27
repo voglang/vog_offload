@@ -138,6 +138,28 @@ other job continues and that the next job starts with a fresh workspace.
 Measure startup, build and cleanup times separately. Qualify brokered
 model access separately from the standard build profile.
 
+### Who chooses the job profile
+
+The submitter chooses the profile for each job. Omitting the choice
+requests the standard profile. A replay can name an alternate profile
+and include extra restrictions in its job definition, so each arm of a
+trial can declare its own controls. Normal worker provisioning should
+provide a qualified standard profile without asking the operator to
+locate a lifecycle policy file.
+
+The worker administrator defines the maximum permissions available to
+each submitter. Before accepting the job, the worker resolves its requested
+profile and restrictions against those permissions. If the worker cannot
+enforce the request, it rejects the job and identifies the unsupported
+profile or restriction. Record the requested profile, restrictions and
+effective policy revision in the receipt, including when the default
+was used. The lifecycle smoke exercises a known policy so its results
+remain comparable.
+
+The current prototype implements only the fixed lifecycle smoke. Its
+required provisioning input `--profile PATH` supplies the smoke launcher's
+nono policy. Per-job selection belongs to the submission protocol.
+
 ### Experiment-specific controls
 
 A trial author should be able to request a named restriction such as
