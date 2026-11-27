@@ -31,7 +31,8 @@ Without a terminal, the hostname is the default. Use --name to choose a
 different name on first run. Reruns keep the installed name.
 Use --preview to inspect the plan without sudo. To apply, run
 sudo voff worker provision. You will review the plan and confirm before
-any changes are made.
+any changes are made. If vogworker needs membership in the existing macOS
+Remote Login group, the plan includes that repair.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
@@ -85,6 +86,9 @@ key_file=$install_dir/authorized_keys
 access_lock=$install_dir/.access.lock
 access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
+installed_binary=$install_dir/vog-offload
+binary_action=
+ssh_access_group=com.apple.access_ssh
 
 # Reading as the invoking user prevents an input path from causing root to
 # copy bytes that this user could not have supplied directly.
@@ -112,7 +116,6 @@ check_inputs() {
     [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
     [ -n "$profile" ] || fail 'missing embedded lifecycle policy'
 
-    binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
 }
@@ -364,6 +367,7 @@ identity_attribute() {
 
 account_status() {
     local users groups password membership user_ids group_ids
+    password_redacted=no
     users=$(directory_record /Search "/Users/$account") ||
         fail "cannot read the $account account"
     groups=$(directory_record /Search "/Groups/$account") ||
@@ -378,6 +382,9 @@ account_status() {
     fi
     if [ -n "$users" ]; then
         password=$(identity_attribute "$users" Password)
+        if [ "$preview" = yes ] && [ "$(id -u)" -ne 0 ] && [ "$password" = '********' ]; then
+            password_redacted=yes
+        fi
         [ -n "$user_guid" ] &&
             [ -n "$groups" ] &&
             [ "$(identity_attribute "$users" AppleMetaNodeLocation)" = /Local/Default ] &&
@@ -387,7 +394,7 @@ account_status() {
             [ "$(identity_attribute "$users" PrimaryGroupID)" = "$uid" ] &&
             [ "$(identity_attribute "$users" NFSHomeDirectory)" = "$home" ] &&
             [ "$(identity_attribute "$users" UserShell)" = /bin/sh ] &&
-            [[ -z "$password" || "$password" = '*' ]] &&
+            [[ -z "$password" || "$password" = '*' || "$password_redacted" = yes ]] &&
             ! grep -Eq '^(dsAttrTypeNative:)?(AuthenticationAuthority|ShadowHashData):' <<<"$users" ||
             fail "refusing to use the existing $account account"
         membership=$(dsmemberutil checkmembership -U "$account" -G admin) ||
@@ -406,6 +413,59 @@ account_status() {
         '; then
             fail "worker ID $uid is now in use by another account or group"
         fi
+    fi
+}
+
+remote_login_group() {
+    local record=/Groups/$ssh_access_group searchable local_record search_node guid
+    searchable=$(directory_record /Search "$record") || fail 'cannot check the Remote Login access list'
+    local_record=$(directory_record /Local/Default "$record") || fail 'cannot check the local Remote Login access list'
+    search_node=$(identity_attribute "$searchable" AppleMetaNodeLocation)
+    if [ -n "$searchable" ]; then
+        [ -n "$search_node" ] && [ "$(identity_attribute "$searchable" RecordName)" = "$ssh_access_group" ] ||
+            fail 'cannot identify the effective Remote Login access group'
+    fi
+    if [ -z "$local_record" ]; then
+        if [ "$search_node" = /Local/Default ]; then
+            fail 'the effective Remote Login access group has no matching local record'
+        fi
+        return 0
+    fi
+    guid=$(identity_attribute "$local_record" GeneratedUID)
+    local guid_pattern='^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'
+    [[ "$guid" =~ $guid_pattern ]] &&
+        [ "$(identity_attribute "$local_record" RecordName)" = "$ssh_access_group" ] &&
+        [ "$(identity_attribute "$local_record" AppleMetaNodeLocation)" = /Local/Default ] &&
+        [ "$search_node" = /Local/Default ] &&
+        [ "$(identity_attribute "$searchable" GeneratedUID)" = "$guid" ] ||
+        fail 'the effective Remote Login access group does not match its local record'
+    printf '%s\n' "$guid"
+}
+
+remote_login_membership() {
+    local membership
+    membership=$(dsmemberutil checkmembership -U "$account" -G "$ssh_access_group") ||
+        fail 'cannot check worker membership in the Remote Login access list'
+    case "$membership" in
+        'user is a member of the group') printf '%s\n' member ;;
+        'user is not a member of the group') printf '%s\n' missing ;;
+        *) fail 'could not verify worker membership in the Remote Login access list' ;;
+    esac
+}
+
+check_remote_login_plan() {
+    local current_group
+    current_group=$(remote_login_group) || exit 1
+    [ "$current_group" = "$planned_group" ] || fail 'the Remote Login access list changed after preview. Review a new plan'
+    current_membership=unrestricted
+    if [ -z "$current_group" ]; then return 0; fi
+    if [ -z "$user_record" ]; then
+        current_membership=missing
+    else
+        current_membership=$(remote_login_membership) || exit 1
+    fi
+    if [ "$current_membership" = missing ] && [ "$planned_membership" != missing ]; then
+        fail 'worker membership changed after preview. Review a new plan'
     fi
 }
 
@@ -451,6 +511,34 @@ ssh_include() {
     return 0
 }
 
+complete_installation() {
+    [ -n "$user_record" ] && [ -n "$group_record" ] &&
+        [ -d "$home" ] && [ -d "$state" ] || return 1
+    local path
+    for path in "$access_lock" "$key_file" "$worker_config" "$installed_binary" \
+        "$install_dir/nono" "$install_dir/lifecycle-profile.json" "$install_dir/lifecycle-nono" \
+        "$install_dir/launch-lifecycle" "$entry" "$sshd_rule"; do
+        exists "$path" || return 1
+    done
+}
+
+controller_status() {
+    if [ -z "$binary_action" ]; then
+        if complete_installation; then
+            file_permissions "$installed_binary" 755
+            binary_hash=$(digest <"$installed_binary") || fail "cannot read $installed_binary"
+            binary_action=retain
+        else
+            binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
+            binary_action=install
+        fi
+    fi
+    if [ "$binary_action" = retain ]; then
+        [ -s "$installed_binary" ] || fail "missing or empty retained controller at $installed_binary"
+    fi
+    file_status "$installed_binary" 755 "$binary_hash"
+}
+
 preflight() {
     local path
     for path in / /Library /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
@@ -466,7 +554,7 @@ preflight() {
     state_status
     if legacy_installation; then fail_legacy_installation; fi
     access_status
-    file_status "$install_dir/vog-offload" 755 "$binary_hash"
+    controller_status
     file_status "$install_dir/nono" 755 "$nono_hash"
     file_status "$install_dir/lifecycle-profile.json" 644 "$profile_hash"
     file_status "$install_dir/lifecycle-nono" 755 "$(printf '%s' "$recipe" | digest)"
@@ -493,6 +581,15 @@ fi
 [ "$platform" = Darwin ] || fail 'worker provisioning requires macOS'
 check_inputs
 preflight
+planned_group=$(remote_login_group) || exit 1
+planned_membership=unrestricted
+if [ -n "$planned_group" ]; then
+    if [ -z "$user_record" ]; then
+        planned_membership=missing
+    else
+        planned_membership=$(remote_login_membership) || exit 1
+    fi
+fi
 cat <<PLAN
 Worker provisioning plan
   Worker $worker
@@ -505,8 +602,19 @@ Worker provisioning plan
   Bundled nono policy SHA-256 $profile_hash
   Account-only SSH rule $sshd_rule
   Public-key authentication, a forced command, no forwarding or PTY
-  Remote Login and its access list remain under administrator control
 PLAN
+if [ "$binary_action" = retain ]; then
+    printf '  Keep the installed controller at %s\n' "$installed_binary"
+fi
+if [ "$password_redacted" = yes ]; then
+    printf '  Verify worker password state with administrator privileges before applying\n'
+fi
+case "$planned_membership" in
+    missing) printf '  Add %s to the existing local Remote Login access list (%s)\n' "$account" "$ssh_access_group" ;;
+    member) printf '  Keep existing Remote Login access for %s\n' "$account" ;;
+    unrestricted) printf '  Leave Remote Login access policy as configured\n' ;;
+esac
+printf '  Leave the host-wide Remote Login setting as configured\n'
 
 if [ "$preview" = yes ]; then
     printf '%s\n' 'Preview only. No changes applied.'
@@ -546,6 +654,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 preflight
+check_remote_login_plan
 stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
 
 publish() {
@@ -563,7 +672,9 @@ stage_input() {
     [ "$(digest <"$staged")" = "$hash" ] || fail "input changed after preview at $path"
 }
 
-stage_input "$binary" "$binary_hash" "$stage/vog-offload"
+if [ "$binary_action" = install ]; then
+    stage_input "$binary" "$binary_hash" "$stage/vog-offload"
+fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
 printf '%s' "$recipe" >"$stage/lifecycle-nono"
@@ -669,7 +780,9 @@ if [ "$(stat -f %u "$state")" = 0 ]; then
 fi
 state_status
 
-publish "$install_dir/vog-offload" 755 "$stage/vog-offload"
+if [ "$binary_action" = install ]; then
+    publish "$installed_binary" 755 "$stage/vog-offload"
+fi
 publish "$install_dir/nono" 755 "$stage/nono"
 publish "$install_dir/lifecycle-profile.json" 644 "$stage/lifecycle-profile.json"
 publish "$install_dir/lifecycle-nono" 755 "$stage/lifecycle-nono"
@@ -687,6 +800,18 @@ if ! exists "$access_lock"; then
 fi
 access_status
 
+check_remote_login_plan
+if [ "$planned_membership" = missing ] && [ "$current_membership" = missing ]; then
+    [ -n "$user_record" ] && [ -n "$group_record" ] && exists "$access_lock" ||
+        fail 'cannot grant Remote Login access before verifying the worker installation'
+    dseditgroup -o edit -n /Local/Default -a "$account" -t user "$ssh_access_group" ||
+        fail 'cannot add the worker to the local Remote Login access list'
+    check_remote_login_plan
+    [ "$current_membership" = member ] || fail 'could not verify the worker was added to the Remote Login access list'
+    printf 'Added %s to the local Remote Login access list.\n' "$account"
+    changed=1
+fi
+
 if [ "$changed" -eq 0 ]; then
     printf '%s\n' 'Worker already provisioned. No changes applied.'
 else
@@ -700,15 +825,7 @@ elif launchctl print system/com.openssh.sshd >/dev/null 2>&1; then
 else
     printf '%s\n' 'Remote Login was not confirmed. Review System Settings > General > Sharing > Remote Login.'
 fi
-restriction=$(directory_record /Search /Groups/com.apple.access_ssh) ||
-    fail 'cannot check the Remote Login access list'
-if [ -n "$restriction" ]; then
-    membership=$(dsmemberutil checkmembership -U "$account" -G com.apple.access_ssh) ||
-        fail 'cannot check worker membership in the Remote Login access list'
-    if [ "$membership" != 'user is a member of the group' ]; then
-        printf '%s\n' "Add $account to the existing Remote Login access list before connecting."
-    fi
-else
+if [ -z "$planned_group" ]; then
     printf '%s\n' 'Review the host Remote Login access list before enabling access.'
 fi
 printf '%s\n' 'Authorize each submitter on this worker with sudo voff worker authorize submitter.'

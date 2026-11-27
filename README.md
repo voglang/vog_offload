@@ -142,9 +142,15 @@ copy on your path.
    or see the [nono installation guide](https://nono.sh/docs/cli/getting_started/installation).
    For a custom installation, enter its path when prompted or pass
    `--nono /absolute/path/to/nono`. Reruns use the saved name and the
-   worker’s installed copy of nono. The standard sandbox policy is
-   bundled. Run `voff worker provision --preview` as your regular user
-   to inspect the plan. A new worker starts with an empty access list.
+   worker’s installed copy of nono. The standard sandbox policy is bundled.
+   Run `voff worker provision --preview` as your regular user to see the plan.
+   If macOS restricts Remote Login to a local access group, the plan shows
+   whether `vogworker` needs membership. Confirming adds the worker to that
+   group and verifies the grant. You can rerun provisioning to repair a
+   missing membership on an existing worker. A complete installation keeps
+   its deployed worker executable during the repair.
+   The system-wide Remote Login switch is managed in System Settings.
+   The worker starts with an empty list of authorized submitter keys.
    Either role can be provisioned first.
 3. As an administrator on the worker, authorize each submitter separately:
 

@@ -251,7 +251,13 @@ when the harness exercises its delivery integration.
 Provision the account once per execution host. Submitter-only machines
 need only the client. The provisioning preview identifies the account, its
 permissions and any administrator action required. On rerun, verify the
-existing account before using it. The isolation smoke checks the identity
+existing account before using it. When macOS has a local Remote Login
+access group, show a missing service-account membership in the plan.
+On confirmation, validate the restricted SSH endpoint and its authorization
+files, add the service account to the existing group, and verify membership.
+System-wide Remote Login remains a separate host administrator setting.
+
+The isolation smoke checks the identity
 of the running controller and verifies that it cannot read a synthetic
 owner-private file. Run the per-job isolation checks under that account.
 

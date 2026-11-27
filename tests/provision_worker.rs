@@ -7,13 +7,14 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCRIPT: &str = include_str!("../scripts/provision-worker");
 const RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
+const INITIAL_SSH_MEMBERS: &str = "operator\nother\n";
 
 struct WorkerFixture {
     root: PathBuf,
@@ -67,6 +68,11 @@ impl WorkerFixture {
         for name in ["commands", "ssh", "ssh/sshd_config.d", "account"] {
             fs::create_dir(fixture.root.join(name)).unwrap();
         }
+        fs::write(
+            fixture.root.join("account/ssh-members"),
+            INITIAL_SSH_MEMBERS,
+        )
+        .unwrap();
         fs::write(
             fixture.root.join("ssh/sshd_config"),
             format!("Include {path}/ssh/sshd_config.d/*\nUsePAM yes\n"),
@@ -138,26 +144,43 @@ printf '%s\n' "${1/:/ }" >"$FIXTURE/account/state-owner"
         fixture.tool(
             "dscl",
             r#"
-[ "$1" = /Search ]
 case "$2" in
     -read)
         case "$3" in
             /Users/vogworker) kind=user ;;
             /Groups/vogworker) kind=group ;;
             /Groups/com.apple.access_ssh)
-                printf '%s\n' 'RecordName: com.apple.access_ssh'
+                [[ "$1" = /Search || "$1" = /Local/Default ]]
+                if [ ! -f "$FIXTURE/account/ssh-members" ]; then
+                    printf '%s\n' 'eDSRecordNotFound' >&2
+                    exit 1
+                fi
+                guid=10AB0000-0000-0000-0000-000000000001
+                if [[ "${SSH_GROUP_DRIFT-}" = yes && "$1" = /Search ]]; then
+                    guid=10AB0000-0000-0000-0000-000000000002
+                fi
+                printf 'AppleMetaNodeLocation: /Local/Default\nRecordName: com.apple.access_ssh\nGeneratedUID: %s\n' "$guid"
                 exit 0
                 ;;
             *) exit 90 ;;
         esac
+        [[ "$1" = /Search || "$1" = /Local/Default ]]
         if [ -f "$FIXTURE/account/$kind" ]; then
-            cat "$FIXTURE/account/$kind"
+            if [[ "$kind" = user && -n "${FIXTURE_PASSWORD-}" ]]; then
+                sed "s/^Password: .*/Password: $FIXTURE_PASSWORD/" "$FIXTURE/account/$kind"
+            else
+                cat "$FIXTURE/account/$kind"
+            fi
+            if [[ "$kind" = user && "${FIXTURE_AUTHORITY-}" = yes ]]; then
+                printf '%s\n' 'AuthenticationAuthority: ;ShadowHash;'
+            fi
         else
             printf '%s\n' 'eDSRecordNotFound' >&2
             exit 1
         fi
         ;;
     -list)
+        [ "$1" = /Search ]
         case "$3 $4" in
             "/Users UniqueID") kind=user ;;
             "/Groups PrimaryGroupID") kind=group ;;
@@ -197,11 +220,45 @@ esac
         );
         fixture.tool(
             "dsmemberutil",
-            r#"printf '%s\n' 'user is not a member of the group'"#,
+            r#"
+case "$*" in
+    'checkmembership -U vogworker -G admin')
+        printf '%s\n' 'user is not a member of the group'
+        ;;
+    'checkmembership -U vogworker -G com.apple.access_ssh')
+        [ -f "$FIXTURE/account/ssh-members" ] && [ -f "$FIXTURE/account/user" ]
+        if grep -qx vogworker "$FIXTURE/account/ssh-members"; then
+            printf '%s\n' 'user is a member of the group'
+        else
+            printf '%s\n' 'user is not a member of the group'
+        fi
+        ;;
+    *) exit 95 ;;
+esac
+"#,
+        );
+        fixture.tool(
+            "dseditgroup",
+            r#"
+[ "$*" = '-o edit -n /Local/Default -a vogworker -t user com.apple.access_ssh' ]
+[ -f "$FIXTURE/account/ssh-members" ] && [ -f "$FIXTURE/account/user" ]
+[ -f "$FIXTURE/install/.access.lock" ] && [ -f "$FIXTURE/install/worker.json" ]
+printf '%s\n' "$*" >>"$FIXTURE/account/ssh-edits"
+if [ "${FAIL_SSH_MEMBERSHIP_EDIT-}" = yes ]; then exit 96; fi
+if [ "${IGNORE_SSH_MEMBERSHIP_EDIT-}" = yes ]; then exit 0; fi
+! grep -qx vogworker "$FIXTURE/account/ssh-members"
+printf '%s\n' vogworker >>"$FIXTURE/account/ssh-members"
+"#,
         );
         fixture.tool(
             "launchctl",
-            r#"printf '%s\n' '"com.openssh.sshd" => disabled'"#,
+            r#"
+case "$*" in
+    'print-disabled system') printf '%s\n' '"com.openssh.sshd" => disabled' ;;
+    'print system/com.openssh.sshd') exit 1 ;;
+    *) printf '%s\n' "$*" >>"$FIXTURE/account/launchctl-changes"; exit 97 ;;
+esac
+"#,
         );
         fixture.tool(
             "sshd",
@@ -232,7 +289,7 @@ exec /bin/mv "$@"
         fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn command(&self) -> Command {
+    fn command_for(&self, binary: &Path) -> Command {
         let mut command = Command::new("/bin/bash");
         command
             .env_clear()
@@ -244,8 +301,13 @@ exec /bin/mv "$@"
                 &self.script,
                 "provision-worker",
             ])
-            .args(["/usr/bin/true", RECIPE, PROFILE]);
+            .arg(binary)
+            .args([RECIPE, PROFILE]);
         command
+    }
+
+    fn command(&self) -> Command {
+        self.command_for(Path::new("/usr/bin/true"))
     }
 
     fn command_with_paths(&self) -> Command {
@@ -262,16 +324,32 @@ exec /bin/mv "$@"
 
     fn run(&self, failure_flag: Option<&str>) -> Output {
         let mut command = self.configured_command();
+        if let Some(flag) = failure_flag {
+            command.env(flag, "yes");
+        }
+        Self::confirm(&mut command)
+    }
+
+    fn confirm(command: &mut Command) -> Output {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(flag) = failure_flag {
-            command.env(flag, "yes");
-        }
         let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
         child.wait_with_output().unwrap()
+    }
+
+    fn ssh_members(&self) -> String {
+        fs::read_to_string(self.root.join("account/ssh-members")).unwrap()
+    }
+
+    fn ssh_edits(&self) -> usize {
+        let edits = self.root.join("account/ssh-edits");
+        if !edits.exists() {
+            return 0;
+        }
+        fs::read_to_string(edits).unwrap().lines().count()
     }
 }
 
@@ -317,6 +395,8 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     assert!(output.contains("Apply this plan?"), "{output}");
     assert!(output.contains("No changes applied."), "{output}");
     assert!(!fixture.root.join("install").exists());
+    assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
+    assert_eq!(fixture.ssh_edits(), 0);
 }
 
 #[test]
@@ -515,6 +595,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(!authorized_keys.exists());
     assert!(!access_lock.exists());
     assert!(ssh_rule.is_file());
+    assert_eq!(fixture.ssh_edits(), 0);
 
     let conflict = fixture.root.join("account/conflict");
     fs::write(&conflict, "").unwrap();
@@ -528,18 +609,24 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(!refused.status.success(), "{refused:?}");
     assert!(fixture.root.join("account/user").is_file());
     assert!(!authorized_keys.exists());
+    assert_eq!(fixture.ssh_edits(), 0);
 
     let pending = fixture.run(Some("INTERRUPT_BEFORE_ACCESS"));
     assert_eq!(pending.status.code(), Some(143), "{pending:?}");
     assert!(!access_lock.exists());
     assert!(fs::read(&authorized_keys).unwrap().is_empty());
     assert!(fixture.root.join("install/.access-initializing").is_file());
+    assert_eq!(fixture.ssh_edits(), 0);
 
     let completed = fixture.run(None);
     assert!(completed.status.success(), "{completed:?}");
     let stdout = String::from_utf8_lossy(&completed.stdout);
     assert!(stdout.contains("Worker installation applied."), "{stdout}");
-    assert!(stdout.contains("Add vogworker to the existing Remote Login access list"));
+    assert_eq!(
+        fixture.ssh_members(),
+        format!("{INITIAL_SSH_MEMBERS}vogworker\n")
+    );
+    assert_eq!(fixture.ssh_edits(), 1);
     let installed_profile = fixture.root.join("install/lifecycle-profile.json");
     assert_eq!(fs::read(&installed_profile).unwrap(), PROFILE.as_bytes());
     assert_eq!(
@@ -583,6 +670,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(String::from_utf8_lossy(&repeat.stdout).contains("No changes applied."));
     assert_eq!(fs::read_to_string(&authorized_keys).unwrap(), ledger);
     assert!(!fixture.root.join("install/.access-initializing").exists());
+    assert_eq!(fixture.ssh_edits(), 1);
 
     fs::write(&installed_profile, "{}\n").unwrap();
     let profile_drift = fixture
@@ -659,6 +747,156 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(!drift.status.success(), "{drift:?}");
     assert!(String::from_utf8_lossy(&drift.stderr).contains("existing file differs"));
     assert_eq!(fs::read_to_string(config).unwrap(), "{}\n");
+}
+
+#[test]
+fn worker_repairs_remote_login_membership_without_replacing_deployment() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    let initial = fixture.run(None);
+    assert!(initial.status.success(), "{initial:?}");
+    assert_eq!(
+        fixture.ssh_members(),
+        format!("{INITIAL_SSH_MEMBERS}vogworker\n")
+    );
+    assert_eq!(fixture.ssh_edits(), 1);
+
+    let installed = fixture.root.join("install/vog-offload");
+    let installed_bytes = fs::read(&installed).unwrap();
+    let authorized = fixture.root.join("install/authorized_keys");
+    let pubkey = fs::read_to_string(fixture.root.join("submitter.pub")).unwrap();
+    let fields = pubkey
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let grant = format!("restrict {fields} existing-submitter\n");
+    fs::write(&authorized, &grant).unwrap();
+    let newer = fixture.root.join("newer-voff");
+    fs::write(&newer, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&newer, Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        fixture.root.join("account/ssh-members"),
+        INITIAL_SSH_MEMBERS,
+    )
+    .unwrap();
+
+    let preview = fixture
+        .command_for(&newer)
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(preview.stderr.is_empty(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Add vogworker to the existing local Remote Login access list"),
+        "{plan}"
+    );
+    let installed_hash = Sha256::digest(&installed_bytes);
+    assert!(
+        plan.contains(&format!("Binary SHA-256 {installed_hash:x}")),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(&format!(
+            "Keep the installed controller at {}",
+            installed.display()
+        )),
+        "{plan}"
+    );
+    assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
+    assert_eq!(fixture.ssh_edits(), 1);
+
+    let declined = fixture
+        .command_for(&newer)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
+    assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
+    assert_eq!(fixture.ssh_edits(), 1);
+
+    let wrong_group = fixture.run(Some("SSH_GROUP_DRIFT"));
+    assert!(!wrong_group.status.success(), "{wrong_group:?}");
+    assert!(String::from_utf8_lossy(&wrong_group.stderr).contains("Remote Login"));
+    assert_eq!(fixture.ssh_edits(), 1);
+
+    for (index, flag) in ["FAIL_SSH_MEMBERSHIP_EDIT", "IGNORE_SSH_MEMBERSHIP_EDIT"]
+        .into_iter()
+        .enumerate()
+    {
+        let failed = fixture.run(Some(flag));
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("Remote Login"));
+        assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
+        assert_eq!(fixture.ssh_edits(), 2 + index);
+    }
+
+    let repaired = WorkerFixture::confirm(&mut fixture.command_for(&newer));
+    assert!(repaired.status.success(), "{repaired:?}");
+    assert!(String::from_utf8_lossy(&repaired.stdout)
+        .contains("Added vogworker to the local Remote Login access list."));
+    assert_eq!(
+        fixture.ssh_members(),
+        format!("{INITIAL_SSH_MEMBERS}vogworker\n")
+    );
+    assert_eq!(fixture.ssh_edits(), 4);
+    assert_eq!(fs::read(&installed).unwrap(), installed_bytes);
+    assert_eq!(fs::read_to_string(&authorized).unwrap(), grant);
+
+    let repeated = WorkerFixture::confirm(&mut fixture.command_for(&newer));
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes applied."));
+    assert_eq!(fixture.ssh_edits(), 4);
+}
+
+#[test]
+fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    let members = fixture.root.join("account/ssh-members");
+    fs::remove_file(&members).unwrap();
+    let installed = fixture.run(None);
+    assert!(installed.status.success(), "{installed:?}");
+    assert!(!members.exists());
+    assert_eq!(fixture.ssh_edits(), 0);
+    assert!(!fixture.root.join("account/launchctl-changes").exists());
+
+    let masked_preview = |password: &str, authority: &str| {
+        fixture
+            .configured_command()
+            .arg("--preview")
+            .env("FIXTURE_PASSWORD", password)
+            .env("FIXTURE_AUTHORITY", authority)
+            .output()
+            .unwrap()
+    };
+    let masked = masked_preview("********", "no");
+    assert!(masked.status.success(), "{masked:?}");
+    for rejected in [
+        masked_preview("***", "no"),
+        masked_preview("********", "yes"),
+    ] {
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr)
+            .contains("refusing to use the existing vogworker account"));
+    }
+    let refused = WorkerFixture::confirm(
+        fixture
+            .configured_command()
+            .env("FIXTURE_PASSWORD", "********"),
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("refusing to use the existing vogworker account"));
+    assert!(!members.exists());
+    assert_eq!(fixture.ssh_edits(), 0);
 }
 
 #[test]
