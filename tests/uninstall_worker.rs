@@ -19,6 +19,7 @@ const USER_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000001";
 const GROUP_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000002";
 const PEER_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000003";
 const JOB: &str = "abcdef00000000000000000000000000";
+const JOB_RECEIPT: &[u8] = b"{\"state\":\"running\"}\n";
 const AUTHORIZATIONS: &str = "# fixture grant ledger\nrestrict ssh-ed25519 fixture alpha\n";
 
 struct Worker {
@@ -92,11 +93,7 @@ impl Worker {
             data_inode,
         };
         DirBuilder::new().mode(0o700).create(fixture.job()).unwrap();
-        fixture.file(
-            fixture.job().join("receipt.json"),
-            b"fixture job state\n",
-            0o600,
-        );
+        fixture.file(fixture.job().join("receipt.json"), JOB_RECEIPT, 0o600);
         fixture.file("db/data/state/registry.lock", b"", 0o600);
         fixture.file(fixture.job().join("lease.lock"), b"", 0o600);
         let workspace = fixture.root.join("db/data/state/workspaces").join(JOB);
@@ -214,6 +211,9 @@ exec /bin/ls "$@"
                 "pgrep",
                 r#"
 [[ "$*" = '-l -u 601' || "$*" = '-l -U 601' ]] || exit 96
+if [ "${FAIL_QUIESCED_PROCESS_CHECK-no}" = yes ] && [ ! -f "$FIXTURE/library/install/ssh-entry" ]; then
+    exit 2
+fi
 if [ "${ACTIVE_PROCESS-no}" = yes ]; then
     printf '%s\n' '1234 fixture-process'
 else
@@ -317,11 +317,21 @@ exec /usr/bin/tar "$@"
             (
                 "mv",
                 r#"
-case "${2-}" in
-    "$FIXTURE/db/data")
+for path in "$@"; do
+    case "$path" in
+    "$FIXTURE/db/data"|"$FIXTURE/db/data/home")
         printf '%s\n' 'mv: Operation not permitted' >&2
         exit 1
         ;;
+    "$FIXTURE/db/data/state"|"$FIXTURE/library/install")
+        if [ "${REFUSE_DIRECTORY_RENAMES-no}" = yes ]; then
+            printf '%s\n' 'mv: Operation not permitted' >&2
+            exit 1
+        fi
+        ;;
+    esac
+done
+case "${2-}" in
     "$FIXTURE/db/data/state")
         if [ "${INTERRUPT_ARCHIVE_STATE-no}" = yes ]; then
             kill -TERM "$PPID"
@@ -333,13 +343,52 @@ exec /bin/mv "$@"
 "#,
             ),
             (
+                "rmdir",
+                r#"
+for path in "$@"; do
+    if [ "$path" = "$FIXTURE/db/data/home" ] && [ -f "$FIXTURE/directory/user" ]; then
+        printf '%s\n' 'rmdir: home is still registered' >&2
+        exit 1
+    fi
+done
+exec /bin/rmdir "$@"
+"#,
+            ),
+            (
                 "rm",
                 r#"
 if [ "${INTERRUPT_CLEAR_JOURNAL-no}" = yes ] && [ "${2-}" = "$FIXTURE/library/.vog-offload-retiring" ]; then
     kill -TERM "$PPID"
     exit 143
 fi
+if [ "${FAIL_STATE_DELETE-no}" = yes ] && [ "${!#}" = "$FIXTURE/db/data/state" ]; then
+    /bin/rm -r "$FIXTURE/db/data/state/workspaces"
+    printf '%s\n' 'fixture partial state deletion' >&2
+    exit 1
+fi
+for path in "$@"; do
+    if [ "$path" = "$FIXTURE/db/data/home" ]; then
+        printf '%s\n' 'fixture home must be removed with rmdir' >&2
+        exit 1
+    fi
+    if [ "${INTERRUPT_INSTALL_DELETE-no}" = yes ] && [ "$path" = "$FIXTURE/library/install/vog-offload" ]; then
+        /bin/rm "$path"
+        kill -TERM "$PPID"
+        exit 143
+    fi
+done
 exec /bin/rm "$@"
+"#,
+            ),
+            (
+                "shlock",
+                r#"
+if [ "${CHANGE_STATE_AFTER_CONFIRMATION-no}" = yes ]; then
+    /bin/mv "$FIXTURE/db/data/state" "$FIXTURE/reviewed-state"
+    mkdir -m 700 "$FIXTURE/db/data/state"
+    printf '%s\n' replacement >"$FIXTURE/db/data/state/unreviewed"
+fi
+exec /usr/bin/shlock "$@"
 "#,
             ),
             (
@@ -375,13 +424,14 @@ exit 95
     }
 
     fn seed_interrupted_parent_rename(&self) {
+        let account = fs::read_to_string(self.root.join("directory/account")).unwrap();
         let archive = self.stage();
         for path in [archive.parent().unwrap(), &archive] {
             DirBuilder::new().mode(0o700).create(path).unwrap();
         }
         self.file(
             "library/.vog-offload-retiring",
-            format!("voffworker 601 {USER_GUID} {GROUP_GUID} fixture-worker\n"),
+            format!("{account} 601 {USER_GUID} {GROUP_GUID} fixture-worker\n"),
             0o644,
         );
         self.file("library/install/.provision.lock", b"1\n", 0o600);
@@ -397,8 +447,23 @@ exit 95
         self.file(
             "directory/deletions",
             format!(
-                "/Local/Default -delete /Groups/com.apple.access_ssh GroupMembership voffworker\n\
+                "/Local/Default -delete /Groups/com.apple.access_ssh GroupMembership {account}\n\
                  /Local/Default -delete /Groups/com.apple.access_ssh GroupMembers {USER_GUID}\n"
+            ),
+            0o600,
+        );
+    }
+
+    fn seed_pending_delete_of_empty_worker(&self) {
+        self.seed_interrupted_parent_rename();
+        let identity = fs::read_to_string(self.pending()).unwrap();
+        fs::remove_dir_all(self.job()).unwrap();
+        fs::remove_dir_all(self.root.join("db/data/state/workspaces").join(JOB)).unwrap();
+        self.file(
+            self.pending(),
+            format!(
+                "voff-uninstall-v2\n{identity}delete retiring {} -\n\n",
+                unsafe { libc::geteuid() }
             ),
             0o600,
         );
@@ -534,10 +599,7 @@ fn assert_archive_contents(directory: &Path) -> PathBuf {
         assert!(listing.lines().all(|path| path != lock), "{listing}");
     }
     for (path, bytes) in [
-        (
-            format!("state/control/{JOB}/receipt.json"),
-            b"fixture job state\n".as_slice(),
-        ),
+        (format!("state/control/{JOB}/receipt.json"), JOB_RECEIPT),
         (
             format!("state/workspaces/{JOB}/artifact"),
             b"fixture artifact\n".as_slice(),
@@ -700,7 +762,7 @@ fn requires_exact_delete_confirmation_for_either_selection_method() {
             assert_active(&worker);
         }
         let input = format!("{select_delete}DELETE\n");
-        let applied = worker.run(args, input.as_bytes(), None);
+        let applied = worker.run(args, input.as_bytes(), Some("REFUSE_DIRECTORY_RENAMES"));
         assert!(applied.status.success(), "{applied:?}");
         assert!(String::from_utf8_lossy(&applied.stdout).contains("Job data deleted."));
         assert!(!worker.archive_dir().exists());
@@ -710,28 +772,228 @@ fn requires_exact_delete_confirmation_for_either_selection_method() {
 
 #[test]
 fn resumes_a_pending_delete_only_with_delete_confirmation() {
-    let worker = Worker::new("voffworker", None);
-    worker.seed_interrupted_parent_rename();
-    let interrupted = worker.run(
-        &["--delete-data"],
-        b"DELETE\n",
-        Some("INTERRUPT_ARCHIVE_STATE"),
-    );
-    assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
+    let worker = Worker::new("vogworker", None);
+    worker.seed_pending_delete_of_empty_worker();
+    let home = worker.root.join("db/data/home");
+    let state = worker.root.join("db/data/state");
+    let home_inode = fs::metadata(&home).unwrap().ino();
+    let state_inode = fs::metadata(&state).unwrap().ino();
     let pending = fs::read(worker.pending()).unwrap();
-    assert!(worker.job().join("receipt.json").is_file());
+
+    let preview = worker.run(&["--preview"], b"DELETE\n", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("Resume the pending uninstall"), "{plan}");
+    assert!(plan.contains("Job records: 0"), "{plan}");
+    assert!(plan.contains("Job workspaces: 0"), "{plan}");
+    assert!(
+        plan.contains("Permanently delete worker job data."),
+        "{plan}"
+    );
+
     let declined = worker.run(&[], b"yes\n", None);
     assert!(declined.status.success(), "{declined:?}");
     let declined = String::from_utf8_lossy(&declined.stdout);
     assert!(declined.contains("Type DELETE"), "{declined}");
     assert!(declined.contains("No changes applied."), "{declined}");
     assert_eq!(fs::read(worker.pending()).unwrap(), pending);
-    assert!(worker.job().join("receipt.json").is_file());
+    assert_eq!(fs::metadata(&home).unwrap().ino(), home_inode);
+    assert_eq!(fs::metadata(&state).unwrap().ino(), state_inode);
+    assert!(state.join("registry.lock").is_file());
+    assert!(worker.root.join("directory/user").is_file());
 
-    let resumed = worker.run(&[], b"DELETE\n", None);
+    let resumed = worker.run(&[], b"DELETE\n", Some("REFUSE_DIRECTORY_RENAMES"));
     assert!(resumed.status.success(), "{resumed:?}");
     assert!(!worker.archive_dir().exists());
     assert_retired(&worker);
+}
+
+#[test]
+fn preserves_state_when_the_reviewed_plan_changes_or_activity_cannot_be_checked() {
+    let worker = Worker::new("voffworker", None);
+    let state = worker.root.join("db/data/state");
+    let reviewed_state = worker.root.join("reviewed-state");
+    let original_receipt = format!("control/{JOB}/receipt.json");
+    let stale = worker.run(
+        &["--delete-data"],
+        b"DELETE\n",
+        Some("CHANGE_STATE_AFTER_CONFIRMATION"),
+    );
+    assert!(!stale.status.success(), "{stale:?}");
+    let error = String::from_utf8_lossy(&stale.stderr);
+    assert!(error.contains("worker changed after preview"), "{error}");
+    assert_eq!(
+        fs::read(reviewed_state.join(&original_receipt)).unwrap(),
+        JOB_RECEIPT
+    );
+    assert_eq!(
+        fs::read(state.join("unreviewed")).unwrap(),
+        b"replacement\n"
+    );
+    assert!(worker.root.join("library/install/ssh-entry").is_file());
+    assert!(!worker.pending().exists());
+
+    fs::remove_dir_all(&state).unwrap();
+    fs::rename(&reviewed_state, &state).unwrap();
+    let unknown = worker.run(
+        &["--delete-data"],
+        b"DELETE\n",
+        Some("FAIL_QUIESCED_PROCESS_CHECK"),
+    );
+    assert!(!unknown.status.success(), "{unknown:?}");
+    let error = String::from_utf8_lossy(&unknown.stderr);
+    assert!(error.contains("cannot check processes"), "{error}");
+    assert!(worker.stage().join("ssh-entry").is_file());
+    assert!(worker.stage().join("authorized_keys").is_file());
+    assert!(worker.pending().is_file());
+    assert!(worker.root.join("directory/user").is_file());
+    assert!(worker.root.join("db/data/home").is_dir());
+    assert_eq!(fs::read(state.join(original_receipt)).unwrap(), JOB_RECEIPT);
+    assert!(!worker.stage().join("data/state").exists());
+
+    let resumed = worker.run(&[], b"DELETE\n", Some("REFUSE_DIRECTORY_RENAMES"));
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(!worker.archive_dir().exists());
+    assert_retired(&worker);
+}
+
+#[test]
+fn resumes_partial_in_place_delete_without_archiving_or_removing_replacement_state() {
+    let worker = Worker::new("voffworker", None);
+    let state = worker.root.join("db/data/state");
+    let original_inode = fs::metadata(&state).unwrap().ino();
+    let failed = worker.run(&["--delete-data"], b"DELETE\n", Some("FAIL_STATE_DELETE"));
+    assert!(!failed.status.success(), "{failed:?}");
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("fixture partial state deletion"), "{error}");
+    let pending = fs::read(worker.pending()).unwrap();
+    assert!(!state.join("workspaces").exists());
+    assert_eq!(fs::metadata(&state).unwrap().ino(), original_inode);
+    assert!(worker.job().join("receipt.json").is_file());
+    assert!(!worker.stage().join("data/state").exists());
+    assert!(!worker.root.join("directory/user").exists());
+    assert!(!worker.root.join("db/data/home").exists());
+
+    let declined = worker.run(&[], b"yes\n", None);
+    assert!(declined.status.success(), "{declined:?}");
+    let output = String::from_utf8_lossy(&declined.stdout);
+    assert!(output.contains("Type DELETE"), "{output}");
+    assert!(output.contains("No changes applied."), "{output}");
+    assert_eq!(fs::read(worker.pending()).unwrap(), pending);
+    assert!(worker.job().join("receipt.json").is_file());
+
+    let refused = worker.run(
+        &["--archive-dir", worker.archive_dir().to_str().unwrap()],
+        b"yes\n",
+        None,
+    );
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("committed its data disposition"), "{error}");
+    assert_eq!(fs::read(worker.pending()).unwrap(), pending);
+    assert!(worker.job().join("receipt.json").is_file());
+    assert!(!worker.archive_dir().exists());
+
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(worker.job().join("lease.lock"))
+        .unwrap();
+    lease.lock().unwrap();
+    let busy = worker.run(&[], b"DELETE\n", None);
+    assert!(!busy.status.success(), "{busy:?}");
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("holds an execution lease"));
+    assert_eq!(fs::read(worker.pending()).unwrap(), pending);
+    assert!(worker.job().join("receipt.json").is_file());
+    drop(lease);
+
+    let displaced = worker.root.join("partly-deleted-state");
+    fs::rename(&state, &displaced).unwrap();
+    DirBuilder::new().mode(0o700).create(&state).unwrap();
+    worker.file(state.join("replacement"), b"keep this state\n", 0o600);
+    let refused = worker.run(&[], b"DELETE\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("worker path changed after deletion was committed"),
+        "{error}"
+    );
+    assert_eq!(fs::read(worker.pending()).unwrap(), pending);
+    assert_eq!(
+        fs::read(state.join("replacement")).unwrap(),
+        b"keep this state\n"
+    );
+
+    fs::remove_dir_all(&state).unwrap();
+    fs::rename(&displaced, &state).unwrap();
+    let resumed = worker.run(&[], b"DELETE\n", Some("REFUSE_DIRECTORY_RENAMES"));
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(!worker.archive_dir().exists());
+    assert_retired(&worker);
+}
+
+#[test]
+fn resumes_interrupted_install_cleanup_only_after_unmanaged_files_are_removed() {
+    let worker = Worker::new("voffworker", None);
+    let interrupted = worker.run(
+        &["--delete-data"],
+        b"DELETE\n",
+        Some("INTERRUPT_INSTALL_DELETE"),
+    );
+    assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
+    let pending = fs::read(worker.pending()).unwrap();
+    assert!(!worker.root.join("db/data/state").exists());
+    let install = worker.root.join("library/install");
+    assert!(!install.join("vog-offload").exists());
+    assert_eq!(fs::read(install.join(".provision.lock")).unwrap(), b"1\n");
+
+    let note = install.join("operator-note");
+    worker.file(&note, b"leave this file in place\n", 0o600);
+    let refused = worker.run(&[], b"DELETE\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("unexpected content") && error.contains("operator-note"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&note).unwrap(), b"leave this file in place\n");
+    assert_eq!(fs::read(worker.pending()).unwrap(), pending);
+    assert_eq!(fs::read(install.join(".provision.lock")).unwrap(), b"1\n");
+
+    fs::remove_file(note).unwrap();
+    let resumed = worker.run(&[], b"DELETE\n", Some("REFUSE_DIRECTORY_RENAMES"));
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert!(!worker.archive_dir().exists());
+    assert_retired(&worker);
+}
+
+#[test]
+fn resumes_legacy_staged_home_and_state_with_either_disposition() {
+    for (args, answer) in [
+        (&[][..], b"\n\nyes\n".as_slice()),
+        (&["--delete-data"][..], b"DELETE\n"),
+    ] {
+        let worker = Worker::new("voffworker", None);
+        worker.seed_interrupted_parent_rename();
+        let staged_data = worker.stage().join("data");
+        DirBuilder::new().mode(0o755).create(&staged_data).unwrap();
+        for name in ["home", "state"] {
+            fs::rename(
+                worker.root.join("db/data").join(name),
+                staged_data.join(name),
+            )
+            .unwrap();
+        }
+
+        let resumed = worker.run(args, answer, None);
+        assert!(resumed.status.success(), "{resumed:?}");
+        if args.is_empty() {
+            assert_default_archive(&worker);
+        } else {
+            assert!(!worker.archive_dir().exists());
+        }
+        assert_retired(&worker);
+    }
 }
 
 #[test]
@@ -919,8 +1181,8 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
         .exists());
     assert!(worker.root.join("directory/user").is_file());
     assert!(worker.job().join("receipt.json").exists());
-    assert!(!worker.root.join("db/data/home").exists());
-    assert!(worker.stage().join("data/home").is_dir());
+    assert!(worker.root.join("db/data/home").is_dir());
+    assert!(!worker.stage().join("data/home").exists());
     assert!(!worker.stage().join("data/state").exists());
     assert_eq!(
         fs::read_to_string(worker.stage().join("authorized_keys")).unwrap(),
@@ -952,7 +1214,7 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
     let staged_job = worker.stage().join("data/state/control").join(JOB);
     assert_eq!(
         fs::read(staged_job.join("receipt.json")).unwrap(),
-        b"fixture job state\n"
+        JOB_RECEIPT
     );
 
     let preview = worker.run(&["--preview"], b"", None);

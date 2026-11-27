@@ -201,8 +201,9 @@ must exist. The destination filesystem must support private file permissions
 and hard links. If export fails, voff preserves the staged jobs. You can
 retry with another archive folder after reviewing the revised plan.
 Use `--delete-data` to select permanent deletion. Review the paths in
-the plan and type `DELETE` to confirm deletion. Cancel or leave the
-final confirmation blank to exit.
+the plan and type `DELETE` to confirm. The worker removes its job data
+in place. If deletion is interrupted, rerun uninstall to finish it.
+Cancel or leave the final confirmation blank to exit.
 
 Uninstall also retires the worker account, SSH access and installed
 tools. A Mac that also submits jobs keeps its submitter identity,

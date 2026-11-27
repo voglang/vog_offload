@@ -367,6 +367,51 @@ check_archive_device() {
         fail "cannot stage or remove $path on a different filesystem"
 }
 
+directory_identity() {
+    local path=$1
+    if ! exists "$path"; then
+        printf '%s\n' -
+        return
+    fi
+    [ ! -L "$path" ] && [ -d "$path" ] || fail "expected directory at $path"
+    # The inode and creation time survive reboot. Check the mount separately.
+    check_archive_device "$path"
+    stat -f '%i %B' "$path" || fail "cannot inspect the directory identity at $path"
+}
+
+check_purge_path() {
+    local path=$1 expected=$2 current
+    current=$(directory_identity "$path") || exit 1
+    [[ "$current" = - || "$current" = "$expected" ]] ||
+        fail "worker path changed after deletion was committed at $path"
+}
+
+check_purge_install() {
+    check_purge_path "$install" "$purge_install"
+    if ! exists "$install"; then return; fi
+    check_install_contents "$install"
+    if exists "$provision_lock"; then
+        [ "$(cat "$provision_lock")" = 1 ] ||
+            fail "the worker provisioning guard changed at $provision_lock"
+    else
+        require_empty "$install"
+    fi
+    if exists "$install/account-identity"; then
+        (
+            expected="$uid $user_guid $group_guid"
+            read_identity "$install/account-identity"
+            [ "$uid $user_guid $group_guid" = "$expected" ]
+        ) || fail 'worker identity has changed since deletion was committed'
+    fi
+    if exists "$install/worker.json"; then
+        (
+            expected="$worker $account"
+            read_config "$install/worker.json"
+            [ "$worker $account" = "$expected" ]
+        ) || fail 'worker configuration has changed since deletion was committed'
+    fi
+}
+
 check_stage_contents() {
     local path name
     root_path "$archive" directory 700
@@ -401,24 +446,35 @@ validate_archive_path() {
 }
 
 read_pending() {
-    local record extra fields=()
+    local record extra identity identity_pattern='^(-|[0-9]+ [0-9]+)$' fields=()
     root_path "$pending" file
     if [ "$EUID" -ne 0 ]; then
         fail 'a worker uninstall is pending. Run sudo voff worker uninstall --preview to inspect the plan'
     fi
     while IFS= read -r record || [ -n "$record" ]; do
         fields[ ${#fields[@]} ]=$record
-        [ "${#fields[@]}" -le 4 ] || fail "invalid uninstall record at $pending"
+        [ "${#fields[@]}" -le 6 ] || fail "invalid uninstall record at $pending"
     done <"$pending"
     if [ "${fields[0]-}" = voff-uninstall-v2 ]; then
         root_path "$pending" file 600
-        [ "${#fields[@]}" -eq 4 ] || fail "invalid uninstall record at $pending"
+        [ "${#fields[@]}" -ge 4 ] || fail "invalid uninstall record at $pending"
         read -r saved_account uid user_guid group_guid saved_worker extra <<<"${fields[1]}"
         [ -z "$extra" ] || fail "invalid uninstall record at $pending"
         read -r saved_disposition phase saved_operator saved_digest extra <<<"${fields[2]}"
-        [[ -z "$extra" && ( "$phase" = retiring || "$phase" = disposed ) &&
+        [[ -z "$extra" && ( "$phase" = retiring || "$phase" = purging || "$phase" = disposed ) &&
             "$saved_operator" =~ ^(0|[1-9][0-9]{0,9})$ ]] ||
             fail "invalid uninstall record at $pending"
+        if [ "$phase" = purging ]; then
+            [[ "${#fields[@]}" -eq 6 && "$saved_disposition" = delete ]] ||
+                fail "invalid deletion checkpoint at $pending"
+            for identity in "${fields[4]}" "${fields[5]}"; do
+                [[ "$identity" =~ $identity_pattern ]] || fail "invalid deletion checkpoint at $pending"
+            done
+            purge_state=${fields[4]}
+            purge_install=${fields[5]}
+        else
+            [ "${#fields[@]}" -eq 4 ] || fail "invalid uninstall record at $pending"
+        fi
         saved_destination=${fields[3]}
         case "$saved_disposition" in
             archive)
@@ -477,7 +533,7 @@ inspect() {
         return
     fi
 
-    if [ "$phase" = disposed ]; then
+    if [ "$phase" != retiring ]; then
         account=$saved_account worker=$saved_worker
         archive=$archive_root/$user_guid
         archive_data=$archive/data
@@ -487,7 +543,15 @@ inspect() {
             "$member_name" = no && "$member_guid" = no ]] ||
             fail 'worker identity or Remote Login access reappeared after retirement'
         check_data "$data"
-        for path in "$install" "$rule" "$home" "$state"; do
+        if [ "$phase" = purging ]; then
+            check_purge_path "$state" "$purge_state"
+            check_purge_install
+        else
+            for path in "$install" "$state"; do
+                ! exists "$path" || fail "active worker path reappeared after retirement at $path"
+            done
+        fi
+        for path in "$entry" "$keys" "$rule" "$home"; do
             ! exists "$path" || fail "active worker path reappeared after retirement at $path"
         done
         if exists "$archive"; then
@@ -570,16 +634,19 @@ activity() {
     [ ! -L "$control" ] && [ -d "$control" ] &&
         [ "$(stat -f '%u %g %Lp' "$control")" = "$uid $uid 700" ] ||
         fail "unexpected job control directory at $control"
+    check_archive_device "$control"
     for job in "$control"/*; do
         [[ "${job##*/}" =~ ^[a-f0-9]{32}$ ]] || continue
         [ ! -L "$job" ] && [ -d "$job" ] &&
             [ "$(stat -f '%u %g %Lp' "$job")" = "$uid $uid 700" ] ||
             fail "unexpected job directory at $job"
+        check_archive_device "$job"
         lease=$job/lease.lock
         exists "$lease" || continue
         [ ! -L "$lease" ] && [ -f "$lease" ] &&
             [ "$(stat -f '%u %g %Lp %l' "$lease")" = "$uid $uid 600 1" ] ||
             fail "unexpected job lease at $lease"
+        check_archive_device "$lease"
         if lockf -s -t 0 7 7<"$lease"; then
             continue
         else
@@ -660,6 +727,9 @@ print_data_plan() {
         printf '  Clear retirement staging at %s\n' "$archive"
         return
     fi
+    if [ "$phase" = purging ]; then
+        printf '  Finish the committed deletion of worker job data.\n'
+    fi
     local source=$state job_count workspace_count allocated
     if exists "$archive_data/state"; then source=$archive_data/state; fi
     if exists "$source"; then
@@ -676,11 +746,11 @@ print_data_plan() {
     else
         printf '  No worker job data found at %s\n' "$source"
     fi
-    if [ "$disposition" = delete ]; then
+    if [ "$disposition" = delete ] && [ "$phase" = retiring ]; then
         printf '  Permanently delete worker job data.\n'
-    elif [ -n "$destination_file" ]; then
+    elif [ "$disposition" = archive ] && [ -n "$destination_file" ]; then
         printf '  Archive job data to %s\n' "$destination_file"
-    else
+    elif [ "$disposition" = archive ]; then
         printf '  Archive job data under the invoking user’s ~/voff-archive by default.\n'
     fi
 }
@@ -869,7 +939,9 @@ trap 'exit 143' TERM
 if exists "$install"; then
     root_path "$install" directory 755
     if exists "$provision_lock"; then root_path "$provision_lock" file 600; fi
-    if [ "$journal_version" -ne 0 ] && [ -f "$provision_lock" ] &&
+    if [ "$phase" = purging ]; then
+        check_purge_install
+    elif [ "$journal_version" -ne 0 ] && [ -f "$provision_lock" ] &&
         [ "$(cat "$provision_lock")" = 1 ]; then
         : # A pending retirement holds the old provisioning lock across retries.
     else
@@ -888,6 +960,10 @@ inspect
 current=$(plan_fingerprint) || fail 'cannot recheck the reviewed plan'
 [ "$absent" = no ] && [ "$current" = "$planned" ] ||
     fail 'the worker changed after preview. Review a new plan'
+if [ "$phase" = retiring ] && [ "$disposition" = delete ]; then
+    purge_state=$(directory_identity "$state") || exit 1
+    purge_install=$(directory_identity "$install") || exit 1
+fi
 busy=$(activity) || exit 1
 [ -z "$busy" ] || refuse_busy active
 
@@ -897,6 +973,9 @@ write_pending() {
     printf 'voff-uninstall-v2\n%s %s %s %s %s\n%s %s %s %s\n%s\n' \
         "$account" "$uid" "$user_guid" "$group_guid" "$worker" \
         "$disposition" "$next_phase" "$operator_uid" "$archive_digest" "$destination_file" >"$journal_stage"
+    if [ "$next_phase" = purging ]; then
+        printf '%s\n%s\n' "$purge_state" "$purge_install" >>"$journal_stage"
+    fi
     chmod 600 "$journal_stage"
     sync
     if [ "$journal_version" -eq 0 ]; then
@@ -919,6 +998,17 @@ stage_move() {
     check_archive_device "${destination%/*}"
     mv -n "$source" "$destination" || fail "cannot move $source to $destination"
     ! exists "$source" || fail "could not move $source to $destination"
+}
+
+remove_worker_home() {
+    local path=$1
+    if ! exists "$path"; then return; fi
+    [ "$user_present" = no ] || fail 'the worker user must be gone before its home can be removed'
+    root_path "${path%/*}" directory 755
+    root_path "$path" directory 755
+    check_archive_device "$path"
+    require_empty "$path"
+    rmdir "$path" || fail "cannot remove the empty worker home at $path"
 }
 
 retire_worker() {
@@ -964,11 +1054,9 @@ retire_worker() {
 
     busy=$(activity) || exit 1
     [ -z "$busy" ] || refuse_busy quiesced
-    if exists "$home" || exists "$state"; then
-        # Retire each child separately in case the data container is a firmlink.
+    if [ "$disposition" = archive ] && exists "$state"; then
         if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
         root_path "$archive_data" directory 755
-        stage_move "$home" "$archive_data/home"
         stage_move "$state" "$archive_data/state"
     fi
     if [ "$user_present" = yes ]; then
@@ -981,10 +1069,26 @@ retire_worker() {
         check_account
         [ "$group_present" = no ] || fail "could not verify deletion of local group $account"
     fi
+    remove_worker_home "$home"
     stage_move "$rule" "$archive/000-vog-offload.conf"
-    stage_move "$install" "$archive/install"
+    if [ "$disposition" = archive ]; then stage_move "$install" "$archive/install"; fi
     busy=$(activity) || exit 1
     [ -z "$busy" ] || refuse_busy quiesced
+}
+
+remove_live_install() {
+    check_purge_install
+    if ! exists "$install"; then return; fi
+    if exists "$provision_lock"; then
+        rm -f "$install/vog-offload" "$install/nono" "$install/lifecycle-nono" \
+            "$install/launch-lifecycle" "$install/lifecycle-profile.json" \
+            "$install/.access.lock" "$install/.access-initializing" \
+            "$install/worker.json" "$install/account-identity" ||
+            fail "cannot clear the retired worker installation at $install"
+        # Leave the guard in place until rmdir is the only remaining step.
+        rm -f "$provision_lock" || fail "cannot remove the worker provisioning guard at $provision_lock"
+    fi
+    rmdir "$install" || fail "cannot remove the retired worker installation at $install"
 }
 
 if [ "$phase" = retiring ]; then
@@ -1002,8 +1106,26 @@ if [ "$phase" = retiring ]; then
         archive_digest=$(shasum -a 256 "$archive/.jobs.tar.gz") ||
             fail 'cannot verify the digest of the staged archive'
         archive_digest=${archive_digest%% *}
+        # The committed disposition lets cleanup resume even if staging is removed.
+        write_pending disposed
+    else
+        check_purge_path "$state" "$purge_state"
+        check_purge_install
+        # Commit deletion before removing any job data or installation files.
+        write_pending purging
     fi
-    # The committed disposition lets cleanup resume even if staging is removed.
+fi
+
+if [ "$phase" = purging ]; then
+    inspect
+    busy=$(activity) || exit 1
+    [ -z "$busy" ] || refuse_busy quiesced
+    check_purge_path "$state" "$purge_state"
+    if exists "$state"; then
+        rm -rf -x "$state" || fail "cannot clear retired worker job data at $state"
+        ! exists "$state" || fail "retired worker job data remains at $state"
+    fi
+    remove_live_install
     write_pending disposed
 fi
 
@@ -1013,6 +1135,7 @@ if [ "$disposition" = archive ]; then
 fi
 if exists "$archive"; then
     check_stage_contents
+    remove_worker_home "$archive_data/home"
     rm -rf -x "$archive" || fail "cannot clear worker retirement staging at $archive"
     ! exists "$archive" || fail "worker retirement staging remains at $archive"
     sync
