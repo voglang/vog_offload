@@ -5,19 +5,35 @@ umask 077
 
 usage() {
     cat <<'EOF'
-Usage: voff provision submitter --worker NAME --address HOST [--host-key FILE]
+Usage: voff provision submitter [--worker NAME] [--address HOST] [--host-key FILE]
        [--submitter NAME] [--preview]
 
-Run as the regular submitter. A remote worker requires an independently
-verified Ed25519 host public key file. For localhost, 127.0.0.1 or ::1, the
-default key comes from the local OpenSSH server. The submitter name defaults
-to your login. Preview reads the plan. Application requires confirmation.
+Run as the regular submitter. Setup needs a worker name and address.
+In a terminal, it asks for any required inputs you omit. Supply all
+required inputs when running without a terminal.
+For a remote worker, provide its independently verified Ed25519 host public
+key file. For localhost, 127.0.0.1 or ::1, the default key comes from the local
+OpenSSH server. The submitter name defaults to your login.
+Use --preview to inspect the plan. Application requires confirmation.
 EOF
 }
 
 fail() {
     printf 'Submitter setup failed: %s\n' "$*" >&2
     exit 1
+}
+
+prompt_missing() {
+    local variable=$1 requirement=$2 prompt=$3
+    [[ -z "${!variable}" ]] || return 0
+    [[ -t 0 ]] || fail "$requirement (guided setup requires an interactive terminal)"
+    printf '%s: ' "$prompt" >&2
+    IFS= read -r "$variable" || fail "setup cancelled while reading $prompt"
+    [[ -n "${!variable}" ]] || fail "$requirement"
+}
+
+check_name() {
+    [[ "$2" =~ $name_pattern ]] || fail "invalid $1 name"
 }
 
 worker=''
@@ -31,7 +47,7 @@ while [[ $# -gt 0 ]]; do
         --help|-h) usage; exit 0 ;;
         --preview) preview=true; shift ;;
         --worker|--submitter)
-            [[ $# -ge 2 && "$2" =~ $name_pattern ]] || fail "invalid $1 name"
+            check_name "$1" "${2-}"
             if [[ "$1" == --worker ]]; then worker=$2; else submitter=$2; fi
             shift 2 ;;
         --address|--host-key)
@@ -42,7 +58,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -n "$worker" && -n "$address" ]] || fail 'specify --worker NAME and --address HOST'
+prompt_missing worker 'missing --worker NAME' 'Worker name'
+check_name --worker "$worker"
+prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
 if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
 if [[ ! "$address" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ && ! "$address" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]+$ ]]; then
     fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
@@ -53,6 +71,10 @@ login=$(id -un)
 [[ "$uid" != 0 && "$login" != vogworker ]] || fail 'run as the regular submitter without sudo'
 submitter=${submitter:-$login}
 [[ "$submitter" =~ $name_pattern ]] || fail 'set an explicit --submitter NAME for this login'
+if [[ "$address" != 127.0.0.1 && "$address" != ::1 ]]; then
+    prompt_missing host_key 'a remote worker requires --host-key FILE with its independently verified Ed25519 public key' \
+        'Independently verified Ed25519 host public key file'
+fi
 case "$platform" in
     Darwin)
         home_record=$(dscl . -read "/Users/$login" NFSHomeDirectory) || fail 'could not resolve the login home directory'
@@ -123,7 +145,6 @@ key_fields() {
 }
 
 if [[ -z "$host_key" ]]; then
-    [[ "$address" == 127.0.0.1 || "$address" == ::1 ]] || fail 'a remote worker requires --host-key FILE with its independently verified Ed25519 public key'
     host_key=/etc/ssh/ssh_host_ed25519_key.pub
     owned_path /etc/ssh directory 0 owner-write
     owned_path "$host_key" file 0 owner-write
@@ -255,7 +276,7 @@ fi
 
 [[ -t 0 ]] || fail 'application requires an interactive terminal (use --preview for a read-only plan)'
 printf '\nApply this plan? [y/N] '
-read -r answer || exit 1
+read -r answer || fail 'setup cancelled while awaiting confirmation'
 case "$answer" in
     [yY]|[yY][eE][sS]) ;;
     *) printf 'Setup declined.\n'; exit 0 ;;

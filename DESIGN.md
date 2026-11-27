@@ -225,6 +225,12 @@ existing account before using it. The isolation smoke checks the identity
 of the running controller and verifies that it cannot read a synthetic
 owner-private file. Run the per-job isolation checks under that account.
 
+Each provisioning role accepts flags and interactive answers in the
+same invocation. Use the supplied values and established defaults,
+then ask only for required values still missing. With no interactive
+input, report the missing flag. Show the resulting plan before asking
+for consent to apply it. Preview ends after showing the plan.
+
 Proposed operator workflow: preview the changes for a role, apply them,
 then check readiness. Run the same workflow again after an interruption
 or an upgrade. A second application on a configured worker should report

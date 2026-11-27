@@ -94,40 +94,27 @@ execution host. For self-offload these are two accounts on the same Mac. Build w
 `./target/release/voff` for the commands below, or use an installed
 copy on your path.
 
-1. As the submitting user on FGX, preview the FGX loopback route:
-
-   ```sh
-   voff provision submitter --worker FGX --address 127.0.0.1 --preview
-   ```
-
-   From another machine, use the address of FGX and supply its independently
-   verified SSH host public key with `--host-key /absolute/path/to/host.pub`.
-   Remove `--preview` to see the plan again and confirm.
-   This creates a dedicated SSH identity and a client configuration for
-   that worker. The command prints the submitter's public key path for
-   worker setup. When provisioning a separate machine, transfer that
-   public key to its administrator. Keep the private key with the submitter.
-2. Choose the installed nono executable and the deployment's approved
-   lifecycle profile. Set `submitter` to the name printed in step 1,
-   `public_key` to the path of that public key on FGX, and `profile` to
-   the absolute path of the approved profile. From the FGX
-   checkout, run the following as the administrator:
-
-   ```sh
-   sudo ./target/release/voff provision worker \
-     --worker FGX --submitter "$submitter" \
-     --public-key "$public_key" --profile "$profile" --nono "$(command -v nono)"
-   ```
-
-   Add `--preview` to inspect the plan without applying it. The worker
-   command prints the account, file and SSH changes before asking for
-   confirmation. An empty answer declines.
+1. Run `voff provision submitter` as the user who will submit jobs.
+   Enter a worker name and its SSH address. You can use a MagicDNS name
+   for a tailnet worker or a loopback address for this Mac. For a remote
+   address, provide the path to its independently verified Ed25519 SSH
+   host public key. The submitter name defaults to your login.
+   After confirmation, the command creates a dedicated SSH identity and
+   prints the public key path for the worker administrator.
+2. On the worker Mac, run `sudo voff provision worker`. Use the worker
+   and submitter names from step 1. Supply the local paths to the
+   submitter’s public key, the approved lifecycle profile and the nono
+   executable. Review the plan and confirm with `y` to apply it.
    This first worker configuration binds one authenticated submitter.
-   Reapplying the same configuration verifies it. Enrolling additional
-   submitters and rotating credentials are separate deployment work.
 3. Check the reported Remote Login prerequisites and qualify the effective
    policy as described below. Use the generated client configuration for
    the first `voff status` and `voff smoke lifecycle` requests.
+
+Either command accepts flags for any answers you already know. For example,
+`voff provision submitter --worker FGX --preview` asks for the missing
+route details and prints the plan. Supplying every required value skips
+the setup questions. Applying changes still requires confirmation.
+For a noninteractive preview, supply the required values as flags.
 
 ### Qualify FGX self-offload
 

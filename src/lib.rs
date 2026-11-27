@@ -13,12 +13,15 @@ Operator commands
   voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
-  voff provision worker --worker NAME --submitter NAME --public-key PATH --profile PATH --nono PATH [--preview]
-  voff provision submitter --worker NAME --address HOST [--host-key FILE] [--submitter NAME] [--preview]
+  voff provision worker [OPTIONS] [--preview]
+  voff provision submitter [OPTIONS] [--preview]
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 With one provisioned worker, status and jobs use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
+
+Provisioning asks for missing required options in a terminal. Supply them
+as flags without a terminal. Use --help after the role to see its options.
 
 Internal worker endpoint
   voff worker WORKER.json

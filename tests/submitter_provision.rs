@@ -1,11 +1,12 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::fs::{self, DirBuilder, File};
-use std::io::Write;
-use std::os::fd::FromRawFd;
+mod common;
+
+use common::run_in_terminal;
+use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,7 +50,7 @@ impl Fixture {
         }
     }
 
-    fn command(&self, name: &str, address: &str) -> Command {
+    fn command(&self) -> Command {
         // Substitute account lookup and the OS host key with synthetic inputs.
         // Keep the validation and write paths the same as the embedded script.
         let account_fixture = r#"
@@ -86,15 +87,20 @@ getent() { printf 'fixture:x:%s:%s::%s:/bin/bash\n' "$(id -u)" "$(id -g)" "$fixt
             .env("fixture_host_key", &self.host_key)
             .args(["--noprofile", "--norc", "-c"])
             .arg(script)
-            .args([
-                "voff provision submitter",
-                "--worker",
-                name,
-                "--address",
-                address,
-                "--submitter",
-                "fixture-operator",
-            ]);
+            .arg("voff provision submitter");
+        command
+    }
+
+    fn configured_command(&self, name: &str, address: &str) -> Command {
+        let mut command = self.command();
+        command.args([
+            "--worker",
+            name,
+            "--address",
+            address,
+            "--submitter",
+            "fixture-operator",
+        ]);
         command
     }
 }
@@ -105,37 +111,11 @@ impl Drop for Fixture {
     }
 }
 
-fn confirm(command: &mut Command, answer: &[u8]) -> Output {
-    let (mut master_fd, mut slave_fd) = (-1, -1);
-    // openpty initializes both descriptors with a normal terminal configuration.
-    let result = unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-    // The successful openpty call transfers ownership of the descriptors.
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let child = command
-        .stdin(Stdio::from(slave))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    master.write_all(answer).unwrap();
-    child.wait_with_output().unwrap()
-}
-
 #[test]
 fn previews_loopback_and_requires_a_pin_for_remote_routes() {
     let fixture = Fixture::new();
     let remote = fixture
-        .command("remote", "worker.example")
+        .configured_command("remote", "worker.example")
         .arg("--preview")
         .output()
         .unwrap();
@@ -143,7 +123,7 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
     assert!(String::from_utf8_lossy(&remote.stderr).contains("requires --host-key FILE"));
 
     let local = fixture
-        .command("local", "localhost")
+        .configured_command("local", "localhost")
         .arg("--preview")
         .output()
         .unwrap();
@@ -153,18 +133,59 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
 }
 
 #[test]
+fn submitter_prompts_for_missing_route_inputs_and_stops_before_writing() {
+    let fixture = Fixture::new();
+    let preview = run_in_terminal(
+        fixture.command().args(["--worker", "remote", "--preview"]),
+        format!("worker.example\n{}\n", fixture.host_key.display()).as_bytes(),
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let prompts = String::from_utf8_lossy(&preview.stderr);
+    assert!(!prompts.contains("Worker name:"), "{prompts}");
+    assert!(prompts.contains("Worker address"), "{prompts}");
+    assert!(prompts.contains("host public key file:"), "{prompts}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Route remote connects to vogworker@worker.example:22"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Apply this plan?"), "{plan}");
+
+    let declined = run_in_terminal(&mut fixture.command(), b"local\nlocalhost\nn\n");
+    assert!(declined.status.success(), "{declined:?}");
+    let prompts = String::from_utf8_lossy(&declined.stderr);
+    assert!(prompts.contains("Worker name:"), "{prompts}");
+    assert!(prompts.contains("Worker address"), "{prompts}");
+    assert!(!prompts.contains("host public key file:"), "{prompts}");
+    let plan = String::from_utf8_lossy(&declined.stdout);
+    let route = plan
+        .find("Route local connects to vogworker@127.0.0.1:22")
+        .unwrap();
+    assert!(route < plan.find("Apply this plan?").unwrap(), "{plan}");
+    assert!(plan.contains("Setup declined."), "{plan}");
+
+    let cancelled = run_in_terminal(&mut fixture.command(), b"local\n");
+    assert!(!cancelled.status.success(), "{cancelled:?}");
+    let error = String::from_utf8_lossy(&cancelled.stderr);
+    assert!(error.contains("setup cancelled"), "{error}");
+    assert!(cancelled.stdout.is_empty(), "{cancelled:?}");
+    assert!(!fixture.home.join(".config").exists());
+}
+
+#[test]
 fn confirms_installs_and_repairs_only_missing_submitter_files() {
     let fixture = Fixture::new();
     let command = |address: &str| {
-        let mut command = fixture.command("remote", address);
+        let mut command = fixture.configured_command("remote", address);
         command.arg("--host-key").arg(&fixture.host_key);
         command
     };
-    let declined = confirm(&mut command("worker.example"), b"n\n");
+    let declined = run_in_terminal(&mut command("worker.example"), b"n\n");
     assert!(declined.status.success(), "{declined:?}");
+    assert!(declined.stderr.is_empty(), "{declined:?}");
     assert!(!fixture.home.join(".config").exists());
 
-    let applied = confirm(&mut command("worker.example"), b"Y\n");
+    let applied = run_in_terminal(&mut command("worker.example"), b"Y\n");
     assert!(applied.status.success(), "{applied:?}");
     let path = fixture.home.join(".config/vog-offload/remote");
     let identity = path.join("id_ed25519");
@@ -207,7 +228,7 @@ fn confirms_installs_and_repairs_only_missing_submitter_files() {
     assert!(!conflict.status.success(), "{conflict:?}");
 
     fs::remove_file(&public_key).unwrap();
-    let repaired = confirm(&mut command("worker.example"), b"y\n");
+    let repaired = run_in_terminal(&mut command("worker.example"), b"y\n");
     assert!(repaired.status.success(), "{repaired:?}");
     assert_eq!(fs::read(&identity).unwrap(), initial_key);
     assert_eq!(fs::read(&public_key).unwrap(), initial_public_key);

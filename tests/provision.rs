@@ -101,6 +101,22 @@ fn submitter_help_describes_worker_address_and_host_key() {
     assert!(help.contains("--host-key"), "{help}");
 }
 
+#[test]
+fn missing_provision_values_report_flags_without_a_terminal() {
+    for (role, missing) in [("submitter", "--address"), ("worker", "--submitter")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["provision", role, "--worker", "synthetic", "--preview"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(missing), "{error}");
+        assert!(error.contains("interactive terminal"), "{error}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn previews_worker_provisioning_and_declines_apply_at_eof() {
@@ -131,10 +147,12 @@ fn previews_worker_provisioning_and_declines_apply_at_eof() {
     };
     let preview = run(&["--preview"]);
     assert!(preview.status.success(), "{preview:?}");
+    assert!(preview.stderr.is_empty(), "{preview:?}");
     let plan = String::from_utf8(preview.stdout).unwrap();
     assert!(plan.contains("synthetic-operator"), "{plan}");
     assert!(plan.contains("vogworker"), "{plan}");
     assert!(plan.contains("Preview only"), "{plan}");
+    assert!(!plan.contains("Apply this plan?"), "{plan}");
 
     let declined = run(&[]);
     assert!(declined.status.success(), "{declined:?}");

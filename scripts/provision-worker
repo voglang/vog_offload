@@ -9,6 +9,15 @@ fail() {
     exit 1
 }
 
+prompt_missing() {
+    local variable=$1 requirement=$2 prompt=$3
+    [[ -z "${!variable}" ]] || return 0
+    [[ -t 0 ]] || fail "$requirement (guided setup requires an interactive terminal)"
+    printf '%s: ' "$prompt" >&2
+    IFS= read -r "$variable" || fail "setup cancelled while reading $prompt"
+    [[ -n "${!variable}" ]] || fail "$requirement"
+}
+
 [ "$#" -ge 2 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
@@ -16,11 +25,14 @@ shift 2
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-vog-offload provision worker --worker NAME --submitter NAME --public-key PATH
-    --profile PATH --nono PATH [--preview]
+Usage: voff provision worker [--worker NAME] [--submitter NAME]
+       [--public-key PATH] [--profile PATH] [--nono PATH] [--preview]
 
 Provision the dedicated macOS account for the fixed lifecycle smoke.
-Provide absolute paths and the submitter's single OpenSSH public key.
+Setup needs the worker and submitter names and absolute paths to the
+submitter's single OpenSSH public key, lifecycle profile and nono executable.
+In a terminal, setup asks for any required inputs you omit. Supply all
+required inputs when running without a terminal.
 Use --preview to inspect the plan. Apply requires root and confirmation.
 HELP
     exit 0
@@ -37,7 +49,8 @@ while [ "$#" -gt 0 ]; do
                 --profile) option=profile ;;
                 --nono) option=nono ;;
             esac
-            [ -z "${!option}" ] && [ -n "${2-}" ] || fail "missing or repeated $1"
+            [[ -z "${!option}" && -n "${2-}" && "$2" != --* ]] ||
+                fail "missing or repeated $1"
             printf -v "$option" '%s' "$2"
             shift 2
             ;;
@@ -51,8 +64,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
+prompt_missing worker 'missing --worker NAME' 'Worker name'
 [[ "$worker" =~ $name_pattern ]] || fail 'invalid --worker name'
+prompt_missing submitter 'missing --submitter NAME' 'Submitter name'
 [[ "$submitter" =~ $name_pattern ]] || fail 'invalid --submitter name'
+prompt_missing public_key 'missing --public-key PATH' 'Submitter public key (absolute path)'
+prompt_missing profile 'missing --profile PATH' 'Lifecycle profile (absolute path)'
+prompt_missing nono 'missing --nono PATH' 'nono executable (absolute path)'
 [ "$(uname -s)" = Darwin ] || fail 'worker provisioning requires macOS'
 
 account=vogworker

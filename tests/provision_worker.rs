@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+mod common;
+
+use common::run_in_terminal;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -188,7 +191,7 @@ exec /usr/sbin/sshd "$@"
         fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn run(&self, failure_flag: Option<&str>) -> Output {
+    fn command(&self) -> Command {
         let mut command = Command::new("/bin/bash");
         command
             .env_clear()
@@ -200,9 +203,14 @@ exec /usr/sbin/sshd "$@"
                 &self.script,
                 "provision-worker",
             ])
+            .args(["/usr/bin/true", RECIPE]);
+        command
+    }
+
+    fn run(&self, failure_flag: Option<&str>) -> Output {
+        let mut command = self.command();
+        command
             .args([
-                "/usr/bin/true",
-                RECIPE,
                 "--worker",
                 "FGX-test",
                 "--submitter",
@@ -228,6 +236,76 @@ exec /usr/sbin/sshd "$@"
 impl Drop for WorkerFixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+#[test]
+fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
+    let fixture = WorkerFixture::new();
+    let public_key = fixture.root.join("submitter.pub");
+    let profile = fixture.root.join("policy.json");
+    let preview = run_in_terminal(
+        fixture
+            .command()
+            .args(["--worker", "FGX-test", "--public-key"])
+            .arg(&public_key)
+            .args(["--nono", "/usr/bin/true", "--preview"]),
+        format!("synthetic\n{}\n", profile.display()).as_bytes(),
+    );
+    assert!(preview.status.success(), "{preview:?}");
+    let prompts = String::from_utf8_lossy(&preview.stderr);
+    assert_eq!(
+        prompts,
+        "Submitter name: Lifecycle profile (absolute path): "
+    );
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Worker FGX-test with one SSH key bound to submitter synthetic"),
+        "{plan}"
+    );
+    assert!(plan.contains("Preview only"), "{plan}");
+    assert!(!plan.contains("Apply this plan?"), "{plan}");
+
+    let declined = run_in_terminal(
+        &mut fixture.command(),
+        format!(
+            "FGX-test\nsynthetic\n{}\n{}\n/usr/bin/true\nn\n",
+            public_key.display(),
+            profile.display()
+        )
+        .as_bytes(),
+    );
+    assert!(declined.status.success(), "{declined:?}");
+    let prompts = String::from_utf8_lossy(&declined.stderr);
+    for field in [
+        "Worker name:",
+        "Submitter name:",
+        "Submitter public key",
+        "Lifecycle profile",
+        "nono executable",
+    ] {
+        assert!(prompts.contains(field), "{prompts}");
+    }
+    let plan = String::from_utf8_lossy(&declined.stdout);
+    let summary = plan
+        .find("Worker FGX-test with one SSH key bound to submitter synthetic")
+        .unwrap();
+    assert!(summary < plan.find("Apply this plan?").unwrap(), "{plan}");
+    assert!(plan.contains("No changes applied."), "{plan}");
+
+    let cancelled = run_in_terminal(&mut fixture.command(), b"FGX-test\n");
+    assert!(!cancelled.status.success(), "{cancelled:?}");
+    let error = String::from_utf8_lossy(&cancelled.stderr);
+    assert!(error.contains("setup cancelled"), "{error}");
+    assert!(cancelled.stdout.is_empty(), "{cancelled:?}");
+    for path in [
+        "install",
+        "data",
+        "account/user",
+        "account/group",
+        "ssh/sshd_config.d/000-vog-offload.conf",
+    ] {
+        assert!(!fixture.root.join(path).exists(), "{path}");
     }
 }
 
