@@ -50,6 +50,10 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
         "{help}"
     );
     assert!(help.contains("sudo voff worker status"), "{help}");
+    assert!(
+        help.contains("sudo voff worker uninstall [--preview]"),
+        "{help}"
+    );
     assert!(help.contains("To authorize or revoke remotely"), "{help}");
     assert!(
         help.contains("Internal worker endpoint\n  voff worker WORKER.json"),
@@ -66,6 +70,7 @@ fn role_help_lists_subcommands_without_loading_worker_config() {
                 [
                     "voff worker provision",
                     "voff worker status",
+                    "voff worker uninstall --help",
                     "voff worker authorize submitter",
                     "voff worker revoke submitter",
                     "--admin-host ALIAS",
@@ -143,14 +148,14 @@ fn worker_status_rejects_config_and_remote_host_arguments() {
 fn worker_status_requires_sudo_for_an_ordinary_user() {
     let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
     assert!(account.status.success(), "{account:?}");
-    if unsafe { libc::geteuid() } == 0 || account.stdout == b"vogworker\n" {
+    if unsafe { libc::geteuid() } == 0 || account.stdout == b"voffworker\n" {
         return;
     }
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args(["worker", "status"])
         .env_clear()
-        .env("USER", "vogworker")
-        .env("LOGNAME", "vogworker")
+        .env("USER", "voffworker")
+        .env("LOGNAME", "voffworker")
         .output()
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
@@ -189,6 +194,37 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
             "{help}"
         );
         assert!(help.contains("sudo voff worker provision"), "{help}");
+    }
+}
+
+#[test]
+fn both_binaries_offer_worker_uninstall_help_without_shell_startup_files() {
+    let fixture = Fixture::new();
+    let startup = fixture.0.join("startup");
+    fs::write(&startup, "exit 97\n").unwrap();
+
+    for binary in [
+        env!("CARGO_BIN_EXE_voff"),
+        env!("CARGO_BIN_EXE_vog-offload"),
+    ] {
+        for flag in ["--help", "-h"] {
+            let output = Command::new(binary)
+                .args(["worker", "uninstall", flag])
+                .env("BASH_ENV", &startup)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let help = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                help.contains("Usage: voff worker uninstall [--preview]"),
+                "{help}"
+            );
+            assert!(
+                help.contains("archived outside the active installation"),
+                "{help}"
+            );
+        }
     }
 }
 

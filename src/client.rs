@@ -15,7 +15,7 @@ use std::{
 const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
 const DISCOVERY_ALIAS: &str = "vog-offload-discovery";
-const WORKER_ACCOUNT: &str = "vogworker";
+const WORKER_ACCOUNT: &str = "voffworker";
 
 struct Fixture {
     topic: &'static str,
@@ -122,34 +122,122 @@ fn private_dir(path: &Path) -> Result<(), String> {
     require_private(&metadata, true).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn ensure_private_dir(path: &Path, create: bool, recursive: bool) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            require_private(&metadata, true).map_err(|error| format!("{}: {error}", path.display()))
+#[derive(Clone, Copy)]
+enum StorageAccess {
+    Private,
+    PairedPrivate,
+    PairedParent,
+}
+
+impl StorageAccess {
+    fn check(self, path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+        let unsafe_path = || format!("unsafe submitter storage directory {}", path.display());
+        match self {
+            Self::Private => {
+                return require_private(metadata, true)
+                    .map_err(|error| format!("{}: {error}", path.display()));
+            }
+            Self::PairedPrivate => {
+                require_private(metadata, true).map_err(|_| unsafe_path())?;
+                if metadata.mode() & 0o7777 != 0o700 {
+                    return Err(unsafe_path());
+                }
+            }
+            Self::PairedParent => {
+                if !metadata.is_dir()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o022 != 0
+                {
+                    return Err(unsafe_path());
+                }
+            }
         }
-        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+        let private = matches!(self, Self::PairedPrivate);
+        if cfg!(target_os = "macos") || private {
+            let listing = Command::new("/bin/ls")
+                .env_clear()
+                .env("LC_ALL", "C")
+                .arg(if cfg!(target_os = "macos") {
+                    "-lde"
+                } else {
+                    "-ld"
+                })
+                .arg("--")
+                .arg(path)
+                .output()
+                .map_err(|error| io_error("inspect submitter storage permissions", error))?;
+            let has_acl = if cfg!(target_os = "macos") {
+                let listing = String::from_utf8_lossy(&listing.stdout);
+                listing.lines().skip(1).any(|line| {
+                    private || line.split_ascii_whitespace().any(|word| word == "allow")
+                })
+            } else {
+                listing.stdout.get(10) == Some(&b'+')
+            };
+            if !listing.status.success() || has_acl {
+                return Err(unsafe_path());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn paired_storage_parent(base: &Path) -> Option<&Path> {
+    base.parent()
+        .filter(|path| path.file_name().is_some_and(|name| name == "vog-offload"))
+}
+
+fn private_storage_access(base: &Path) -> StorageAccess {
+    if paired_storage_parent(base).is_some() {
+        StorageAccess::PairedPrivate
+    } else {
+        StorageAccess::Private
+    }
+}
+
+fn storage_dir(
+    path: &Path,
+    access: StorageAccess,
+    create: bool,
+    recursive: bool,
+) -> Result<bool, String> {
+    let inspect = || fs::symlink_metadata(path);
+    let metadata = match inspect() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             match DirBuilder::new()
                 .mode(0o700)
                 .recursive(recursive)
                 .create(path)
             {
-                Ok(()) => {
-                    sync_parent(path)?;
-                    private_dir(path)
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => private_dir(path),
-                Err(error) => Err(io_error(&path.display().to_string(), error)),
+                Ok(()) => sync_parent(path)?,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io_error(&path.display().to_string(), error)),
             }
+            inspect().map_err(|error| io_error(&path.display().to_string(), error))?
         }
-        Err(error) => Err(io_error(&path.display().to_string(), error)),
-    }
+        Err(error) => return Err(io_error(&path.display().to_string(), error)),
+    };
+    access.check(path, &metadata)?;
+    Ok(true)
 }
 
-fn storage_root(base: &Path, subdir: &str, create: bool) -> Result<PathBuf, String> {
-    ensure_private_dir(base, create, true)?;
+fn storage_root(base: &Path, subdir: &str, create: bool) -> Result<Option<PathBuf>, String> {
+    if let Some(namespace) = paired_storage_parent(base) {
+        let xdg_base = namespace.parent().ok_or("missing submitter XDG base")?;
+        if !storage_dir(xdg_base, StorageAccess::PairedParent, create, true)?
+            || !storage_dir(namespace, StorageAccess::PairedParent, create, false)?
+        {
+            return Ok(None);
+        }
+    }
+    let access = private_storage_access(base);
+    if !storage_dir(base, access, create, paired_storage_parent(base).is_none())? {
+        return Ok(None);
+    }
     let root = base.join(subdir);
-    ensure_private_dir(&root, create, false)?;
-    Ok(root)
+    Ok(storage_dir(&root, access, create, false)?.then_some(root))
 }
 
 fn create_run(path: &Path) -> Result<(), String> {
@@ -600,6 +688,7 @@ fn collect_and_clean(
     path: &Path,
     index: usize,
 ) -> Result<(), String> {
+    let state = path.parent().ok_or("missing smoke state directory")?;
     let artifact_path = receipt
         .artifact_dir
         .join(format!("{}.artifact", receipt.jobs[index].id));
@@ -627,6 +716,7 @@ fn collect_and_clean(
         {
             return Err("collected artifact digest does not match the fixed fixture".into());
         }
+        prepare_artifacts(&receipt.artifact_dir, state, true)?;
         match fs::symlink_metadata(&artifact_path) {
             Ok(_) => verify_local(&artifact_path, expected)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -639,6 +729,9 @@ fn collect_and_clean(
         save(path, receipt)?;
     }
     let job = &receipt.jobs[index];
+    if !prepare_artifacts(&receipt.artifact_dir, state, false)? {
+        return Err("verified smoke artifact directory is missing".into());
+    }
     verify_local(&artifact_path, &job.expected_digest)?;
     if job.cleaned.is_none() {
         let cleaned = job_result(
@@ -751,6 +844,23 @@ fn check_distinct_dirs(state: &Path, artifacts: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn prepare_artifacts(artifacts: &Path, state: &Path, create: bool) -> Result<bool, String> {
+    let base = artifacts
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing smoke artifact base directory")?;
+    let state_root = state.parent().ok_or("missing smoke state root directory")?;
+    let Some(root) = storage_root(base, "artifacts", create)? else {
+        return Ok(false);
+    };
+    check_distinct_dirs(state_root, &root)?;
+    if !storage_dir(artifacts, private_storage_access(base), create, false)? {
+        return Ok(false);
+    }
+    check_distinct_dirs(state, artifacts)?;
+    Ok(true)
+}
+
 fn smoke_with(
     config: &Path,
     host: &str,
@@ -763,7 +873,8 @@ fn smoke_with(
         artifact_dir,
         route,
     } = configured(config, Some(host))?;
-    let root = storage_root(&state_dir, "smoke", resume.is_none())?;
+    let root = storage_root(&state_dir, "smoke", resume.is_none())?
+        .ok_or("configured smoke state directory is missing")?;
     let path = if let Some(path) = resume {
         resume_path(path, &root)?
     } else {
@@ -772,6 +883,9 @@ fn smoke_with(
         directory.join("receipt.json")
     };
     let state = path.parent().ok_or("missing smoke state directory")?;
+    if !storage_dir(state, private_storage_access(&state_dir), false, false)? {
+        return Err("smoke state directory is missing".into());
+    }
     let run = state.file_name().ok_or("missing smoke run ID")?;
     let artifacts = artifact_dir.join("artifacts").join(run);
     let _lock = OpenOptions::new()
@@ -795,16 +909,8 @@ fn smoke_with(
     let mut receipt = if resume.is_some() {
         let receipt: Receipt = read_record(&path)?;
         validate_saved(&receipt, host, &route, &artifacts)?;
-        let create = receipt.jobs.iter().all(|job| job.verified_digest.is_none());
-        let artifact_root = storage_root(&artifact_dir, "artifacts", create)?;
-        check_distinct_dirs(&root, &artifact_root)?;
-        ensure_private_dir(&artifacts, create, false)?;
-        check_distinct_dirs(state, &artifacts)?;
         receipt
     } else {
-        let artifact_root = storage_root(&artifact_dir, "artifacts", true)?;
-        check_distinct_dirs(&root, &artifact_root)?;
-        create_run(&artifacts)?;
         let receipt = Receipt {
             v: RECEIPT_VERSION,
             selection: "lifecycle".into(),
@@ -819,6 +925,10 @@ fn smoke_with(
         save(&path, &receipt)?;
         receipt
     };
+    let artifact_storage_exists = prepare_artifacts(&artifacts, state, false)?;
+    if !artifact_storage_exists && receipt.jobs.iter().any(|job| job.verified_digest.is_some()) {
+        return Err("verified smoke artifact directory is missing".into());
+    }
     println!("Lifecycle receipt: {}", path.display());
     io::stdout()
         .flush()
@@ -1147,9 +1257,18 @@ mod tests {
     }
 
     fn client_config_with_artifacts(root: &Path, account: &str, artifact_dir: &Path) -> PathBuf {
+        client_config_for_storage(root, account, &root.join("client"), artifact_dir)
+    }
+
+    fn client_config_for_storage(
+        root: &Path,
+        account: &str,
+        state_dir: &Path,
+        artifact_dir: &Path,
+    ) -> PathBuf {
         let path = root.join("client.json");
         atomic_write(&path, json!({
-            "state_dir": root.join("client"),
+            "state_dir": state_dir,
             "artifact_dir": artifact_dir,
             "hosts": {"synthetic":{"ssh_alias":"synthetic","worker":"worker-fixture","account":account}}
         }).to_string().as_bytes()).unwrap();
@@ -1168,7 +1287,7 @@ mod tests {
             assert_eq!(route.ssh_config.as_deref(), Some(config.as_path()));
             assert_eq!(request, &json!({"v":1, "op":"check"}));
             Ok(json!({"v":1, "ok":true, "result": {
-                "worker":"_Worker.lab-1", "account":"vogworker", "submitter":"local-submit"
+                "worker":"_Worker.lab-1", "account":"voffworker", "submitter":"local-submit"
             }}))
         })
         .unwrap();
@@ -1182,7 +1301,7 @@ mod tests {
         let config = temp.0.join("ssh_config");
         atomic_write(&config, b"synthetic SSH config\n").unwrap();
         let response = json!({"v":1, "ok":true, "result": {
-            "worker":"worker.lab", "account":"vogworker", "submitter":"local-submit"
+            "worker":"worker.lab", "account":"voffworker", "submitter":"local-submit"
         }});
         for (field, value, expected) in [
             ("worker", json!(".submitter"), "invalid name"),
@@ -1190,7 +1309,7 @@ mod tests {
             ("worker", json!("worker\n2"), "invalid name"),
             ("worker", json!("a".repeat(121)), "invalid name"),
             ("worker", json!(null), "invalid name"),
-            ("account", json!("other"), "execution account vogworker"),
+            ("account", json!("other"), "execution account voffworker"),
             (
                 "submitter",
                 json!("other"),
@@ -1334,7 +1453,8 @@ mod tests {
     }
 
     fn only_receipt(root: &Path) -> PathBuf {
-        let receipts: Vec<_> = fs::read_dir(root.join("client/smoke"))
+        let config: Config = read_record(&root.join("client.json")).unwrap();
+        let receipts: Vec<_> = fs::read_dir(config.state_dir.join("smoke"))
             .unwrap()
             .map(|entry| entry.unwrap().path().join("receipt.json"))
             .collect();
@@ -1364,9 +1484,7 @@ mod tests {
         let binary = PathBuf::from(env::var_os("VOG_TEST_BINARY").unwrap());
         let mode = env::var("VOG_CLIENT_TEST_INTERRUPT").unwrap();
         let path = only_receipt(&root);
-        let artifact_dir = root
-            .join("data/artifacts")
-            .join(path.parent().unwrap().file_name().unwrap());
+        let artifact_dir = read_record::<Receipt>(&path).unwrap().artifact_dir;
         let result = smoke_with(
             &root.join("client.json"),
             "synthetic",
@@ -1381,9 +1499,12 @@ mod tests {
                         return Err("injected transport interruption before cleanup".into());
                     }
                 }
-                let reply = local_worker(&binary, &root.join("worker.json"), req)?;
+                let mut reply = local_worker(&binary, &root.join("worker.json"), req)?;
                 if req["op"] == "collect" && mode == "collect" && reply["ok"] == true {
                     return Err("injected transport interruption after collection".into());
+                }
+                if req["op"] == "collect" && mode == "bad_digest" && reply["ok"] == true {
+                    reply["result"]["artifact"] = json!("incorrect artifact bytes");
                 }
                 Ok(reply)
             },
@@ -1392,6 +1513,7 @@ mod tests {
             "collect" => assert!(result
                 .unwrap_err()
                 .contains("injected transport interruption")),
+            "bad_digest" => assert!(result.unwrap_err().contains("collected artifact digest")),
             "clean" => assert!(result
                 .unwrap_err()
                 .contains("injected transport interruption before cleanup")),
@@ -1441,7 +1563,9 @@ mod tests {
         let account_query = Command::new("/usr/bin/id").arg("-un").output().unwrap();
         assert!(account_query.status.success());
         let account = std::str::from_utf8(&account_query.stdout).unwrap().trim();
-        let config = client_config(&temp.0, account);
+        let state_base = temp.0.join("client-state/vog-offload/synthetic");
+        let artifact_base = temp.0.join("data/vog-offload/synthetic");
+        let config = client_config_for_storage(&temp.0, account, &state_base, &artifact_base);
         let launcher = temp.0.join("fixture");
         fs::write(&launcher, b"#!/bin/sh\nset -eu\nif [ \"$(/bin/cat input.txt)\" = beta ]; then\n    n=0; while [ ! -f release-beta ]; do\n        n=$((n+1)); [ \"$n\" -lt 300 ] || exit 9; /bin/sleep 0.1\n    done\nfi\nprintf 'called\\n' >> invocation.log\n/usr/bin/tr '[:lower:]' '[:upper:]' < input.txt > artifact.txt\n").unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1475,12 +1599,13 @@ mod tests {
         let path = only_receipt(&temp.0);
         let before: Receipt = read_record(&path).unwrap();
         let run = path.parent().unwrap().file_name().unwrap();
-        let artifacts = temp.0.join("data/artifacts").join(run);
+        let artifacts = artifact_base.join("artifacts").join(run);
         assert_eq!(before.artifact_dir, artifacts);
         assert_eq!(before.submitter.as_deref(), Some("fixture-identity"));
         assert!(before.jobs.iter().all(|job| job.staged));
         assert!(!before.jobs[0].replay_checked);
         assert!(before.jobs[1].replay_checked);
+        assert!(!temp.0.join("data").exists());
         run_child(&temp.0, &binary, "collect");
         let interrupted: Receipt = read_record(&path).unwrap();
         assert!(interrupted
@@ -1489,8 +1614,21 @@ mod tests {
             .all(|job| job.replay_checked && job.verified_digest.is_none()));
         let artifact = artifacts.join(format!("{}.artifact", before.jobs[0].id));
         assert!(!artifact.exists());
+        assert!(!temp.0.join("data").exists());
+
+        run_child(&temp.0, &binary, "bad_digest");
+        assert!(!temp.0.join("data").exists());
 
         run_child(&temp.0, &binary, "clean");
+        for path in [
+            temp.0.join("data"),
+            temp.0.join("data/vog-offload"),
+            artifact_base,
+            artifacts.parent().unwrap().to_owned(),
+            artifacts.clone(),
+        ] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o700);
+        }
         let interrupted: Receipt = read_record(&path).unwrap();
         assert_eq!(
             interrupted.jobs[0].verified_digest.as_deref(),
@@ -1575,7 +1713,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_recreates_an_unverified_artifact_directory_and_rejects_symlinks() {
+    fn resume_leaves_unverified_artifacts_absent_and_rejects_symlinks() {
         let temp = Temp::new();
         let base = temp.0.join("client");
         let config = client_config_with_artifacts(&temp.0, "account", &base);
@@ -1590,20 +1728,100 @@ mod tests {
             base.join("artifacts")
                 .join(path.parent().unwrap().file_name().unwrap())
         );
-        fs::remove_dir(&receipt.artifact_dir).unwrap();
+        assert!(!base.join("artifacts").exists());
         assert!(
             smoke_with(&config, "synthetic", Some(&path), false, offline)
                 .unwrap_err()
                 .contains("offline")
         );
-        assert!(receipt.artifact_dir.is_dir());
-        fs::remove_dir(&receipt.artifact_dir).unwrap();
+        assert!(!base.join("artifacts").exists());
+        DirBuilder::new()
+            .mode(0o700)
+            .create(base.join("artifacts"))
+            .unwrap();
         symlink(path.parent().unwrap(), &receipt.artifact_dir).unwrap();
         let error = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
             panic!("unexpected connection")
         })
         .unwrap_err();
         assert!(error.contains("private regular files and directories"));
+    }
+
+    #[test]
+    fn paired_storage_allows_trusted_ancestors_and_shared_xdg_bases() {
+        let temp = Temp::new();
+        let actual_home = temp.0.join("physical-home");
+        fs::create_dir(&actual_home).unwrap();
+        let home_alias = temp.0.join("home-alias");
+        symlink(&actual_home, &home_alias).unwrap();
+        let xdg_base = home_alias.join("local/state");
+        let worker_dir = xdg_base.join("vog-offload/synthetic");
+        let config = client_config_for_storage(&temp.0, "account", &worker_dir, &worker_dir);
+        let offline = |_: &Route, _: &Value| Err("offline".into());
+        let error = smoke_with(&config, "synthetic", None, false, offline).unwrap_err();
+        assert!(error.contains("offline"), "{error}");
+        let path = only_receipt(&temp.0);
+        let receipt: Receipt = read_record(&path).unwrap();
+        assert_eq!(
+            receipt.artifact_dir,
+            worker_dir
+                .join("artifacts")
+                .join(path.parent().unwrap().file_name().unwrap())
+        );
+        assert!(!worker_dir.join("artifacts").exists());
+        for directory in [xdg_base, worker_dir.parent().unwrap().into(), worker_dir] {
+            assert_eq!(fs::metadata(directory).unwrap().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn unsafe_paired_storage_cannot_reach_network_or_follow_symlinks() {
+        for (component, symlink_component) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (0, false),
+            (1, false),
+            (2, false),
+        ] {
+            let temp = Temp::new();
+            let xdg_base = temp.0.join("xdg-data");
+            let namespace = xdg_base.join("vog-offload");
+            let worker_dir = namespace.join("synthetic");
+            let directories = [&xdg_base, &namespace, &worker_dir];
+            for directory in &directories[..component] {
+                DirBuilder::new().mode(0o700).create(directory).unwrap();
+            }
+            let unsafe_directory = directories[component];
+            let symlink_target = temp.0.join("other");
+            if symlink_component {
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&symlink_target)
+                    .unwrap();
+                symlink(&symlink_target, unsafe_directory).unwrap();
+            } else {
+                fs::create_dir(unsafe_directory).unwrap();
+                let mode = if component == 2 { 0o750 } else { 0o770 };
+                fs::set_permissions(unsafe_directory, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let config = client_config_with_artifacts(&temp.0, "account", &worker_dir);
+            let error = smoke_with(&config, "synthetic", None, false, |_, _| {
+                panic!("unexpected connection")
+            })
+            .unwrap_err();
+            assert!(
+                error.contains("unsafe submitter storage directory"),
+                "{error}"
+            );
+            assert!(
+                error.contains(unsafe_directory.to_str().unwrap()),
+                "{error}"
+            );
+            if symlink_component {
+                assert!(fs::read_dir(symlink_target).unwrap().next().is_none());
+            }
+        }
     }
 
     #[test]

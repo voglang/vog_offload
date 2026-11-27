@@ -108,7 +108,7 @@ done
 platform=$(uname -s)
 uid=$(id -u)
 login=$(id -un)
-[[ "$uid" != 0 && "$login" != vogworker ]] || fail 'run as the regular submitter without sudo'
+[[ "$uid" != 0 && "$login" != voffworker ]] || fail 'run as the regular submitter without sudo'
 case "$platform" in
     Darwin)
         home_record=$(dscl . -read "/Users/$login" NFSHomeDirectory) || fail 'could not resolve the login home directory'
@@ -202,7 +202,7 @@ render_ssh_config() {
 Host $alias
     HostName $address
     Port 22
-    User vogworker
+    User voffworker
     BatchMode yes
     PreferredAuthentications publickey
     IdentitiesOnly yes
@@ -229,7 +229,7 @@ render_client_config() {
       "ssh_alias": "$alias",
       "ssh_config": "$ssh_config",
       "worker": "$worker",
-      "account": "vogworker"
+      "account": "voffworker"
     }
   }
 }
@@ -494,15 +494,18 @@ discover_worker() (
     "${VOFF_PAIR_EXE:?missing worker discovery executable}" __discover-worker "$ssh_config" "$submitter" </dev/null
 )
 
-prepare_route_storage() {
-    local operation=$1
-    prepare_base "$operation" "$state_parent"
-    "$operation" "$state_root" owner-write
-    "$operation" "$state" 700
+validate_existing_directory() {
+    if present "$1"; then owned_path "$1" directory "$uid" "$2"; fi
+}
+
+validate_route_storage() {
+    prepare_base validate_existing_directory "$state_parent"
+    validate_existing_directory "$state_root" owner-write
+    validate_existing_directory "$state" 700
     if [[ "$data_parent" != "$state_parent" ]]; then
-        prepare_base "$operation" "$data_parent"
-        "$operation" "$artifact_root" owner-write
-        "$operation" "$artifacts" 700
+        prepare_base validate_existing_directory "$data_parent"
+        validate_existing_directory "$artifact_root" owner-write
+        validate_existing_directory "$artifacts" 700
     fi
 }
 
@@ -529,17 +532,17 @@ add_route() {
     client_config=$setup/client.json
     if present "$setup"; then owned_path "$setup" directory "$uid" 700; fi
     reject_per_worker_identity
+    validate_route_storage
 
     endpoint=$address
     if [[ "$address" == *:* ]]; then endpoint=[$address]; fi
     printf 'Worker pairing plan\n'
     printf '  Submitter %s (local user %s)\n' "$submitter" "$login"
-    printf '  Worker %s at vogworker@%s:22\n' "$worker" "$endpoint"
+    printf '  Worker %s at voffworker@%s:22\n' "$worker" "$endpoint"
     printf '  Use submitter identity %s\n' "$identity"
     printf '  Pin the SSH host key from %s\n  %s\n' "$host_key" "$fingerprint"
     changes=false
     plan_directory "$setup" 700
-    prepare_route_storage plan_directory
     plan_file "$known_hosts" render_known_hosts
     plan_file "$ssh_config" render_ssh_config
     plan_file "$client_config" render_client_config
@@ -548,7 +551,6 @@ add_route() {
         check_route_identity
         install_directory "$setup" 700
         reject_per_worker_identity
-        prepare_route_storage install_directory
         begin_stage "$setup"
         install_file "$ssh_config" render_ssh_config
         install_file "$known_hosts" render_known_hosts

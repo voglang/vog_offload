@@ -1,6 +1,7 @@
 use std::{env, ffi::OsString, os::unix::process::CommandExt, process::Command};
 
 const WORKER_SCRIPT: &str = include_str!("../scripts/provision-worker");
+const UNINSTALL_SCRIPT: &str = include_str!("../scripts/uninstall-worker");
 const LIFECYCLE_RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const LIFECYCLE_PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
@@ -33,6 +34,13 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
         .args(args)
         .exec();
     Err(format!("start worker provisioning: {error}"))
+}
+
+pub(crate) fn uninstall_worker(args: &[OsString]) -> Result<(), String> {
+    let error = shell(UNINSTALL_SCRIPT, "voff worker uninstall")
+        .args(args)
+        .exec();
+    Err(format!("start worker uninstall: {error}"))
 }
 
 pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> {

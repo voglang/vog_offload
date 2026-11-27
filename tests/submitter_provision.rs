@@ -217,7 +217,7 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
         .output()
         .unwrap();
     assert!(local.status.success(), "{local:?}");
-    assert!(String::from_utf8_lossy(&local.stdout).contains("vogworker@127.0.0.1:22"));
+    assert!(String::from_utf8_lossy(&local.stdout).contains("voffworker@127.0.0.1:22"));
     assert!(!fixture.home.join(".config/vog-offload/local").exists());
     assert!(!fixture.home.join(".config/vog-offload/remote").exists());
     assert!(!fixture.home.join(".local").exists());
@@ -237,7 +237,7 @@ fn confirmed_self_addresses_use_the_local_host_key_without_rewriting_the_route()
         assert!(preview.status.success(), "{preview:?}");
         assert!(preview.stderr.is_empty(), "{preview:?}");
         let plan = String::from_utf8_lossy(&preview.stdout);
-        assert!(plan.contains(&format!("vogworker@{address}:22")), "{plan}");
+        assert!(plan.contains(&format!("voffworker@{address}:22")), "{plan}");
         assert!(
             plan.contains(&format!(
                 "Pin the SSH host key from {}",
@@ -390,7 +390,7 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(plan.contains("Submitter fixture-operator"), "{plan}");
     assert!(
-        plan.contains("Worker remote at vogworker@worker.example:22"),
+        plan.contains("Worker remote at voffworker@worker.example:22"),
         "{plan}"
     );
     assert!(!plan.contains("Apply this plan?"), "{plan}");
@@ -406,7 +406,9 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
     assert!(!prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&declined.stdout);
     assert!(plan.contains("Submitter fixture-operator"), "{plan}");
-    let worker = plan.find("Worker local at vogworker@127.0.0.1:22").unwrap();
+    let worker = plan
+        .find("Worker local at voffworker@127.0.0.1:22")
+        .unwrap();
     assert!(worker < plan.find("Apply this plan?").unwrap(), "{plan}");
     assert!(plan.contains("No changes applied."), "{plan}");
     fixture.assert_probe_cleaned();
@@ -666,11 +668,11 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
         let dir = fixture.home.join(".config/vog-offload").join(worker);
         assert!(!dir.join("id_ed25519").exists());
         let client = read_client_config(&dir);
-        assert_client_directory(
+        assert_deferred_directory(
             &client["state_dir"],
             &fixture.home.join(".local/state/vog-offload").join(worker),
         );
-        assert_client_directory(
+        assert_deferred_directory(
             &client["artifact_dir"],
             &fixture.home.join(".local/share/vog-offload").join(worker),
         );
@@ -685,7 +687,7 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
         let effective_config = String::from_utf8_lossy(&effective.stdout);
         for expected in [
             format!("hostname {address}"),
-            "user vogworker".into(),
+            "user voffworker".into(),
             "identityagent none".into(),
             format!("identityfile {}", identity.display()),
         ] {
@@ -732,12 +734,11 @@ fn read_client_config(route: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(route.join("client.json")).unwrap()).unwrap()
 }
 
-fn assert_client_directory(field: &serde_json::Value, expected: &Path) {
+fn assert_deferred_directory(field: &serde_json::Value, expected: &Path) {
     assert_eq!(field.as_str().map(Path::new), Some(expected));
-    assert!(expected.is_dir(), "{}", expected.display());
-    assert_eq!(
-        fs::metadata(expected).unwrap().permissions().mode() & 0o777,
-        0o700,
+    assert!(
+        fs::symlink_metadata(expected)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         "{}",
         expected.display()
     );
@@ -790,15 +791,17 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
     let preview = route().arg("--preview").output().unwrap();
     assert!(preview.status.success(), "{preview:?}");
     assert!(!route_dir.exists());
+    let plan = String::from_utf8_lossy(&preview.stdout);
     for root in [&state_home, &data_home] {
+        assert!(!plan.contains(root.to_str().unwrap()), "{plan}");
         assert!(!root.parent().unwrap().exists(), "{}", root.display());
     }
 
     let applied = run_in_terminal(&mut route(), b"y\n");
     assert!(applied.status.success(), "{applied:?}");
     let client = read_client_config(&route_dir);
-    assert_client_directory(&client["state_dir"], &state_home.join("vog-offload/remote"));
-    assert_client_directory(
+    assert_deferred_directory(&client["state_dir"], &state_home.join("vog-offload/remote"));
+    assert_deferred_directory(
         &client["artifact_dir"],
         &data_home.join("vog-offload/remote"),
     );
@@ -813,6 +816,78 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
     }
     assert_eq!(fs::read(&identity).unwrap(), initial_key);
     assert_eq!(read_client_config(&route_dir), client);
+    for root in [&state_home, &data_home] {
+        assert!(!root.parent().unwrap().exists(), "{}", root.display());
+    }
+}
+
+#[test]
+fn pairing_only_writes_connection_files_when_an_xdg_storage_base_overlaps_config() {
+    for (shared_var, shared_field, separate_var, separate_field) in [
+        (
+            "XDG_STATE_HOME",
+            "state_dir",
+            "XDG_DATA_HOME",
+            "artifact_dir",
+        ),
+        (
+            "XDG_DATA_HOME",
+            "artifact_dir",
+            "XDG_STATE_HOME",
+            "state_dir",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.install_identity();
+        let config = fixture.home.join(".config");
+        let separate = fixture.root.join("existing-storage-base");
+        DirBuilder::new().mode(0o700).create(&separate).unwrap();
+
+        let applied = run_in_terminal(
+            fixture
+                .configured_route("loopback", "localhost")
+                .env(shared_var, &config)
+                .env(separate_var, &separate),
+            b"y\n",
+        );
+        assert!(applied.status.success(), "{applied:?}");
+        let route = config.join("vog-offload/loopback");
+        let client = read_client_config(&route);
+        assert_eq!(
+            client[shared_field].as_str().map(Path::new),
+            Some(route.as_path())
+        );
+        assert_deferred_directory(
+            &client[separate_field],
+            &separate.join("vog-offload/loopback"),
+        );
+        assert_eq!(fs::read_dir(&separate).unwrap().count(), 0);
+        let mut files: Vec<_> = fs::read_dir(&route)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        files.sort_unstable();
+        assert_eq!(files, ["client.json", "known_hosts", "ssh_config"]);
+        assert!(!fixture.home.join(".local").exists());
+    }
+}
+
+#[test]
+fn pairing_still_rejects_an_existing_symlink_storage_base() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let redirected = fixture.root.join("redirected-state");
+    std::os::unix::fs::symlink(&fixture.home, &redirected).unwrap();
+    let output = fixture
+        .configured_route("loopback", "localhost")
+        .env("XDG_STATE_HOME", &redirected)
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("symbolic link"));
+    assert!(!fixture.home.join(".config/vog-offload/loopback").exists());
+    assert!(!fixture.home.join("vog-offload").exists());
 }
 
 #[test]
@@ -837,15 +912,16 @@ fn empty_and_relative_xdg_roots_fall_back_to_the_login_home() {
         let applied = run_in_terminal(&mut route, b"y\n");
         assert!(applied.status.success(), "{applied:?}");
         let client = read_client_config(&fixture.home.join(".config/vog-offload/loopback"));
-        assert_client_directory(
+        assert_deferred_directory(
             &client["state_dir"],
             &fixture.home.join(".local/state/vog-offload/loopback"),
         );
-        assert_client_directory(
+        assert_deferred_directory(
             &client["artifact_dir"],
             &fixture.home.join(".local/share/vog-offload/loopback"),
         );
         assert!(!fixture.root.join("relative base").exists());
+        assert!(!fixture.home.join(".local").exists());
     }
 }
 

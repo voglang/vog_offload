@@ -147,8 +147,8 @@ printf '%s\n' "${1/:/ }" >"$FIXTURE/account/state-owner"
 case "$2" in
     -read)
         case "$3" in
-            /Users/vogworker) kind=user ;;
-            /Groups/vogworker) kind=group ;;
+            /Users/voffworker) kind=user ;;
+            /Groups/voffworker) kind=group ;;
             /Groups/com.apple.access_ssh)
                 [[ "$1" = /Search || "$1" = /Local/Default ]]
                 if [ ! -f "$FIXTURE/account/ssh-members" ]; then
@@ -192,7 +192,7 @@ case "$2" in
         esac
         printf '%s\n' 'other 600'
         if [ -f "$FIXTURE/account/conflict" ]; then printf '%s\n' 'reserved 601'; fi
-        if [ -f "$FIXTURE/account/$kind" ]; then printf '%s\n' 'vogworker 601'; fi
+        if [ -f "$FIXTURE/account/$kind" ]; then printf '%s\n' 'voffworker 601'; fi
         ;;
     *) exit 92 ;;
 esac
@@ -226,12 +226,12 @@ esac
             "dsmemberutil",
             r#"
 case "$*" in
-    'checkmembership -U vogworker -G admin')
+    'checkmembership -U voffworker -G admin')
         printf '%s\n' 'user is not a member of the group'
         ;;
-    'checkmembership -U vogworker -G com.apple.access_ssh')
+    'checkmembership -U voffworker -G com.apple.access_ssh')
         [ -f "$FIXTURE/account/ssh-members" ] && [ -f "$FIXTURE/account/user" ]
-        if grep -qx vogworker "$FIXTURE/account/ssh-members"; then
+        if grep -qx voffworker "$FIXTURE/account/ssh-members"; then
             printf '%s\n' 'user is a member of the group'
         else
             printf '%s\n' 'user is not a member of the group'
@@ -244,14 +244,14 @@ esac
         fixture.tool(
             "dseditgroup",
             r#"
-[ "$*" = '-o edit -n /Local/Default -a vogworker -t user com.apple.access_ssh' ]
+[ "$*" = '-o edit -n /Local/Default -a voffworker -t user com.apple.access_ssh' ]
 [ -f "$FIXTURE/account/ssh-members" ] && [ -f "$FIXTURE/account/user" ]
 [ -f "$FIXTURE/install/.access.lock" ] && [ -f "$FIXTURE/install/worker.json" ]
 printf '%s\n' "$*" >>"$FIXTURE/account/ssh-edits"
 if [ "${FAIL_SSH_MEMBERSHIP_EDIT-}" = yes ]; then exit 96; fi
 if [ "${IGNORE_SSH_MEMBERSHIP_EDIT-}" = yes ]; then exit 0; fi
-! grep -qx vogworker "$FIXTURE/account/ssh-members"
-printf '%s\n' vogworker >>"$FIXTURE/account/ssh-members"
+! grep -qx voffworker "$FIXTURE/account/ssh-members"
+printf '%s\n' voffworker >>"$FIXTURE/account/ssh-members"
 "#,
         );
         fixture.tool(
@@ -379,7 +379,7 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     assert!(preview.stderr.is_empty(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(plan.contains("Worker FGX-test\n"), "{plan}");
-    assert!(plan.contains("vogworker"), "{plan}");
+    assert!(plan.contains("voffworker"), "{plan}");
     let profile_hash = Sha256::digest(PROFILE);
     assert!(
         plan.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
@@ -628,7 +628,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(stdout.contains("Worker installation applied."), "{stdout}");
     assert_eq!(
         fixture.ssh_members(),
-        format!("{INITIAL_SSH_MEMBERS}vogworker\n")
+        format!("{INITIAL_SSH_MEMBERS}voffworker\n")
     );
     assert_eq!(fixture.ssh_edits(), 1);
     let installed_profile = fixture.root.join("install/lifecycle-profile.json");
@@ -657,7 +657,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
         0o600
     );
     let rule = fs::read_to_string(ssh_rule).unwrap();
-    assert!(rule.contains("Match User vogworker\n"));
+    assert!(rule.contains("Match User voffworker\n"));
     assert!(rule.contains("ExposeAuthInfo yes"));
     assert!(rule.contains("SetEnv SSH_USER_AUTH= SSH_ORIGINAL_COMMAND="));
     let key = fs::read_to_string(fixture.root.join("submitter.pub")).unwrap();
@@ -763,7 +763,7 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
     assert!(initial.status.success(), "{initial:?}");
     assert_eq!(
         fixture.ssh_members(),
-        format!("{INITIAL_SSH_MEMBERS}vogworker\n")
+        format!("{INITIAL_SSH_MEMBERS}voffworker\n")
     );
     assert_eq!(fixture.ssh_edits(), 1);
 
@@ -796,7 +796,7 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
     assert!(preview.stderr.is_empty(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(
-        plan.contains("Add vogworker to the existing local Remote Login access list"),
+        plan.contains("Add voffworker to the existing local Remote Login access list"),
         "{plan}"
     );
     let installed_hash = Sha256::digest(&installed_bytes);
@@ -843,10 +843,10 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
     let repaired = WorkerFixture::confirm(&mut fixture.command_for(&newer));
     assert!(repaired.status.success(), "{repaired:?}");
     assert!(String::from_utf8_lossy(&repaired.stdout)
-        .contains("Added vogworker to the local Remote Login access list."));
+        .contains("Added voffworker to the local Remote Login access list."));
     assert_eq!(
         fixture.ssh_members(),
-        format!("{INITIAL_SSH_MEMBERS}vogworker\n")
+        format!("{INITIAL_SSH_MEMBERS}voffworker\n")
     );
     assert_eq!(fixture.ssh_edits(), 4);
     assert_eq!(fs::read(&installed).unwrap(), installed_bytes);
@@ -895,7 +895,7 @@ fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() 
     ] {
         assert!(!rejected.status.success(), "{rejected:?}");
         assert!(String::from_utf8_lossy(&rejected.stderr)
-            .contains("refusing to use the existing vogworker account"));
+            .contains("refusing to use the existing voffworker account"));
     }
     let refused = WorkerFixture::confirm(
         fixture
@@ -904,7 +904,7 @@ fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() 
     );
     assert!(!refused.status.success(), "{refused:?}");
     assert!(String::from_utf8_lossy(&refused.stderr)
-        .contains("refusing to use the existing vogworker account"));
+        .contains("refusing to use the existing voffworker account"));
     assert!(!members.exists());
     assert_eq!(fixture.ssh_edits(), 0);
 }

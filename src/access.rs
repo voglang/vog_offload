@@ -13,6 +13,8 @@ use std::process::Command;
 const INSTALL_DIR: &str = "/Library/VogOffload";
 const LEDGER: &str = "authorized_keys";
 const ACCESS_LOCK: &str = ".access.lock";
+const OPERATION_LOCK: &str = ".vog-offload.lock";
+const RETIRING: &str = ".vog-offload-retiring";
 const LEDGER_LIMIT: u64 = 1024 * 1024;
 const KEY_LIMIT: u64 = 8192;
 const KEY_TYPE: &str = "ssh-ed25519";
@@ -356,6 +358,67 @@ impl Ledger<'_> {
         }
     }
 
+    fn lock_administration(&self) -> Result<File, String> {
+        self.check_directory()?;
+        let parent = self
+            .directory
+            .parent()
+            .ok_or("missing worker directory parent")?;
+        let path = parent.join(OPERATION_LOCK);
+        let lock = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(io_error)?;
+        let info = lock.metadata().map_err(io_error)?;
+        if !info.is_file()
+            || info.uid() != 0
+            || info.gid() != 0
+            || info.mode() & 0o7777 != 0o600
+            || info.nlink() != 1
+        {
+            return Err(format!(
+                "unsafe worker administration lock {}",
+                path.display()
+            ));
+        }
+        no_acl(&path)?;
+        loop {
+            // This lock is shared with the worker provisioning and uninstall scripts.
+            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => {
+                    return Err(
+                        "another worker administration command holds the worker lock".into(),
+                    );
+                }
+                _ => return Err(io_error(error)),
+            }
+        }
+        self.check_retirement()?;
+        Ok(lock)
+    }
+
+    fn check_retirement(&self) -> Result<(), String> {
+        let parent = self
+            .directory
+            .parent()
+            .ok_or("missing worker directory parent")?;
+        match fs::symlink_metadata(parent.join(RETIRING)) {
+            Ok(_) => {
+                Err("worker uninstall is pending. Run sudo voff worker uninstall to finish".into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error(error)),
+        }
+    }
+
     fn snapshot(&self) -> Result<(String, Metadata), String> {
         let file = self.file(LEDGER, 0o644)?;
         let metadata = file.metadata().map_err(io_error)?;
@@ -619,6 +682,7 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
     }
     let plan = {
         let _lock = ledger.lock()?;
+        ledger.check_retirement()?;
         request.plan(&ledger)?
     };
     println!("{}", plan.description);
@@ -645,6 +709,7 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn apply_plan(ledger: &Ledger<'_>, request: &Request, token: &str) -> Result<(), String> {
+    let _administration = ledger.lock_administration()?;
     let _lock = ledger.lock()?;
     let plan = request.plan(ledger)?;
     if plan.token != token {

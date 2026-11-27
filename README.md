@@ -29,7 +29,8 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 | Run on | Command | Purpose |
 | --- | --- | --- |
 | Worker, as administrator | `sudo voff worker status` | Inspect local jobs across submitters and see where their files use disk space. |
-| Worker, as administrator | `sudo voff worker provision` | Create or verify the local worker account, files and SSH endpoint. |
+| Worker, as administrator | `sudo voff worker provision` | Create or verify the local `voffworker` account, files and SSH endpoint. |
+| Worker, as administrator | `sudo voff worker uninstall` | Review the removal plan, archive worker data and retire the local service account. |
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
 | Submitter | `voff submitter provision` | Create or verify this machine’s submitter name and SSH key pair. |
@@ -72,6 +73,10 @@ An empty or relative value uses the default.
 | Job receipts and resume state | `~/.local/state/vog-offload/<worker>/` | `XDG_STATE_HOME` |
 | Collected artifacts | `~/.local/share/vog-offload/<worker>/` | `XDG_DATA_HOME` |
 | Submitter’s SSH key pair | `~/.ssh/vog-offload/id_ed25519` and `id_ed25519.pub` | Fixed under the user’s home |
+
+Pairing writes the connection files in the worker’s configuration directory.
+Starting a job creates its local receipt directory. Collecting the first
+verified artifact creates its artifact directory.
 
 ## Run the lifecycle smoke
 
@@ -145,7 +150,7 @@ copy on your path.
    worker’s installed copy of nono. The standard sandbox policy is bundled.
    Run `voff worker provision --preview` as your regular user to see the plan.
    If macOS restricts Remote Login to a local access group, the plan shows
-   whether `vogworker` needs membership. Confirming adds the worker to that
+   whether `voffworker` needs membership. Confirming adds the worker to that
    group and verifies the grant. You can rerun provisioning to repair a
    missing membership on an existing worker. A complete installation keeps
    its deployed worker executable during the repair.
@@ -175,6 +180,45 @@ copy on your path.
    worker name with `--worker NAME`. After authorization, run
    `voff status --host NAME` to verify access.
 
+### Uninstall a worker or switch from `vogworker` to `voffworker`
+
+On the worker Mac, use the current CLI to inspect what will be removed:
+
+```sh
+./target/release/voff worker uninstall --preview
+```
+
+When ready, run `sudo ./target/release/voff worker uninstall` and review
+the plan before confirming. The command archives the worker installation,
+job data and authorization records in a private administrator-owned
+directory. It retires the dedicated local account and its SSH access.
+The plan identifies the archive location. A Mac that also submits jobs
+keeps its submitter identity, routes and collected artifacts.
+
+Before retirement, check jobs with `sudo voff worker status` on a current
+worker or `voff status --host NAME` from each paired submitter of a legacy
+worker. Let active jobs finish. Uninstall requires all processes with the
+worker's real or effective UID to exit and all live execution leases to clear.
+If it reports a busy account, use the UID shown in the plan with `pgrep -U UID`
+and `pgrep -u UID`. macOS can run per-user services even when the worker has
+no active jobs. Identify the service or session holding the account open and
+let it exit before rerunning uninstall.
+
+For a worker previously provisioned as `vogworker`, including the
+single-submitter prototype, use the uninstall plan above to archive its
+installation and job data. Then run `sudo ./target/release/voff worker provision`
+to create `voffworker` and authorize the submitter keys for the new installation.
+Pairing now uses SSH account `voffworker`.
+
+If a submitter saved a pairing whose `ssh_config` contains `User vogworker`,
+find it at `~/.config/vog-offload/<worker>/` or
+`$XDG_CONFIG_HOME/vog-offload/<worker>/`. Move only `client.json`,
+`ssh_config`, and `known_hosts` into a new private backup directory. Keep
+the worker directory and its other contents in place, since overlapping XDG
+bases can put receipts and artifacts there too. Once the worker authorizes
+the submitter key, run `voff submitter pair worker`. If you never saved a
+pairing, no backup is needed.
+
 ### Revoke a lost or retired submitter
 
 On one worker, run `sudo voff worker revoke submitter --name mac1`. To
@@ -199,9 +243,6 @@ Keep a backup of the worker’s access records alongside its job state.
 The worker reserves each submitter name for its original key, including
 after revocation, so another key cannot inherit existing job receipts.
 Give a replacement machine with a fresh key a new submitter name.
-For an installation from the single-submitter prototype, finish active
-jobs and follow the installer’s migration diagnostic to archive the
-legacy state before initializing new grants.
 
 ### Qualify FGX self-offload
 

@@ -31,7 +31,7 @@ Without a terminal, the hostname is the default. Use --name to choose a
 different name on first run. Reruns keep the installed name.
 Use --preview to inspect the plan without sudo. To apply, run
 sudo voff worker provision. You will review the plan and confirm before
-any changes are made. If vogworker needs membership in the existing macOS
+any changes are made. If voffworker needs membership in the existing macOS
 Remote Login group, the plan includes that repair.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
@@ -72,8 +72,10 @@ fi
 
 platform=$(uname -s)
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
-account=vogworker
+account=voffworker
 install_dir=/Library/VogOffload
+operation_lock=${install_dir%/*}/.vog-offload.lock
+retiring=${install_dir%/*}/.vog-offload-retiring
 worker_config=$install_dir/worker.json
 data_dir=/private/var/db/vog-offload
 home=$data_dir/home
@@ -227,7 +229,7 @@ legacy_worker_config() {
 }
 
 fail_legacy_installation() {
-    fail "legacy single-submitter installation detected; finish running jobs and remove the old authorized_keys before archiving $sshd_rule and installed files in $install_dir. Keep $identity and archive $state outside the active data directory so reprovisioning starts with empty state"
+    fail 'legacy single-submitter installation detected. Run voff worker uninstall --preview to review retirement before provisioning again'
 }
 
 legacy_installation() {
@@ -252,6 +254,9 @@ choose_worker_name() {
     if [ "$platform" = Darwin ] && exists "$worker_config"; then
         file_permissions "$worker_config" 644
         if legacy_worker_config; then fail_legacy_installation; fi
+        if grep -Fqx '  "account": "vogworker",' "$worker_config"; then
+            fail 'existing worker uses the vogworker account. Run voff worker uninstall --preview to review retirement before provisioning again'
+        fi
         # Use the candidate only after validating the entire installer-generated file.
         saved_name=$(sed -n 's/^  "worker": "\(.*\)",$/\1/p' "$worker_config") ||
             fail "cannot read the worker name at $worker_config"
@@ -564,10 +569,17 @@ preflight() {
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
 
-if [ "$platform" = Darwin ] && exists "$install_dir"; then
+check_retirement() {
+    if exists "$retiring"; then
+        fail 'worker uninstall is pending. Run sudo voff worker uninstall to finish before provisioning again'
+    fi
+}
+
+if [ "$platform" = Darwin ]; then
     root_path / directory
     root_path /Library directory
     directory_status "$install_dir"
+    check_retirement
 fi
 choose_worker_name
 find_nono
@@ -634,6 +646,11 @@ ensure_directory() {
     fi
 }
 
+if exists "$operation_lock"; then file_permissions "$operation_lock" 600; fi
+exec 8>>"$operation_lock"
+file_permissions "$operation_lock" 600
+lockf -s -t 0 8 || fail 'another worker administration command holds the worker lock'
+check_retirement
 ensure_directory "$install_dir"
 directory_status "$install_dir"
 lock=$install_dir/.provision.lock

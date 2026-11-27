@@ -22,6 +22,7 @@ On the submitter
 On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
   sudo voff worker status
+  sudo voff worker uninstall [--preview]
   voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
   voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 
@@ -51,6 +52,7 @@ const WORKER_USAGE: &str = "\
 Run on the worker as administrator.
   voff worker provision --help
   voff worker status --help
+  voff worker uninstall --help
   voff worker authorize submitter --help
   voff worker revoke submitter --help
 
@@ -69,7 +71,7 @@ fn worker_account_ids() -> Result<Option<(libc::uid_t, libc::gid_t)>, String> {
     // The account record, backing buffer, and result pointer remain valid for the call.
     let lookup = unsafe {
         libc::getpwnam_r(
-            c"vogworker".as_ptr(),
+            c"voffworker".as_ptr(),
             account.as_mut_ptr(),
             buffer.as_mut_ptr(),
             buffer.len(),
@@ -78,7 +80,7 @@ fn worker_account_ids() -> Result<Option<(libc::uid_t, libc::gid_t)>, String> {
     };
     if lookup != 0 {
         return Err(format!(
-            "look up the vogworker account: {}",
+            "look up the voffworker account: {}",
             io::Error::from_raw_os_error(lookup)
         ));
     }
@@ -88,7 +90,7 @@ fn worker_account_ids() -> Result<Option<(libc::uid_t, libc::gid_t)>, String> {
     // POSIX reports a found record by returning a pointer to the initialized account.
     let account = unsafe { account.assume_init() };
     if account.pw_uid == 0 || account.pw_gid == 0 {
-        return Err("vogworker must have a non-root user and group ID".into());
+        return Err("voffworker must have a non-root user and group ID".into());
     }
     Ok(Some((account.pw_uid, account.pw_gid)))
 }
@@ -99,7 +101,7 @@ fn local_worker_status() -> Result<(), String> {
     let account = worker_account_ids()?;
     if effective_uid == 0 {
         let (uid, gid) = account
-            .ok_or("vogworker account is missing. Run sudo voff worker provision on this host.")?;
+            .ok_or("voffworker account is missing. Run sudo voff worker provision on this host.")?;
         // The process is privileged here and gid is a valid one-element array.
         // On success, setgid and setuid also drop the original saved IDs.
         if unsafe { libc::setgroups(1, &gid) } != 0
@@ -107,7 +109,7 @@ fn local_worker_status() -> Result<(), String> {
             || unsafe { libc::setuid(uid) } != 0
         {
             return Err(format!(
-                "switch to the vogworker account: {}",
+                "switch to the voffworker account: {}",
                 io::Error::last_os_error()
             ));
         }
@@ -118,7 +120,7 @@ fn local_worker_status() -> Result<(), String> {
                 || libc::getgid() != gid
                 || libc::getegid() != gid
         } {
-            return Err("could not confirm the vogworker credentials".into());
+            return Err("could not confirm the voffworker credentials".into());
         }
     } else if !account.is_some_and(|(uid, _)| uid == effective_uid) {
         return Err("run sudo voff worker status on the worker host".into());
@@ -258,6 +260,9 @@ fn dispatch(args: Vec<OsString>, program: &str) -> Result<(), String> {
     match args.as_slice() {
         [role, action, opts @ ..] if role == "worker" && action == "provision" => {
             return provision::worker(opts);
+        }
+        [role, action, opts @ ..] if role == "worker" && action == "uninstall" => {
+            return provision::uninstall_worker(opts);
         }
         [role, action, opts @ ..] if role == "submitter" && action == "provision" => {
             return provision::submitter(opts, false);

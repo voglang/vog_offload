@@ -38,7 +38,9 @@ administrator controls access to host paths, toolchains and credentials.
 SSH keys and provider tokens stay with SSH and the credential broker.
 Submitters use the XDG configuration base for route settings, the state
 base for job history and resume records, and the data base for collected
-artifacts. The submitter SSH key pair lives under `~/.ssh/vog-offload/`.
+artifacts. Pairing records these locations. The client creates the state
+directory when it needs a receipt and the data directory on collection.
+The submitter SSH key pair lives under `~/.ssh/vog-offload/`.
 Before the 0.2.x line, layout changes may require provisioning a fresh
 identity and routes. A deployment may manage its configuration in a separate
 private repository. A checkout must work in tests with temporary fixtures.
@@ -248,7 +250,7 @@ when the harness exercises its delivery integration.
 
 ## Provisioning, pairing and authorization
 
-Provision the account once per execution host. Submitter-only machines
+Provision the dedicated `voffworker` account once per execution host. Submitter-only machines
 need only the client. The provisioning preview identifies the account, its
 permissions and any administrator action required. On rerun, verify the
 existing account before using it. When macOS has a local Remote Login
@@ -256,6 +258,11 @@ access group, show a missing service-account membership in the plan.
 On confirmation, validate the restricted SSH endpoint and its authorization
 files, add the service account to the existing group, and verify membership.
 System-wide Remote Login remains a separate host administrator setting.
+
+Worker uninstall retires the service account and its managed SSH access.
+Show the scope and archive destination before confirmation. Preserve job
+evidence and authorization records in an administrator-owned archive.
+Submitter data belongs to the submitting user even on a self-offload host.
 
 The isolation smoke checks the identity
 of the running controller and verifies that it cannot read a synthetic

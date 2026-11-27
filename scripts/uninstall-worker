@@ -1,0 +1,655 @@
+#!/bin/bash
+# Embedded by the CLI.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 077
+
+fail() {
+    printf 'worker uninstall: %s\n' "$*" >&2
+    exit 1
+}
+
+if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
+    cat <<'HELP'
+Usage: voff worker uninstall [--preview]
+
+Inspect or retire the worker provisioned on this Mac. Apply with sudo after
+reviewing and confirming the plan. Worker job files and authorizations are
+archived outside the active installation.
+HELP
+    exit 0
+fi
+
+preview=no
+if [ "$#" -eq 1 ] && [ "$1" = --preview ]; then
+    preview=yes
+elif [ "$#" -ne 0 ]; then
+    fail 'usage: voff worker uninstall [--preview]'
+fi
+[ "$(uname -s)" = Darwin ] || fail 'worker uninstall requires macOS'
+if [ "$preview" = no ] && [ "$EUID" -ne 0 ]; then
+    fail 'apply requires administrator privileges. Rerun sudo voff worker uninstall to review and confirm'
+fi
+
+install=/Library/VogOffload
+data=/private/var/db/vog-offload
+ssh_dir=/private/etc/ssh/sshd_config.d
+install_parent=${install%/*}
+data_parent=${data%/*}
+ssh_parent=${ssh_dir%/*}
+archive_root=$data_parent/vog-offload-archive
+pending=$install_parent/.vog-offload-retiring
+operation_lock=$install_parent/.vog-offload.lock
+rule=$ssh_dir/000-vog-offload.conf
+entry=$install/ssh-entry
+keys=$install/authorized_keys
+access_lock=$install/.access.lock
+provision_lock=$install/.provision.lock
+ssh_group=com.apple.access_ssh
+home=$data/home
+state=$data/state
+name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
+guid_pattern='^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'
+
+exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+no_acl() {
+    local listing
+    listing=$(ls -lde "$1") || fail "cannot inspect permissions at $1"
+    [[ "$listing" != *$'\n'* ]] || fail "unexpected ACL at $1"
+}
+
+root_path() {
+    local path=$1 kind=$2 expected_mode=${3-} metadata owner group mode links
+    [ ! -L "$path" ] || fail "symbolic link at $path"
+    case "$kind" in
+        directory) [ -d "$path" ] || fail "expected directory at $path" ;;
+        file) [ -f "$path" ] || fail "expected regular file at $path" ;;
+    esac
+    metadata=$(stat -f '%u %g %Lp %l' "$path") || fail "cannot inspect $path"
+    read -r owner group mode links <<<"$metadata"
+    [ "$owner" = 0 ] && (( (8#$mode & 022) == 0 )) ||
+        fail "expected root ownership and no shared writes at $path"
+    if [ -n "$expected_mode" ]; then
+        [ "$group" = 0 ] && [ "$mode" = "$expected_mode" ] ||
+            fail "unexpected permissions at $path"
+    fi
+    [ "$kind" = directory ] || [ "$links" = 1 ] || fail "unexpected hard link at $path"
+    no_acl "$path"
+}
+
+root_parents() {
+    local path=$1
+    while [ "$path" != / ]; do
+        root_path "$path" directory
+        path=${path%/*}
+        path=${path:-/}
+    done
+    root_path / directory
+}
+
+directory_record() {
+    local node=$1 record=$2 response
+    if response=$(dscl "$node" -read "$record" 2>&1); then
+        printf '%s\n' "$response"
+    elif [[ "$response" != *eDSRecordNotFound* ]]; then
+        fail "cannot inspect Open Directory record $record on $node"
+    fi
+}
+
+attribute() {
+    printf '%s\n' "$1" | awk -v name="$2:" '$1 == name {sub(/^[^ ]+ /, ""); print}'
+}
+
+validate_identity() {
+    [[ "$uid" =~ ^6[0-9][0-9]$ && "$user_guid" =~ $guid_pattern &&
+        "$group_guid" =~ $guid_pattern && "$user_guid" != "$group_guid" ]] ||
+        fail 'invalid worker UID or GUID in the worker identity record'
+}
+
+read_identity() {
+    local record extra
+    root_path "$1" file 644
+    record=$(cat "$1") || fail "cannot read $1"
+    [[ "$record" != *$'\n'* ]] || fail "invalid worker identity at $1"
+    read -r uid user_guid group_guid extra <<<"$record"
+    [ -z "$extra" ] || fail "invalid worker identity at $1"
+    validate_identity
+}
+
+render_config() {
+    printf '{\n  "state_dir": "%s",\n  "worker": "%s",\n  "account": "%s",\n' \
+        "$state" "$worker" "$account"
+    if [ -n "$submitter" ]; then
+        printf '  "submitter": "%s",\n' "$submitter"
+    fi
+    printf '  "launcher": "%s/launch-lifecycle"\n}\n' "$install"
+}
+
+read_config() {
+    local path=$1
+    root_path "$path" file 644
+    worker=$(sed -n 's/^  "worker": "\(.*\)",$/\1/p' "$path")
+    account=$(sed -n 's/^  "account": "\(.*\)",$/\1/p' "$path")
+    submitter=$(sed -n 's/^  "submitter": "\(.*\)",$/\1/p' "$path")
+    [[ "$worker" =~ $name_pattern ]] || fail "invalid worker name at $path"
+    [[ "$account" = vogworker || "$account" = voffworker ]] ||
+        fail "unrecognized worker account at $path"
+    [[ -z "$submitter" || ( "$account" = vogworker && "$submitter" =~ $name_pattern ) ]] ||
+        fail "invalid legacy submitter at $path"
+    render_config | cmp -s - "$path" || fail "unrecognized worker configuration at $path"
+}
+
+render_entry() {
+    printf '%s\n' '#!/bin/sh' 'set -eu'
+    if [ -n "$submitter" ]; then
+        printf '%s\n' '[ "${SSH_ORIGINAL_COMMAND-}" = vog-offload-worker ] || exit 126'
+    else
+        printf '%s\n' 'case "${SSH_ORIGINAL_COMMAND-}" in vog-offload-worker) ;; *) exit 126 ;; esac'
+    fi
+    printf 'exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=%s \\\n' "$home"
+    if [ -z "$submitter" ]; then
+        printf '%s\n' '    SSH_USER_AUTH="${SSH_USER_AUTH-}" \'
+    fi
+    printf '    %s/vog-offload worker %s/worker.json\n' "$install" "$install"
+}
+
+render_rule() {
+    cat <<RULE
+# Managed by vog-offload worker provisioning.
+Match User $account
+    AuthorizedKeysFile $keys
+    AuthorizedKeysCommand none
+    TrustedUserCAKeys none
+    AuthenticationMethods publickey
+    PubkeyAuthentication yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    HostbasedAuthentication no
+    GSSAPIAuthentication no
+RULE
+    if [ -z "$submitter" ]; then
+        cat <<'RULE'
+    ExposeAuthInfo yes
+    # sshd overwrites these defaults with authenticated session values.
+    SetEnv SSH_USER_AUTH= SSH_ORIGINAL_COMMAND= ENV= BASH_ENV=
+RULE
+    fi
+    cat <<RULE
+    ForceCommand $entry
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+    PermitTunnel no
+Match all
+RULE
+}
+
+check_account() {
+    local node users groups password user_ids group_ids primary_groups
+    user_present=no group_present=no
+    for node in /Search /Local/Default; do
+        users=$(directory_record "$node" "/Users/$account") || exit 1
+        groups=$(directory_record "$node" "/Groups/$account") || exit 1
+        if [ -n "$groups" ]; then
+            [ "$(attribute "$groups" AppleMetaNodeLocation)" = /Local/Default ] &&
+                [ "$(attribute "$groups" RecordName)" = "$account" ] &&
+                [ "$(attribute "$groups" GeneratedUID)" = "$group_guid" ] &&
+                [ "$(attribute "$groups" PrimaryGroupID)" = "$uid" ] ||
+                fail "existing $account group does not match the saved identity"
+            local member member_guid
+            member=$(attribute "$groups" GroupMembership)
+            member_guid=$(attribute "$groups" GroupMembers)
+            [[ -z "$member" || "$member" = "$account" ]] &&
+                [[ -z "$member_guid" || "$member_guid" = "$user_guid" ]] &&
+                [ -z "$(attribute "$groups" NestedGroups)" ] ||
+                fail "the $account group has other members"
+        fi
+        if [ -n "$users" ]; then
+            password=$(attribute "$users" Password)
+            [ "$(attribute "$users" AppleMetaNodeLocation)" = /Local/Default ] &&
+                [ "$(attribute "$users" RecordName)" = "$account" ] &&
+                [ "$(attribute "$users" GeneratedUID)" = "$user_guid" ] &&
+                [ "$(attribute "$users" UniqueID)" = "$uid" ] &&
+                [ "$(attribute "$users" PrimaryGroupID)" = "$uid" ] &&
+                [ "$(attribute "$users" NFSHomeDirectory)" = "$home" ] &&
+                [ "$(attribute "$users" UserShell)" = /bin/sh ] &&
+                [[ -z "$password" || "$password" = '*' ||
+                    ( "$EUID" -ne 0 && "$password" = '********' ) ]] &&
+                ! grep -Eq '^(dsAttrTypeNative:)?(AuthenticationAuthority|ShadowHashData):' <<<"$users" ||
+                fail "existing $account user does not match the saved identity"
+        fi
+        if [ "$node" = /Search ]; then
+            [ -z "$users" ] || user_present=yes
+            [ -z "$groups" ] || group_present=yes
+        else
+            [[ ( -z "$users" && "$user_present" = no ) || ( -n "$users" && "$user_present" = yes ) ]] &&
+                [[ ( -z "$groups" && "$group_present" = no ) || ( -n "$groups" && "$group_present" = yes ) ]] ||
+                fail "effective and local records differ for $account"
+        fi
+    done
+    if [ "$user_present" = yes ]; then
+        [ "$group_present" = yes ] || fail "missing matching local group for $account"
+        local admin
+        admin=$(dsmemberutil checkmembership -U "$account" -G admin) ||
+            fail "cannot establish admin group membership for $account"
+        [ "$admin" = 'user is not a member of the group' ] ||
+            fail "the $account account must be unprivileged"
+    fi
+    user_ids=$(dscl /Search -list /Users UniqueID) || fail 'cannot list existing user IDs'
+    group_ids=$(dscl /Search -list /Groups PrimaryGroupID) || fail 'cannot list existing group IDs'
+    primary_groups=$(dscl /Search -list /Users PrimaryGroupID) || fail 'cannot list user primary groups'
+    if printf '%s\n%s\n%s\n' "$user_ids" "$group_ids" "$primary_groups" |
+        awk -v id="$uid" -v expected="$account" '
+            $NF == id && ($1 != expected || NF != 2) {conflict = 1}
+            END {exit !conflict}
+        '; then
+        fail "worker ID $uid is also used by another account or group"
+    fi
+}
+
+has_value() {
+    printf '%s\n' "$1" | awk -v value="$2" '
+        {for (i = 1; i <= NF; i++) if ($i == value) found = 1} END {exit !found}
+    '
+}
+
+check_remote_login() {
+    local local_record effective
+    remote_guid= member_name=no member_guid=no
+    local_record=$(directory_record /Local/Default "/Groups/$ssh_group") || exit 1
+    effective=$(directory_record /Search "/Groups/$ssh_group") || exit 1
+    if [ -z "$local_record" ]; then
+        [ "$(attribute "$effective" AppleMetaNodeLocation)" != /Local/Default ] ||
+            fail 'local Remote Login group cannot be verified'
+        return
+    fi
+    remote_guid=$(attribute "$local_record" GeneratedUID)
+    [[ "$remote_guid" =~ $guid_pattern ]] &&
+        [ "$(attribute "$local_record" RecordName)" = "$ssh_group" ] &&
+        [ "$(attribute "$local_record" AppleMetaNodeLocation)" = /Local/Default ] &&
+        [ "$(attribute "$effective" RecordName)" = "$ssh_group" ] &&
+        [ "$(attribute "$effective" GeneratedUID)" = "$remote_guid" ] &&
+        [ "$(attribute "$effective" AppleMetaNodeLocation)" = /Local/Default ] ||
+        fail 'the effective Remote Login group does not match its local record'
+    if has_value "$(attribute "$local_record" GroupMembership)" "$account"; then member_name=yes; fi
+    if has_value "$(attribute "$local_record" GroupMembers)" "$user_guid"; then member_guid=yes; fi
+}
+
+check_install_contents() {
+    local path
+    if ! exists "$install"; then return; fi
+    root_path "$install" directory 755
+    for path in "$install"/* "$install"/.[!.]* "$install"/..?*; do
+        exists "$path" || continue
+        case "${path##*/}" in
+            account-identity|worker.json|authorized_keys|lifecycle-profile.json) root_path "$path" file 644 ;;
+            vog-offload|nono|lifecycle-nono|launch-lifecycle|ssh-entry) root_path "$path" file 755 ;;
+            .access.lock|.access-initializing|.provision.lock) root_path "$path" file 600 ;;
+            *) fail "unexpected content at $path; review the existing installation" ;;
+        esac
+    done
+}
+
+check_data() {
+    local path
+    if ! exists "$data"; then return; fi
+    root_path "$data" directory 755
+    for path in "$data"/* "$data"/.[!.]* "$data"/..?*; do
+        exists "$path" || continue
+        case "$path" in
+            "$home")
+                root_path "$home" directory 755
+                [ -z "$(ls -A "$home")" ] || fail "unexpected content at $home"
+                ;;
+            "$state")
+                [ ! -L "$state" ] && [ -d "$state" ] || fail "expected worker directory at $state"
+                no_acl "$state"
+                case "$(stat -f '%u %g %Lp' "$state")" in
+                    "$uid $uid 700") ;;
+                    '0 0 700')
+                        if [ "$EUID" -eq 0 ]; then
+                            [ -z "$(ls -A "$state")" ] || fail "unexpected content at $state"
+                        fi
+                        ;;
+                    *) fail "unexpected ownership or permissions at $state" ;;
+                esac
+                ;;
+            *) fail "unexpected content at $path; review the existing worker data directory" ;;
+        esac
+    done
+}
+
+check_move() {
+    local source=$1 destination=$2 kind=$3 mode=$4
+    if exists "$source"; then
+        ! exists "$destination" || fail "both active and archived paths exist for $source"
+        check_archive_device "$source"
+    elif [ "$resuming" = yes ] && exists "$destination"; then
+        root_path "$destination" "$kind" "$mode"
+    fi
+}
+
+check_archive_device() {
+    local path=$1 device
+    device=$(stat -f %d "$path") || fail "cannot inspect the filesystem at $path"
+    [ "$device" = "$archive_device" ] ||
+        fail "cannot atomically archive $path on a different filesystem"
+}
+
+inspect() {
+    local saved_account saved_uid saved_user_guid saved_group_guid saved_worker extra record
+    absent=no resuming=no
+    root_parents "$install_parent"
+    root_parents "$data_parent"
+    root_parents "$ssh_parent"
+    archive_device=$(stat -f %d "$data_parent") || fail "cannot inspect the filesystem at $data_parent"
+    if exists "$ssh_dir"; then root_path "$ssh_dir" directory; fi
+    if exists "$operation_lock"; then root_path "$operation_lock" file 600; fi
+    if exists "$archive_root"; then
+        root_path "$archive_root" directory 700
+        check_archive_device "$archive_root"
+    fi
+    if exists "$pending"; then
+        root_path "$pending" file 644
+        record=$(cat "$pending") || fail "cannot read $pending"
+        [[ "$record" != *$'\n'* ]] || fail "invalid uninstall record at $pending"
+        read -r saved_account uid user_guid group_guid saved_worker extra <<<"$record"
+        [[ ( "$saved_account" = voffworker || "$saved_account" = vogworker ) &&
+            "$saved_worker" =~ $name_pattern && -z "$extra" ]] || fail "invalid uninstall record at $pending"
+        validate_identity
+        resuming=yes
+        if [ "$EUID" -ne 0 ]; then
+            fail "uninstall is pending for $saved_worker. Run sudo voff worker uninstall --preview to inspect the private archive"
+        fi
+        saved_uid=$uid saved_user_guid=$user_guid saved_group_guid=$group_guid
+    elif ! exists "$install" && ! exists "$data" && ! exists "$rule"; then
+        absent=yes
+        return
+    fi
+
+    check_install_contents
+    local source=$install
+    if [ "$resuming" = yes ] && ! exists "$install"; then
+        root_path "$archive_root/$user_guid" directory 700
+        source=$archive_root/$user_guid/install
+        root_path "$source" directory 755
+    fi
+    read_identity "$source/account-identity"
+    read_config "$source/worker.json"
+    if [ "$resuming" = yes ]; then
+        [ "$account $uid $user_guid $group_guid $worker" = \
+            "$saved_account $saved_uid $saved_user_guid $saved_group_guid $saved_worker" ] ||
+            fail "worker identity has changed since uninstall began"
+    fi
+
+    archive=$archive_root/$user_guid
+    if [ "$resuming" = yes ]; then
+        root_path "$archive" directory 700
+        check_archive_device "$archive"
+    elif [ "$EUID" -eq 0 ] && exists "$archive"; then
+        root_path "$archive" directory 700
+        check_archive_device "$archive"
+        [ -z "$(ls -A "$archive")" ] || fail "archive already contains files at $archive"
+    fi
+    check_account
+    check_remote_login
+    check_data
+    if exists "$entry"; then
+        render_entry | cmp -s - "$entry" || fail "unrecognized forced command at $entry"
+    fi
+    if exists "$rule"; then
+        root_path "$rule" file 644
+        render_rule | cmp -s - "$rule" || fail "unrecognized managed SSH rule at $rule"
+    fi
+    check_move "$entry" "$archive/ssh-entry" file 755
+    check_move "$keys" "$archive/authorized_keys" file 644
+    check_move "$data" "$archive/data" directory 755
+    check_move "$rule" "$archive/000-vog-offload.conf" file 644
+    check_move "$install" "$archive/install" directory 755
+}
+
+# Running jobs hold a BSD flock. An orphaned "running" receipt without a
+# process or a live lease is uncertain and is preserved with the other records.
+activity() {
+    local flag status processes control job lease
+    if [ "$user_present" = yes ]; then
+        for flag in -u -U; do
+            if processes=$(pgrep -l "$flag" "$uid"); then
+                printf 'processes are active for %s (UID %s):\n' "$account" "$uid"
+                printf '%s\n' "$processes" | sed 's/[^[:print:]]/?/g'
+                return
+            else
+                status=$?
+                [ "$status" -eq 1 ] || fail "cannot check processes for $account"
+            fi
+        done
+    fi
+    if [ "$EUID" -ne 0 ]; then
+        printf '%s\n' 'job leases require administrator privileges to inspect'
+        return
+    fi
+    control=$state/control
+    if ! exists "$control"; then return; fi
+    [ ! -L "$control" ] && [ -d "$control" ] &&
+        [ "$(stat -f '%u %g %Lp' "$control")" = "$uid $uid 700" ] ||
+        fail "unexpected job control directory at $control"
+    for job in "$control"/*; do
+        [[ "${job##*/}" =~ ^[a-f0-9]{32}$ ]] || continue
+        [ ! -L "$job" ] && [ -d "$job" ] &&
+            [ "$(stat -f '%u %g %Lp' "$job")" = "$uid $uid 700" ] ||
+            fail "unexpected job directory at $job"
+        lease=$job/lease.lock
+        exists "$lease" || continue
+        [ ! -L "$lease" ] && [ -f "$lease" ] &&
+            [ "$(stat -f '%u %g %Lp %l' "$lease")" = "$uid $uid 600 1" ] ||
+            fail "unexpected job lease at $lease"
+        if lockf -s -t 0 7 7<"$lease"; then
+            continue
+        else
+            status=$?
+            if [ "$status" -eq 75 ]; then
+                printf 'job %s holds an execution lease\n' "${job##*/}"
+                return
+            fi
+            fail "cannot check job lease at $lease"
+        fi
+    done
+}
+
+refuse_busy() {
+    printf '%s\n' "$busy" >&2
+    if [ "$1" = quiesced ]; then
+        printf '%s\n' 'The worker endpoint is disabled.' >&2
+    fi
+    fail 'review worker job status and wait for the worker to be idle. If only macOS per-user services remain, reboot at a convenient time and rerun uninstall before a new worker login'
+}
+
+print_plan() {
+    printf 'Worker uninstall plan\n  Worker %s using %s (UID %s)\n' "$worker" "$account" "$uid"
+    if [ "$resuming" = yes ]; then
+        printf '  Resume the pending uninstall recorded at %s\n' "$pending"
+    fi
+    printf '  Preserve managed files under the root-private archive %s\n' "$archive"
+    if exists "$entry"; then
+        printf '  Disable the forced command by moving %s to %s/ssh-entry\n' "$entry" "$archive"
+    fi
+    if exists "$keys"; then
+        printf '  Disable worker key authentication by moving %s to %s/authorized_keys\n' "$keys" "$archive"
+    fi
+    if [ "$member_name" = yes ] || [ "$member_guid" = yes ]; then
+        printf '  Remove the worker membership from the local Remote Login access list (%s)\n' "$ssh_group"
+    fi
+    if exists "$data"; then
+        printf '  Preserve job records and workspaces by moving %s to %s/data\n' "$data" "$archive"
+    fi
+    if [ "$user_present" = yes ]; then
+        printf '  Delete the matching local user %s (%s)\n' "$account" "$user_guid"
+    fi
+    if [ "$group_present" = yes ]; then
+        printf '  Delete the matching local group %s (%s)\n' "$account" "$group_guid"
+    fi
+    if exists "$rule"; then
+        printf '  Move the managed SSH rule %s to %s/000-vog-offload.conf\n' "$rule" "$archive"
+    fi
+    if exists "$install"; then
+        printf '  Move the remaining worker installation %s to %s/install\n' "$install" "$archive"
+    fi
+    printf '  Leave the host-wide Remote Login setting as configured\n'
+}
+
+plan_fingerprint() {
+    local path
+    printf '%s\n' "$worker" "$account" "$uid" "$user_guid" "$group_guid" \
+        "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$resuming"
+    for path in "$entry" "$keys" "$data" "$rule" "$install"; do
+        if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
+    done
+    if exists "$keys"; then shasum -a 256 "$keys"; fi
+}
+
+inspect
+if [ "$absent" = yes ]; then
+    printf '%s\n' 'No managed worker installation found.'
+    exit 0
+fi
+print_plan
+busy=$(activity) || exit 1
+if [ "$preview" = yes ]; then
+    if [ -n "$busy" ]; then printf '  Activity check: %s\n' "$busy"; fi
+    printf '%s\n' 'Preview only. No changes applied.'
+    exit 0
+fi
+[ -z "$busy" ] || refuse_busy active
+planned=$(plan_fingerprint) || fail 'cannot record the reviewed plan'
+printf 'Apply this plan? [y/N] '
+if ! IFS= read -r answer || [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
+    printf '\n%s\n' 'No changes applied.'
+    exit 0
+fi
+
+# The persistent host lock survives the final installation rename. Lock the
+# provisioning PID marker and authorization ledger too for older binaries.
+exec 8>>"$operation_lock"
+root_path "$operation_lock" file 600
+lockf -s -t 0 8 || fail 'another worker administration command holds the worker lock'
+legacy_locked=no
+journal_stage=
+legacy_stage=
+cleanup() {
+    local lock
+    if [ "$legacy_locked" = yes ]; then
+        for lock in "$provision_lock" "$archive/install/.provision.lock"; do
+            if [ -f "$lock" ] && [ "$(cat "$lock")" = "$$" ]; then rm -f "$lock"; fi
+        done
+    fi
+    if [ -n "$journal_stage" ]; then rm -f "$journal_stage"; fi
+    if [ -n "$legacy_stage" ]; then rm -f "$legacy_stage"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if exists "$install"; then
+    root_path "$install" directory 755
+    if exists "$provision_lock"; then root_path "$provision_lock" file 600; fi
+    if [ "$resuming" = yes ] && [ -f "$provision_lock" ] &&
+        [ "$(cat "$provision_lock")" = 1 ]; then
+        : # A pending retirement holds the old provisioning lock across retries.
+    else
+        shlock -f "$provision_lock" -p "$$" ||
+            fail 'another provisioning process holds the worker lock'
+        legacy_locked=yes
+    fi
+    if exists "$access_lock"; then
+        root_path "$access_lock" file 600
+        exec 9<"$access_lock"
+        lockf -s -t 0 9 ||
+            fail 'another authorization or revocation command holds the worker access lock'
+    fi
+fi
+inspect
+current=$(plan_fingerprint) || fail 'cannot recheck the reviewed plan'
+[ "$absent" = no ] && [ "$current" = "$planned" ] ||
+    fail 'the worker changed after preview. Review a new plan'
+busy=$(activity) || exit 1
+[ -z "$busy" ] || refuse_busy active
+
+if [ "$resuming" = no ]; then
+    if ! exists "$archive_root"; then mkdir -m 700 "$archive_root"; fi
+    root_path "$archive_root" directory 700
+    check_archive_device "$archive_root"
+    if ! exists "$archive"; then mkdir -m 700 "$archive"; fi
+    root_path "$archive" directory 700
+    check_archive_device "$archive"
+    journal_stage=$(mktemp "$install_parent/.vog-offload-retiring.XXXXXXXX")
+    printf '%s %s %s %s %s\n' "$account" "$uid" "$user_guid" "$group_guid" "$worker" >"$journal_stage"
+    chmod 644 "$journal_stage"
+    mv -n "$journal_stage" "$pending"
+    ! exists "$journal_stage" || fail "cannot publish the uninstall record at $pending"
+    journal_stage=
+fi
+
+# Older provisioners ignore the host retirement record. Keep their PID
+# lock held by launchd until the installation leaves its active location.
+if [ "$legacy_locked" = yes ]; then
+    legacy_stage=$(mktemp "$archive/provision-guard.XXXXXXXX")
+    printf '%s\n' 1 >"$legacy_stage"
+    mv -f "$legacy_stage" "$provision_lock"
+    legacy_stage=
+    legacy_locked=no
+fi
+
+archive_move() {
+    local source=$1 destination=$2
+    if ! exists "$source"; then return; fi
+    ! exists "$destination" || fail "archive destination already exists at $destination"
+    check_archive_device "$source"
+    check_archive_device "$archive"
+    mv -n "$source" "$destination" || fail "cannot move $source to $destination"
+    ! exists "$source" || fail "could not move $source to $destination"
+}
+
+archive_move "$entry" "$archive/ssh-entry"
+archive_move "$keys" "$archive/authorized_keys"
+busy=$(activity) || exit 1
+[ -z "$busy" ] || refuse_busy quiesced
+
+# Keep the account-only Match rule in force until the account is gone.
+# Delete only the worker's values, retaining the access group and all peers.
+planned_remote_guid=$remote_guid
+check_account
+check_remote_login
+[ "$remote_guid" = "$planned_remote_guid" ] || fail 'the Remote Login access group changed'
+if [ "$member_name" = yes ]; then
+    dscl /Local/Default -delete "/Groups/$ssh_group" GroupMembership "$account" ||
+        fail "cannot remove $account from the Remote Login group"
+fi
+if [ "$member_guid" = yes ]; then
+    dscl /Local/Default -delete "/Groups/$ssh_group" GroupMembers "$user_guid" ||
+        fail "cannot remove the worker GUID from the Remote Login group"
+fi
+check_remote_login
+[ "$remote_guid" = "$planned_remote_guid" ] && [ "$member_name" = no ] && [ "$member_guid" = no ] ||
+    fail 'could not verify removal of the worker Remote Login membership'
+
+busy=$(activity) || exit 1
+[ -z "$busy" ] || refuse_busy quiesced
+archive_move "$data" "$archive/data"
+if [ "$user_present" = yes ]; then
+    dscl /Local/Default -delete "/Users/$account" || fail "cannot delete local user $account"
+    check_account
+    [ "$user_present" = no ] || fail "could not verify deletion of local user $account"
+fi
+if [ "$group_present" = yes ]; then
+    dscl /Local/Default -delete "/Groups/$account" || fail "cannot delete local group $account"
+    check_account
+    [ "$group_present" = no ] || fail "could not verify deletion of local group $account"
+fi
+archive_move "$rule" "$archive/000-vog-offload.conf"
+archive_move "$install" "$archive/install"
+rm -f "$archive/install/.provision.lock" || fail 'cannot clear the archived provisioning lock'
+rm -f "$pending" || fail "cannot clear the completed uninstall record at $pending"
+printf 'Worker %s uninstalled. Archived files are at %s\n' "$worker" "$archive"
