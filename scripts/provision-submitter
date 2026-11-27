@@ -5,15 +5,18 @@ umask 077
 
 usage() {
     cat <<'EOF'
-Usage: voff provision submitter [--worker NAME] [--address HOST] [--host-key FILE]
-       [--submitter NAME] [--preview]
+Usage: voff provision submitter [--name NAME] [--worker NAME] [--address HOST]
+       [--host-key FILE] [--preview]
 
 Run as the regular submitter. Setup needs a worker name and address.
-In a terminal, it asks for any required inputs you omit. Supply all
-required inputs when running without a terminal.
+In a terminal, setup asks for the submitter name first unless you pass
+--name. Press Return to use the short local hostname for a new setup.
+Without a terminal, the hostname is the default. If setup already has a
+saved name for the selected worker, leaving the name unspecified keeps it.
+Supply the worker name and address as flags when running without a terminal.
 For a remote worker, provide its independently verified Ed25519 host public
 key file. For localhost, 127.0.0.1 or ::1, the default key comes from the local
-OpenSSH server. The submitter name defaults to your login.
+OpenSSH server.
 Use --preview to inspect the plan. Application requires confirmation.
 EOF
 }
@@ -46,10 +49,16 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --preview) preview=true; shift ;;
-        --worker|--submitter)
+        --worker)
             check_name "$1" "${2-}"
-            if [[ "$1" == --worker ]]; then worker=$2; else submitter=$2; fi
+            worker=$2
             shift 2 ;;
+        --name)
+            [[ -z "$submitter" ]] || fail 'repeated --name'
+            check_name "$1" "${2-}"
+            submitter=$2
+            shift 2 ;;
+        --submitter) fail 'use --name NAME for the submitter name' ;;
         --address|--host-key)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail "$1 needs a value"
             if [[ "$1" == --address ]]; then address=$2; else host_key=$2; fi
@@ -58,6 +67,28 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+platform=$(uname -s)
+machine_name=''
+if [[ -z "$submitter" ]]; then
+    if [[ "$platform" == Darwin ]]; then
+        machine_name=$(scutil --get LocalHostName 2>/dev/null) || machine_name=''
+    fi
+    if [[ ! "$machine_name" =~ $name_pattern ]]; then
+        machine_name=$(hostname -s 2>/dev/null) || machine_name=''
+    fi
+    if [[ ! "$machine_name" =~ $name_pattern ]]; then machine_name=''; fi
+
+    if [[ -t 0 ]]; then
+        if [[ -n "$machine_name" ]]; then
+            printf 'Submitter name [%s]: ' "$machine_name" >&2
+        else
+            printf 'Submitter name: ' >&2
+        fi
+        IFS= read -r submitter || fail 'setup cancelled while reading Submitter name'
+        if [[ -n "$submitter" ]]; then check_name --name "$submitter"; fi
+    fi
+fi
+
 prompt_missing worker 'missing --worker NAME' 'Worker name'
 check_name --worker "$worker"
 prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
@@ -65,12 +96,9 @@ if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
 if [[ ! "$address" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$ && ! "$address" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]+$ ]]; then
     fail 'use a DNS name, IPv4 address or unbracketed IPv6 address for --address'
 fi
-platform=$(uname -s)
 uid=$(id -u)
 login=$(id -un)
 [[ "$uid" != 0 && "$login" != vogworker ]] || fail 'run as the regular submitter without sudo'
-submitter=${submitter:-$login}
-[[ "$submitter" =~ $name_pattern ]] || fail 'set an explicit --submitter NAME for this login'
 if [[ "$address" != 127.0.0.1 && "$address" != ::1 ]]; then
     prompt_missing host_key 'a remote worker requires --host-key FILE with its independently verified Ed25519 public key' \
         'Independently verified Ed25519 host public key file'
@@ -138,6 +166,23 @@ owned_path() {
         [[ "${listing:10:1}" != '+' ]] || fail "remove the access control list from $path before continuing"
     fi
 }
+
+retained_submitter=false
+if [[ -z "$submitter" ]]; then
+    if present "$submitter_binding"; then
+        owned_path "$home" directory "$uid" owner-write
+        owned_path "$config_parent" directory "$uid" owner-write
+        owned_path "$offload_parent" directory "$uid" owner-write
+        owned_path "$setup" directory "$uid" 700
+        owned_path "$submitter_binding" file "$uid" 600
+        IFS= read -r submitter < "$submitter_binding" || fail "could not read the submitter name at $submitter_binding"
+        [[ "$submitter" =~ $name_pattern ]] || fail "invalid submitter name at $submitter_binding"
+        retained_submitter=true
+    else
+        [[ -n "$machine_name" ]] || fail 'no usable local hostname. Supply --name NAME'
+        submitter=$machine_name
+    fi
+fi
 
 key_fields() {
     awk 'NR == 1 && $1 == "ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ { print $1, $2; valid = 1 }
@@ -235,12 +280,13 @@ plan_file() {
 
 handoff() {
     printf '\nWorker administrator inputs\n'
-    printf '  --worker %q --submitter %q --public-key %q\n' "$worker" "$submitter" "$public_key"
+    printf '  --name %q --submitter %q --public-key %q\n' "$worker" "$submitter" "$public_key"
     printf '\nAfter the worker administrator binds this public key, verify the route\n'
     printf '  voff status --host %q\n' "$worker"
 }
 
 printf 'Submitter plan for %s (%s)\n' "$login" "$submitter"
+if "$retained_submitter"; then printf '  Retain existing submitter name %s\n' "$submitter"; fi
 endpoint=$address
 if [[ "$address" == *:* ]]; then endpoint=[$address]; fi
 printf '  Route %s connects to vogworker@%s:22\n' "$worker" "$endpoint"

@@ -72,6 +72,9 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("--name NAME"), "{help}");
+        assert!(help.contains("--submitter NAME"), "{help}");
+        assert!(!help.contains("--worker"), "{help}");
         assert!(help.contains("--public-key"), "{help}");
         assert!(help.contains("--preview"), "{help}");
     }
@@ -90,22 +93,29 @@ fn rejects_an_unknown_worker_option() {
 }
 
 #[test]
-fn submitter_help_describes_worker_address_and_host_key() {
+fn submitter_help_describes_name_default_worker_address_and_host_key() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args(["provision", "submitter", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--name NAME"), "{help}");
+    assert!(help.contains("--worker NAME"), "{help}");
+    assert!(!help.contains("--submitter"), "{help}");
+    assert!(help.contains("short local hostname"), "{help}");
     assert!(help.contains("--address"), "{help}");
     assert!(help.contains("--host-key"), "{help}");
 }
 
 #[test]
 fn missing_provision_values_report_flags_without_a_terminal() {
-    for (role, missing) in [("submitter", "--address"), ("worker", "--submitter")] {
+    for (role, supplied, missing) in [
+        ("submitter", "--worker", "--address"),
+        ("worker", "--name", "--submitter"),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["provision", role, "--worker", "synthetic", "--preview"])
+            .args(["provision", role, supplied, "synthetic", "--preview"])
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -114,6 +124,25 @@ fn missing_provision_values_report_flags_without_a_terminal() {
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(error.contains(missing), "{error}");
         assert!(error.contains("interactive terminal"), "{error}");
+    }
+}
+
+#[test]
+fn provision_rejects_role_specific_spellings_and_repeated_names() {
+    for (role, flag) in [("submitter", "--submitter"), ("worker", "--worker")] {
+        let old = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["provision", role, flag, "synthetic", "--preview"])
+            .output()
+            .unwrap();
+        assert!(!old.status.success(), "{old:?}");
+        assert!(String::from_utf8_lossy(&old.stderr).contains("use --name NAME"));
+
+        let repeated = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["provision", role, "--name", "first", "--name", "second"])
+            .output()
+            .unwrap();
+        assert!(!repeated.status.success(), "{repeated:?}");
+        assert!(String::from_utf8_lossy(&repeated.stderr).contains("repeated --name"));
     }
 }
 
@@ -130,7 +159,7 @@ fn previews_worker_provisioning_and_declines_apply_at_eof() {
             .args([
                 "provision",
                 "worker",
-                "--worker",
+                "--name",
                 "synthetic",
                 "--submitter",
                 "synthetic-operator",

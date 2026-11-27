@@ -211,7 +211,7 @@ exec /usr/sbin/sshd "$@"
         let mut command = self.command();
         command
             .args([
-                "--worker",
+                "--name",
                 "FGX-test",
                 "--submitter",
                 "synthetic",
@@ -247,7 +247,7 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     let preview = run_in_terminal(
         fixture
             .command()
-            .args(["--worker", "FGX-test", "--public-key"])
+            .args(["--name", "FGX-test", "--public-key"])
             .arg(&public_key)
             .args(["--nono", "/usr/bin/true", "--preview"]),
         format!("synthetic\n{}\n", profile.display()).as_bytes(),

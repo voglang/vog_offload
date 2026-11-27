@@ -25,7 +25,7 @@ shift 2
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff provision worker [--worker NAME] [--submitter NAME]
+Usage: voff provision worker [--name NAME] [--submitter NAME]
        [--public-key PATH] [--profile PATH] [--nono PATH] [--preview]
 
 Provision the dedicated macOS account for the fixed lifecycle smoke.
@@ -41,9 +41,9 @@ fi
 worker= submitter= public_key= profile= nono= preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --worker|--submitter|--public-key|--profile|--nono)
+        --name|--submitter|--public-key|--profile|--nono)
             case "$1" in
-                --worker) option=worker ;;
+                --name) option=worker ;;
                 --submitter) option=submitter ;;
                 --public-key) option=public_key ;;
                 --profile) option=profile ;;
@@ -54,6 +54,7 @@ while [ "$#" -gt 0 ]; do
             printf -v "$option" '%s' "$2"
             shift 2
             ;;
+        --worker) fail 'use --name NAME for the worker name' ;;
         --preview)
             [ "$preview" = no ] || fail 'repeated --preview'
             preview=yes
@@ -64,8 +65,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
-prompt_missing worker 'missing --worker NAME' 'Worker name'
-[[ "$worker" =~ $name_pattern ]] || fail 'invalid --worker name'
+prompt_missing worker 'missing --name NAME' 'Worker name'
+[[ "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
 prompt_missing submitter 'missing --submitter NAME' 'Submitter name'
 [[ "$submitter" =~ $name_pattern ]] || fail 'invalid --submitter name'
 prompt_missing public_key 'missing --public-key PATH' 'Submitter public key (absolute path)'

@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+const MACHINE_NAME: &str = if cfg!(target_os = "macos") {
+    "fixture-mac"
+} else {
+    "fixture-short"
+};
 
 struct Fixture {
     root: PathBuf,
@@ -51,11 +56,19 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        // Substitute account lookup and the OS host key with synthetic inputs.
+        // Substitute account lookup, local hostname and the OS host key with synthetic inputs.
         // Keep the validation and write paths the same as the embedded script.
-        let account_fixture = r#"
+        let machine_fixture = r#"
 dscl() { printf 'NFSHomeDirectory: %s\n' "$fixture_home"; }
 getent() { printf 'fixture:x:%s:%s::%s:/bin/bash\n' "$(id -u)" "$(id -g)" "$fixture_home"; }
+scutil() {
+    [[ $# == 2 && "$1" == --get && "$2" == LocalHostName && -n "$fixture_local_hostname" ]] || return 1
+    printf '%s\n' "$fixture_local_hostname"
+}
+hostname() {
+    [[ $# == 1 && "$1" == -s && -n "$fixture_short_hostname" ]] || return 1
+    printf '%s\n' "$fixture_short_hostname"
+}
 "#;
         let script = include_str!("../scripts/provision-submitter")
             .replacen(r#""$uid" != 0 && "#, "", 1)
@@ -76,7 +89,7 @@ getent() { printf 'fixture:x:%s:%s::%s:/bin/bash\n' "$(id -u)" "$(id -g)" "$fixt
             );
         let (setup, remainder) = script.split_once("\npresent() {").unwrap();
         let script = format!(
-            "{account_fixture}\n{setup}\n\
+            "{machine_fixture}\n{setup}\n\
              [[ \"$home\" == \"$fixture_home\" && \"$setup\" == \"$fixture_home/\"* ]] || exit 91\n\
              present() {{{remainder}"
         );
@@ -85,6 +98,8 @@ getent() { printf 'fixture:x:%s:%s::%s:/bin/bash\n' "$(id -u)" "$(id -g)" "$fixt
             .env_clear()
             .env("fixture_home", &self.home)
             .env("fixture_host_key", &self.host_key)
+            .env("fixture_local_hostname", "fixture-mac")
+            .env("fixture_short_hostname", "fixture-short")
             .args(["--noprofile", "--norc", "-c"])
             .arg(script)
             .arg("voff provision submitter");
@@ -98,7 +113,7 @@ getent() { printf 'fixture:x:%s:%s::%s:/bin/bash\n' "$(id -u)" "$(id -g)" "$fixt
             name,
             "--address",
             address,
-            "--submitter",
+            "--name",
             "fixture-operator",
         ]);
         command
@@ -137,39 +152,132 @@ fn submitter_prompts_for_missing_route_inputs_and_stops_before_writing() {
     let fixture = Fixture::new();
     let preview = run_in_terminal(
         fixture.command().args(["--worker", "remote", "--preview"]),
-        format!("worker.example\n{}\n", fixture.host_key.display()).as_bytes(),
+        format!("\nworker.example\n{}\n", fixture.host_key.display()).as_bytes(),
     );
     assert!(preview.status.success(), "{preview:?}");
     let prompts = String::from_utf8_lossy(&preview.stderr);
+    assert!(
+        prompts.starts_with(&format!("Submitter name [{MACHINE_NAME}]: ")),
+        "{prompts}"
+    );
     assert!(!prompts.contains("Worker name:"), "{prompts}");
     assert!(prompts.contains("Worker address"), "{prompts}");
     assert!(prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains(&format!("({MACHINE_NAME})")), "{plan}");
     assert!(
         plan.contains("Route remote connects to vogworker@worker.example:22"),
         "{plan}"
     );
     assert!(!plan.contains("Apply this plan?"), "{plan}");
 
-    let declined = run_in_terminal(&mut fixture.command(), b"local\nlocalhost\nn\n");
+    let declined = run_in_terminal(
+        &mut fixture.command(),
+        b"local-operator\nlocal\nlocalhost\nn\n",
+    );
     assert!(declined.status.success(), "{declined:?}");
     let prompts = String::from_utf8_lossy(&declined.stderr);
+    assert!(
+        prompts.starts_with(&format!("Submitter name [{MACHINE_NAME}]: Worker name: ")),
+        "{prompts}"
+    );
     assert!(prompts.contains("Worker name:"), "{prompts}");
     assert!(prompts.contains("Worker address"), "{prompts}");
     assert!(!prompts.contains("host public key file:"), "{prompts}");
     let plan = String::from_utf8_lossy(&declined.stdout);
+    assert!(plan.contains("(local-operator)"), "{plan}");
     let route = plan
         .find("Route local connects to vogworker@127.0.0.1:22")
         .unwrap();
     assert!(route < plan.find("Apply this plan?").unwrap(), "{plan}");
     assert!(plan.contains("Setup declined."), "{plan}");
 
-    let cancelled = run_in_terminal(&mut fixture.command(), b"local\n");
+    let cancelled = run_in_terminal(&mut fixture.command(), b"\nlocal\n");
     assert!(!cancelled.status.success(), "{cancelled:?}");
     let error = String::from_utf8_lossy(&cancelled.stderr);
     assert!(error.contains("setup cancelled"), "{error}");
     assert!(cancelled.stdout.is_empty(), "{cancelled:?}");
     assert!(!fixture.home.join(".config").exists());
+}
+
+#[test]
+fn hostname_defaults_in_a_preview_and_an_explicit_name_recovers_an_unusable_default() {
+    let fixture = Fixture::new();
+    let command = || {
+        let mut command = fixture.command();
+        command
+            .args(["--worker", "local", "--address", "localhost", "--preview"])
+            .env("fixture_local_hostname", "");
+        command
+    };
+    let fallback = command().output().unwrap();
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert!(fallback.stderr.is_empty(), "{fallback:?}");
+    assert!(String::from_utf8_lossy(&fallback.stdout).contains("(fixture-short)"));
+
+    let mut unavailable = command();
+    unavailable.env("fixture_short_hostname", "invalid host");
+    let preview = unavailable.output().unwrap();
+    assert!(!preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stderr)
+        .contains("no usable local hostname. Supply --name NAME"));
+
+    let preview = run_in_terminal(&mut unavailable, b"local-operator\n");
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(preview.stderr, b"Submitter name: ");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("(local-operator)"));
+
+    let preview = run_in_terminal(unavailable.args(["--name", "flag-operator"]), b"");
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(preview.stderr.is_empty(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("(flag-operator)"));
+}
+
+#[test]
+fn omitted_name_retains_the_existing_binding_and_explicit_changes_are_refused() {
+    let fixture = Fixture::new();
+    let mut initial = fixture.configured_command("local", "localhost");
+    assert!(run_in_terminal(&mut initial, b"y\n").status.success());
+    let binding = fixture.home.join(".config/vog-offload/local/submitter");
+
+    let command = || {
+        let mut command = fixture.command();
+        command.args(["--worker", "local", "--address", "localhost", "--preview"]);
+        command
+    };
+    for preview in [
+        command().output().unwrap(),
+        run_in_terminal(&mut command(), b"\n"),
+    ] {
+        assert!(preview.status.success(), "{preview:?}");
+        let plan = String::from_utf8_lossy(&preview.stdout);
+        assert!(
+            plan.contains("Retain existing submitter name fixture-operator"),
+            "{plan}"
+        );
+        assert!(plan.contains("No changes needed."), "{plan}");
+        assert!(
+            plan.contains("--name local --submitter fixture-operator"),
+            "{plan}"
+        );
+    }
+
+    let changed = run_in_terminal(&mut command(), format!("{MACHINE_NAME}\n").as_bytes());
+    assert!(!changed.status.success(), "{changed:?}");
+    let error = String::from_utf8_lossy(&changed.stderr);
+    assert!(
+        error.contains("existing file differs from the provisioning plan")
+            && error.contains("/submitter"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&binding).unwrap(), b"fixture-operator\n");
+
+    fs::set_permissions(&binding, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_mode = command().output().unwrap();
+    assert!(!bad_mode.status.success(), "{bad_mode:?}");
+    let error = String::from_utf8_lossy(&bad_mode.stderr);
+    assert!(error.contains("expected mode 600"), "{error}");
+    assert!(!String::from_utf8_lossy(&bad_mode.stdout).contains("fixture-operator"));
 }
 
 #[test]

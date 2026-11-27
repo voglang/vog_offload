@@ -95,10 +95,15 @@ execution host. For self-offload these are two accounts on the same Mac. Build w
 copy on your path.
 
 1. Run `voff provision submitter` as the user who will submit jobs.
-   Enter a worker name and its SSH address. You can use a MagicDNS name
-   for a tailnet worker or a loopback address for this Mac. For a remote
+   The first question names the submitting machine. Press Return to use
+   its local hostname for a new route, or enter the name you want to see
+   on job receipts. Passing `--name NAME` answers this question.
+   When you rerun setup and press Return, an existing route keeps its
+   registered submitter name.
+   Next, enter the destination worker name and its SSH address. You can use
+   a MagicDNS name for a tailnet worker or a loopback address for this Mac. For a remote
    address, provide the path to its independently verified Ed25519 SSH
-   host public key. The submitter name defaults to your login.
+   host public key.
    After confirmation, the command creates a dedicated SSH identity and
    prints the public key path for the worker administrator.
 2. On the worker Mac, run `sudo voff provision worker`. Use the worker
@@ -109,6 +114,10 @@ copy on your path.
 3. Check the reported Remote Login prerequisites and qualify the effective
    policy as described below. Use the generated client configuration for
    the first `voff status` and `voff smoke lifecycle` requests.
+
+In both commands, `--name` names the role being provisioned. A submitter
+can use `--name laptop --worker FGX`, and the worker administrator can
+use `--name FGX --submitter laptop`.
 
 Either command accepts flags for any answers you already know. For example,
 `voff provision submitter --worker FGX --preview` asks for the missing

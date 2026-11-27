@@ -231,6 +231,15 @@ then ask only for required values still missing. With no interactive
 input, report the missing flag. Show the resulting plan before asking
 for consent to apply it. Preview ends after showing the plan.
 
+The `--name` flag identifies the role being provisioned. A submitter
+selects its destination with `--worker`, and a worker binds a credential
+to the name supplied with `--submitter`.
+
+Submitter setup asks who will submit before asking where jobs will run.
+For a new route, offer the submitting machine's local hostname as the
+identity. An operator can accept or override it. An existing route keeps
+its registered identity across a hostname change or a setup rerun.
+
 Proposed operator workflow: preview the changes for a role, apply them,
 then check readiness. Run the same workflow again after an interruption
 or an upgrade. A second application on a configured worker should report
