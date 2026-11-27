@@ -194,14 +194,18 @@ Receipts for these operations identify the job and execution attempt.
 The eval harness consumes these observations and decides which updates
 to post. In its own delivery record it distinguishes an event observed,
 a notification queued and a notification acknowledged. Retain pending
-events across reconnect and deduplicate by event ID. Immediate delivery
-while the submitter is offline requires a separately reachable subscriber.
+events across reconnect and deduplicate by event ID. V1 uses catch-up
+on reconnect for an offline submitter. FGX continues the accepted job
+and retains its events until the submitter can read them. Immediate
+offline alerts and an always-on subscriber are deferred.
 
 Include a selectable monitoring smoke. Use a quiet fixture that writes
 its declared output, a silent fixture that exits nonzero, and a client
-which disconnects before exit. Verify activity attribution, recovery of
-the terminal event from the saved cursor, and one operator-visible
-notification when the harness exercises its delivery integration.
+which disconnects before exit. With the submitter stopped, let each
+fixture finish on the worker. Restart the submitter and verify activity
+attribution, recovery of both outcomes from the saved cursor, and one
+operator-visible notification per eligible event
+when the harness exercises its delivery integration.
 
 ## Provisioning a worker
 
