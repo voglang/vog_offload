@@ -152,6 +152,10 @@ case "$2" in
             /Groups/com.apple.access_ssh)
                 [[ "$1" = /Search || "$1" = /Local/Default ]]
                 if [ ! -f "$FIXTURE/account/ssh-members" ]; then
+                    if [[ "$1" = /Search && "${MALFORMED_EFFECTIVE_SSH_GROUP-}" = yes ]]; then
+                        printf '%s\n' 'RecordName: com.apple.access_ssh'
+                        exit 0
+                    fi
                     printf '%s\n' 'eDSRecordNotFound' >&2
                     exit 1
                 fi
@@ -867,6 +871,12 @@ fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() 
     assert!(!members.exists());
     assert_eq!(fixture.ssh_edits(), 0);
     assert!(!fixture.root.join("account/launchctl-changes").exists());
+
+    let ambiguous = fixture.run(Some("MALFORMED_EFFECTIVE_SSH_GROUP"));
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("Remote Login"));
+    assert!(!members.exists());
+    assert_eq!(fixture.ssh_edits(), 0);
 
     let masked_preview = |password: &str, authority: &str| {
         fixture
