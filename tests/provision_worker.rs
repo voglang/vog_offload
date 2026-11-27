@@ -78,6 +78,20 @@ impl WorkerFixture {
         assert!(output.status.success(), "{output:?}");
 
         fixture.tool(
+            "scutil",
+            r#"
+[ "$*" = '--get LocalHostName' ]
+printf '%s\n' "${FIXTURE_LOCAL_HOSTNAME-Fixture-Mac}"
+"#,
+        );
+        fixture.tool(
+            "hostname",
+            r#"
+[ "$*" = '-s' ]
+printf '%s\n' "${FIXTURE_SHORT_HOSTNAME-Fixture-Short}"
+"#,
+        );
+        fixture.tool(
             "stat",
             r#"
 case "${*: -1}" in
@@ -217,12 +231,18 @@ exec /bin/mv "$@"
         command
     }
 
-    fn configured_command(&self) -> Command {
+    fn command_with_paths(&self) -> Command {
         let mut command = self.command();
         command
-            .args(["--name", "FGX-test", "--profile"])
+            .arg("--profile")
             .arg(self.root.join("policy.json"))
             .args(["--nono", "/usr/bin/true"]);
+        command
+    }
+
+    fn configured_command(&self) -> Command {
+        let mut command = self.command_with_paths();
+        command.args(["--name", "FGX-test"]);
         command
     }
 
@@ -283,7 +303,11 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     );
     assert!(declined.status.success(), "{declined:?}");
     let prompts = String::from_utf8_lossy(&declined.stderr);
-    for field in ["Worker name:", "Lifecycle profile", "nono executable"] {
+    for field in [
+        "Worker name [Fixture-Mac]:",
+        "Lifecycle profile",
+        "nono executable",
+    ] {
         assert!(prompts.contains(field), "{prompts}");
     }
     assert!(!prompts.contains("Submitter name:") && !prompts.contains("public key"));
@@ -306,6 +330,55 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     ] {
         assert!(!fixture.root.join(path).exists(), "{path}");
     }
+}
+
+#[test]
+fn first_worker_name_defaults_to_the_local_hostname() {
+    let fixture = WorkerFixture::new();
+    let preview = || {
+        let mut command = fixture.command_with_paths();
+        command.arg("--preview");
+        command
+    };
+
+    let interactive = run_in_terminal(&mut preview(), b"\n");
+    assert!(interactive.status.success(), "{interactive:?}");
+    assert_eq!(interactive.stderr, b"Worker name [Fixture-Mac]: ");
+    let unattended = preview().output().unwrap();
+    assert!(unattended.status.success(), "{unattended:?}");
+    assert!(unattended.stderr.is_empty(), "{unattended:?}");
+    assert_eq!(interactive.stdout, unattended.stdout);
+    assert!(String::from_utf8_lossy(&unattended.stdout).contains("Worker Fixture-Mac\n"));
+
+    let fallback = preview()
+        .env("FIXTURE_LOCAL_HOSTNAME", "invalid name")
+        .output()
+        .unwrap();
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert!(String::from_utf8_lossy(&fallback.stdout).contains("Worker Fixture-Short\n"));
+
+    let mut unavailable = preview();
+    unavailable
+        .env("FIXTURE_LOCAL_HOSTNAME", "")
+        .env("FIXTURE_SHORT_HOSTNAME", "invalid name");
+    let missing = unavailable.output().unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr)
+        .contains("no usable local hostname. Supply --name NAME"));
+
+    let entered = run_in_terminal(&mut unavailable, b"Entered-Name\n");
+    assert!(entered.status.success(), "{entered:?}");
+    assert_eq!(entered.stderr, b"Worker name: ");
+    assert!(String::from_utf8_lossy(&entered.stdout).contains("Worker Entered-Name\n"));
+
+    let explicit = unavailable
+        .args(["--name", "Explicit-Name"])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(explicit.stderr.is_empty(), "{explicit:?}");
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("Worker Explicit-Name\n"));
+    assert!(!fixture.root.join("install").exists());
 }
 
 #[test]
@@ -393,6 +466,31 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     fs::rename(&backup, &authorized_keys).unwrap();
 
     let config = fixture.root.join("install/worker.json");
+    let installed = fs::read(&config).unwrap();
+    let rerun = || {
+        let mut command = fixture.command_with_paths();
+        command
+            .arg("--preview")
+            .env("FIXTURE_LOCAL_HOSTNAME", "Renamed-Mac");
+        command
+    };
+    let retained = run_in_terminal(&mut rerun(), b"");
+    assert!(retained.status.success(), "{retained:?}");
+    assert!(retained.stderr.is_empty(), "{retained:?}");
+    assert!(String::from_utf8_lossy(&retained.stdout).contains("Worker FGX-test\n"));
+
+    let renamed = rerun().args(["--name", "Renamed-Mac"]).output().unwrap();
+    assert!(!renamed.status.success(), "{renamed:?}");
+    let error = String::from_utf8_lossy(&renamed.stderr);
+    assert!(error.contains("is FGX-test. Use the saved name"), "{error}");
+    assert_eq!(fs::read(&config).unwrap(), installed);
+
+    fs::set_permissions(&config, Permissions::from_mode(0o664)).unwrap();
+    let untrusted = rerun().output().unwrap();
+    assert!(!untrusted.status.success(), "{untrusted:?}");
+    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("no shared writes"));
+    fs::set_permissions(&config, Permissions::from_mode(0o644)).unwrap();
+
     fs::write(&config, "{}\n").unwrap();
     let drift = fixture.run(None);
     assert!(!drift.status.success(), "{drift:?}");

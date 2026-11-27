@@ -27,9 +27,11 @@ if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
 Usage: voff worker provision [--name NAME] [--profile PATH] [--nono PATH] [--preview]
 
-Provision this Mac as a worker for the fixed lifecycle smoke. Supply the
-worker name and absolute paths to the lifecycle profile and nono executable.
-In a terminal, provisioning prompts for omitted required inputs.
+Provision this Mac as a worker for the fixed lifecycle smoke. Supply absolute
+paths to the lifecycle profile and nono executable. In a terminal, provisioning
+prompts for omitted inputs. Press Return at the worker name prompt to use the
+local hostname. Without a terminal, the hostname is the default. Use --name
+to choose a different name on first run. Reruns keep the installed name.
 Use --preview to inspect the plan without sudo. To apply, run
 sudo voff worker provision. You will review the plan and confirm before
 any changes are made.
@@ -71,15 +73,11 @@ if [ "$preview" = no ]; then
     printf '%s\n' "$confirmation" >&2
 fi
 
+platform=$(uname -s)
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
-prompt_missing worker 'missing --name NAME' 'Worker name'
-[[ "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
-prompt_missing profile 'missing --profile PATH' 'Lifecycle profile (absolute path)'
-prompt_missing nono 'missing --nono PATH' 'nono executable (absolute path)'
-[ "$(uname -s)" = Darwin ] || fail 'worker provisioning requires macOS'
-
 account=vogworker
 install_dir=/Library/VogOffload
+worker_config=$install_dir/worker.json
 data_dir=/private/var/db/vog-offload
 home=$data_dir/home
 state=$data_dir/state
@@ -102,22 +100,25 @@ read_source() {
     fi
 }
 
-for source in "$binary" "$nono" "$profile"; do
-    [[ "$source" = /* && "$source" != *[[:cntrl:]]* ]] ||
-        fail 'binary, nono and profile paths must be absolute'
-    [ -f "$source" ] && [ -s "$source" ] || fail "missing or empty regular input $source"
-done
-[ -x "$binary" ] || fail "binary is not executable at $binary"
-[ -x "$nono" ] || fail "nono is not executable at $nono"
-[ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
-
 digest() {
     shasum -a 256 | awk '{print $1}'
 }
 
-binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
-nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
-profile_hash=$(read_source "$profile" | digest) || fail "cannot read $profile"
+check_inputs() {
+    local source
+    for source in "$binary" "$nono" "$profile"; do
+        [[ "$source" = /* && "$source" != *[[:cntrl:]]* ]] ||
+            fail 'binary, nono and profile paths must be absolute'
+        [ -f "$source" ] && [ -s "$source" ] || fail "missing or empty regular input $source"
+    done
+    [ -x "$binary" ] || fail "binary is not executable at $binary"
+    [ -x "$nono" ] || fail "nono is not executable at $nono"
+    [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
+
+    binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
+    nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
+    profile_hash=$(read_source "$profile" | digest) || fail "cannot read $profile"
+}
 
 # Existing destinations must be the expected kind, protected from writes by
 # unprivileged users, and free of ACLs. Root may intentionally administer them.
@@ -156,7 +157,7 @@ directory_status() {
 
 render_config() {
     printf '{\n  "state_dir": "%s",\n  "worker": "%s",\n  "account": "%s",\n  "launcher": "%s/launch-lifecycle"\n}\n' \
-        "$state" "$worker" "$account" "$install_dir"
+        "$state" "$1" "$account" "$install_dir"
 }
 
 render_entry() {
@@ -220,11 +221,18 @@ file_status() {
     fi
 }
 
+legacy_worker_config() {
+    grep -Eq '^[[:space:]]*"submitter"[[:space:]]*:' "$worker_config"
+}
+
+fail_legacy_installation() {
+    fail "legacy single-submitter installation detected; finish running jobs and remove the old authorized_keys before archiving $sshd_rule and installed files in $install_dir. Keep $identity and archive $state outside the active data directory so reprovisioning starts with empty state"
+}
+
 legacy_installation() {
-    local config=$install_dir/worker.json
-    if exists "$config"; then
-        file_permissions "$config" 644
-        if grep -Eq '^[[:space:]]*"submitter"[[:space:]]*:' "$config"; then
+    if exists "$worker_config"; then
+        file_permissions "$worker_config" 644
+        if legacy_worker_config; then
             return 0
         fi
     fi
@@ -235,6 +243,50 @@ legacy_installation() {
     else
         return 1
     fi
+}
+
+choose_worker_name() {
+    local saved_name machine_name=''
+    [[ -z "$worker" || "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
+    if [ "$platform" = Darwin ] && exists "$install_dir"; then
+        root_path / directory
+        root_path /Library directory
+        directory_status "$install_dir"
+        if exists "$worker_config"; then
+            file_permissions "$worker_config" 644
+            if legacy_worker_config; then fail_legacy_installation; fi
+            # Use the candidate only after validating the entire installer-generated file.
+            saved_name=$(sed -n 's/^  "worker": "\(.*\)",$/\1/p' "$worker_config") ||
+                fail "cannot read the worker name at $worker_config"
+            [[ "$saved_name" =~ $name_pattern ]] ||
+                fail "existing file differs from the requested installation at $worker_config. Expected a valid worker name"
+            file_status "$worker_config" 644 "$(render_config "$saved_name" | digest)"
+            [[ -z "$worker" || "$worker" == "$saved_name" ]] ||
+                fail "the worker name saved at $worker_config is $saved_name. Use the saved name"
+            worker=$saved_name
+            return
+        fi
+    fi
+
+    [[ -z "$worker" ]] || return 0
+    if [ "$platform" = Darwin ]; then
+        machine_name=$(scutil --get LocalHostName 2>/dev/null) || machine_name=''
+    fi
+    if [[ ! "$machine_name" =~ $name_pattern ]]; then
+        machine_name=$(hostname -s 2>/dev/null) || machine_name=''
+    fi
+    if [[ ! "$machine_name" =~ $name_pattern ]]; then machine_name=''; fi
+    if [[ -t 0 ]]; then
+        if [[ -n "$machine_name" ]]; then
+            printf 'Worker name [%s]: ' "$machine_name" >&2
+        else
+            printf 'Worker name: ' >&2
+        fi
+        IFS= read -r worker || fail 'provisioning cancelled while reading Worker name'
+    fi
+    worker=${worker:-$machine_name}
+    [[ -n "$worker" ]] || fail 'no usable local hostname. Supply --name NAME'
+    [[ "$worker" =~ $name_pattern ]] || fail 'invalid worker name (see --name NAME)'
 }
 
 access_status() {
@@ -397,20 +449,23 @@ preflight() {
     read_identity
     account_status
     state_status
-    if legacy_installation; then
-        fail "legacy single-submitter installation detected; finish running jobs and remove the old authorized_keys before archiving $sshd_rule and installed files in $install_dir. Keep $identity and archive $state outside the active data directory so reprovisioning starts with empty state"
-    fi
+    if legacy_installation; then fail_legacy_installation; fi
     access_status
     file_status "$install_dir/vog-offload" 755 "$binary_hash"
     file_status "$install_dir/nono" 755 "$nono_hash"
     file_status "$install_dir/lifecycle-profile.json" 644 "$profile_hash"
     file_status "$install_dir/lifecycle-nono" 755 "$(printf '%s' "$recipe" | digest)"
-    file_status "$install_dir/worker.json" 644 "$(render_config | digest)"
+    file_status "$worker_config" 644 "$(render_config "$worker" | digest)"
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
 
+choose_worker_name
+prompt_missing profile 'missing --profile PATH' 'Lifecycle profile (absolute path)'
+prompt_missing nono 'missing --nono PATH' 'nono executable (absolute path)'
+[ "$platform" = Darwin ] || fail 'worker provisioning requires macOS'
+check_inputs
 preflight
 cat <<PLAN
 Worker provisioning plan
@@ -486,7 +541,7 @@ stage_input "$binary" "$binary_hash" "$stage/vog-offload"
 stage_input "$nono" "$nono_hash" "$stage/nono"
 stage_input "$profile" "$profile_hash" "$stage/lifecycle-profile.json"
 printf '%s' "$recipe" >"$stage/lifecycle-nono"
-render_config >"$stage/worker.json"
+render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"

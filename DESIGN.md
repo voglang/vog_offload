@@ -250,9 +250,10 @@ for consent to apply it. Preview ends after showing the plan.
 
 The `--name` flag names the role being provisioned. Provisioning a
 submitter creates one SSH key pair, reusable across workers. Its private
-key stays on that machine. The local hostname is the suggested submitter
-name and the chosen name persists across provisioning reruns and hostname
-changes. A worker can be provisioned before any submitter exists.
+key stays on that machine. Both roles default to the local hostname on
+first provisioning. Each role keeps its chosen name across provisioning
+reruns and hostname changes. A worker can be provisioned before any
+submitter exists.
 
 Each worker administrator decides which submitter keys that worker
 accepts. Authorizing a machine binds its public key and name at the

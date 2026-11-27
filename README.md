@@ -118,9 +118,12 @@ copy on your path.
    The command prints the public key path. Give this public key and the
    submitter name to the worker administrator. Keep the private key on
    its machine.
-2. On each worker Mac, run `sudo voff worker provision`. Supply the worker
-   name, the approved lifecycle profile, and the nono executable. Review
-   the proposed changes and confirm before provisioning proceeds. To see
+2. On each worker Mac, run `sudo voff worker provision`. Press Return to
+   accept the local hostname or use `--name` to choose a worker name.
+   Without a terminal, the first run defaults to the local hostname.
+   Reruns keep the saved worker name. Supply the approved lifecycle
+   profile and the nono executable. Review the proposed changes and
+   confirm before provisioning proceeds. To see
    the plan without applying it, run `voff worker provision --preview`
    as your regular user. A new worker starts with an empty access list.
    Either role can be provisioned first.
