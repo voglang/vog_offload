@@ -61,6 +61,7 @@ struct Config {
 }
 
 struct Configured {
+    host: String,
     state_dir: PathBuf,
     artifact_dir: PathBuf,
     route: Route,
@@ -761,12 +762,12 @@ fn collect_and_clean(
 
 fn configured(config: &Path, host: Option<&str>) -> Result<Configured, String> {
     let mut config: Config = read_record(config)?;
-    let route = match host {
+    let (host, route) = match host {
         Some(host) => config
             .hosts
-            .remove(host)
+            .remove_entry(host)
             .ok_or("unknown configured worker")?,
-        None if config.hosts.len() == 1 => config.hosts.into_values().next().unwrap(),
+        None if config.hosts.len() == 1 => config.hosts.into_iter().next().unwrap(),
         None if config.hosts.is_empty() => return Err("client config has no workers".into()),
         None => {
             return Err("client config has multiple workers. Select one with --host NAME".into())
@@ -785,6 +786,7 @@ fn configured(config: &Path, host: Option<&str>) -> Result<Configured, String> {
         return Err("invalid client worker route".into());
     }
     Ok(Configured {
+        host,
         state_dir,
         artifact_dir,
         route,
@@ -862,17 +864,17 @@ fn prepare_artifacts(artifacts: &Path, state: &Path, create: bool) -> Result<boo
 }
 
 fn smoke_with(
-    config: &Path,
-    host: &str,
+    configured: Configured,
     resume: Option<&Path>,
     handoff: bool,
     mut transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let Configured {
+        host,
         state_dir,
         artifact_dir,
         route,
-    } = configured(config, Some(host))?;
+    } = configured;
     let root = storage_root(&state_dir, "smoke", resume.is_none())?
         .ok_or("configured smoke state directory is missing")?;
     let path = if let Some(path) = resume {
@@ -908,13 +910,13 @@ fn smoke_with(
         .map_err(|e| io_error("lock smoke receipt", e))?;
     let mut receipt = if resume.is_some() {
         let receipt: Receipt = read_record(&path)?;
-        validate_saved(&receipt, host, &route, &artifacts)?;
+        validate_saved(&receipt, &host, &route, &artifacts)?;
         receipt
     } else {
         let receipt = Receipt {
             v: RECEIPT_VERSION,
             selection: "lifecycle".into(),
-            host: host.into(),
+            host,
             route,
             artifact_dir: artifacts.clone(),
             submitter: None,
@@ -975,15 +977,26 @@ fn smoke_with(
     Ok((path, artifacts))
 }
 
-pub fn smoke(config: &Path, host: &str, resume: Option<&Path>) -> Result<(), String> {
-    let (path, artifacts) = smoke_with(config, host, resume, resume.is_none(), ssh)?;
+pub fn smoke(
+    config: Option<&Path>,
+    host: Option<&str>,
+    resume: Option<&Path>,
+) -> Result<(), String> {
+    let (config, settings) = resolve_config(config, host)?;
+    let host = settings.host.clone();
+    let (path, artifacts) = smoke_with(settings, resume, resume.is_none(), ssh)?;
     if resume.is_none() {
         // Start a new submitter process after accepting the launch without
         // recording its acknowledgement. It can use only the durable request.
         let binary =
             std::env::current_exe().map_err(|e| io_error("find submitter executable", e))?;
-        let status = Command::new(binary)
-            .args(["smoke", "lifecycle", "--host", host, "--config"])
+        let mut command = Command::new(binary);
+        command.args(["smoke", "lifecycle"]);
+        if !host.is_empty() {
+            command.arg("--host").arg(host);
+        }
+        let status = command
+            .arg("--config")
             .arg(config)
             .arg("--resume")
             .arg(&path)
@@ -1190,16 +1203,24 @@ fn discover_config_dir() -> Result<PathBuf, String> {
     Ok(home.join(".config"))
 }
 
+fn resolve_config(
+    config: Option<&Path>,
+    host: Option<&str>,
+) -> Result<(PathBuf, Configured), String> {
+    if let Some(path) = config {
+        Ok((path.to_owned(), configured(path, host)?))
+    } else {
+        let (name, path) = provisioned_config(&discover_config_dir()?, host)?;
+        let config = configured(&path, Some(&name))?;
+        Ok((path, config))
+    }
+}
+
 pub fn inspect(config: Option<&Path>, host: Option<&str>, job: Option<&str>) -> Result<(), String> {
     if job.is_some_and(|id| !valid_id(id)) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
-    let Configured { route, .. } = if let Some(config) = config {
-        configured(config, host)?
-    } else {
-        let (name, config) = provisioned_config(&discover_config_dir()?, host)?;
-        configured(&config, Some(&name))?
-    };
+    let (_, Configured { route, .. }) = resolve_config(config, host)?;
     let mut transport = ssh;
     let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
     check_identity(&identity, &route, None)?;
@@ -1452,6 +1473,16 @@ mod tests {
         );
     }
 
+    fn smoke_fixture_with(
+        config: &Path,
+        host: &str,
+        resume: Option<&Path>,
+        handoff: bool,
+        transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        smoke_with(configured(config, Some(host))?, resume, handoff, transport)
+    }
+
     fn only_receipt(root: &Path) -> PathBuf {
         let config: Config = read_record(&root.join("client.json")).unwrap();
         let receipts: Vec<_> = fs::read_dir(config.state_dir.join("smoke"))
@@ -1485,7 +1516,7 @@ mod tests {
         let mode = env::var("VOG_CLIENT_TEST_INTERRUPT").unwrap();
         let path = only_receipt(&root);
         let artifact_dir = read_record::<Receipt>(&path).unwrap().artifact_dir;
-        let result = smoke_with(
+        let result = smoke_fixture_with(
             &root.join("client.json"),
             "synthetic",
             Some(&path),
@@ -1581,7 +1612,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = smoke_with(&config, "synthetic", None, true, |_, req| {
+        let err = smoke_fixture_with(&config, "synthetic", None, true, |_, req| {
             let response = local_worker(&binary, &worker_config, req)?;
             let local: Receipt = read_record(&only_receipt(&temp.0)).unwrap();
             if req["op"] == "launch" && req["id"] == local.jobs[0].id {
@@ -1682,20 +1713,20 @@ mod tests {
     fn resume_rejects_changed_route_artifact_directory_and_symlink_lock_before_network() {
         let temp = Temp::new();
         let config = client_config(&temp.0, "account");
-        smoke_with(&config, "synthetic", None, true, |_, _| {
+        smoke_fixture_with(&config, "synthetic", None, true, |_, _| {
             Err("offline".into())
         })
         .unwrap_err();
         let path = only_receipt(&temp.0);
         client_config(&temp.0, "different-account");
-        let err = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
+        let err = smoke_fixture_with(&config, "synthetic", Some(&path), false, |_, _| {
             panic!("unexpected connection")
         })
         .unwrap_err();
         assert!(err.contains("does not match the selected lifecycle worker route"));
         let changed = temp.0.join("changed-artifacts");
         client_config_with_artifacts(&temp.0, "account", &changed);
-        let err = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
+        let err = smoke_fixture_with(&config, "synthetic", Some(&path), false, |_, _| {
             panic!("unexpected connection")
         })
         .unwrap_err();
@@ -1705,7 +1736,7 @@ mod tests {
         let lock = path.with_file_name("lock");
         fs::remove_file(&lock).unwrap();
         symlink(&config, &lock).unwrap();
-        let err = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
+        let err = smoke_fixture_with(&config, "synthetic", Some(&path), false, |_, _| {
             panic!("unexpected connection")
         })
         .unwrap_err();
@@ -1718,9 +1749,11 @@ mod tests {
         let base = temp.0.join("client");
         let config = client_config_with_artifacts(&temp.0, "account", &base);
         let offline = |_: &Route, _: &Value| Err("offline".into());
-        assert!(smoke_with(&config, "synthetic", None, false, offline)
-            .unwrap_err()
-            .contains("offline"));
+        assert!(
+            smoke_fixture_with(&config, "synthetic", None, false, offline)
+                .unwrap_err()
+                .contains("offline")
+        );
         let path = only_receipt(&temp.0);
         let receipt: Receipt = read_record(&path).unwrap();
         assert_eq!(
@@ -1730,7 +1763,7 @@ mod tests {
         );
         assert!(!base.join("artifacts").exists());
         assert!(
-            smoke_with(&config, "synthetic", Some(&path), false, offline)
+            smoke_fixture_with(&config, "synthetic", Some(&path), false, offline)
                 .unwrap_err()
                 .contains("offline")
         );
@@ -1740,7 +1773,7 @@ mod tests {
             .create(base.join("artifacts"))
             .unwrap();
         symlink(path.parent().unwrap(), &receipt.artifact_dir).unwrap();
-        let error = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
+        let error = smoke_fixture_with(&config, "synthetic", Some(&path), false, |_, _| {
             panic!("unexpected connection")
         })
         .unwrap_err();
@@ -1758,7 +1791,7 @@ mod tests {
         let worker_dir = xdg_base.join("vog-offload/synthetic");
         let config = client_config_for_storage(&temp.0, "account", &worker_dir, &worker_dir);
         let offline = |_: &Route, _: &Value| Err("offline".into());
-        let error = smoke_with(&config, "synthetic", None, false, offline).unwrap_err();
+        let error = smoke_fixture_with(&config, "synthetic", None, false, offline).unwrap_err();
         assert!(error.contains("offline"), "{error}");
         let path = only_receipt(&temp.0);
         let receipt: Receipt = read_record(&path).unwrap();
@@ -1806,7 +1839,7 @@ mod tests {
                 fs::set_permissions(unsafe_directory, fs::Permissions::from_mode(mode)).unwrap();
             }
             let config = client_config_with_artifacts(&temp.0, "account", &worker_dir);
-            let error = smoke_with(&config, "synthetic", None, false, |_, _| {
+            let error = smoke_fixture_with(&config, "synthetic", None, false, |_, _| {
                 panic!("unexpected connection")
             })
             .unwrap_err();

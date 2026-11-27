@@ -21,7 +21,7 @@ On the submitter
   voff submitter pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
-  voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
+  voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
@@ -31,7 +31,7 @@ On the worker as administrator
   sudo voff worker revoke submitter [--name NAME] [--preview]
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
-With one paired worker, status and jobs use it by default.
+With one paired worker, status, jobs and smoke use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
 Use --name NAME for the role being provisioned. Provisioning, sharing keys
@@ -40,9 +40,19 @@ command to see its options and defaults.
 
 Internal worker endpoint
   voff worker WORKER.json
-  Invoke from an administrator-configured restricted SSH entry point.
+  Invoke from an administrator-configured restricted SSH entry point.";
 
-The lifecycle smoke runs a fixed synthetic build on the configured worker.";
+const SMOKE_USAGE: &str = "\
+Usage: voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+
+Omit the group to run the full suite. The current suite contains lifecycle,
+which runs two synthetic builds and checks reconnect, collection and cleanup.
+
+With one paired worker, smoke uses it by default. Select a worker with
+--host NAME or use --config CLIENT.json for an external client configuration.
+If that file contains multiple workers, use --host NAME to select one.
+To continue an interrupted lifecycle smoke, pass --resume RECEIPT and use
+the same worker and configuration.";
 
 const SUBMITTER_USAGE: &str = "\
 Run on the submitter as the regular user.
@@ -149,16 +159,17 @@ struct Options<'a> {
 
 fn options(args: &[String], allow_resume: bool) -> Result<Options<'_>, String> {
     let (mut config, mut host, mut resume) = (None, None, None);
+    let usage = if allow_resume { SMOKE_USAGE } else { USAGE };
     let (pairs, remainder) = args.as_chunks::<2>();
     if !remainder.is_empty() {
-        return Err(USAGE.into());
+        return Err(usage.into());
     }
     for [flag, value] in pairs {
         match flag.as_str() {
             "--config" => once(&mut config, value, flag)?,
             "--host" => once(&mut host, value, flag)?,
             "--resume" if allow_resume => once(&mut resume, value, flag)?,
-            _ => return Err(format!("unknown option {flag}\n{USAGE}")),
+            _ => return Err(format!("unknown option {flag}\n{usage}")),
         }
     }
     Ok(Options {
@@ -168,9 +179,9 @@ fn options(args: &[String], allow_resume: bool) -> Result<Options<'_>, String> {
     })
 }
 
-fn status_args(args: &[String]) -> (Option<&str>, &[String]) {
+fn leading_positional(args: &[String]) -> (Option<&str>, &[String]) {
     match args {
-        [job, opts @ ..] if !job.starts_with('-') => (Some(job), opts),
+        [value, opts @ ..] if !value.starts_with('-') => (Some(value), opts),
         _ => (None, args),
     }
 }
@@ -240,13 +251,17 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 }
             );
         }
-        [cmd, suite, opts @ ..] if cmd == "smoke" && suite == "lifecycle" => {
-            let args = options(opts, true)?;
-            return client::smoke(
-                args.config.ok_or("missing --config")?,
-                args.host.ok_or("missing --host")?,
-                args.resume,
-            );
+        [cmd, args @ ..] if cmd == "smoke" => {
+            let (group, opts) = leading_positional(args);
+            if let Some(group) = group.filter(|group| *group != "lifecycle") {
+                return Err(format!("unknown smoke group {group}\n{SMOKE_USAGE}"));
+            }
+            if matches!(opts, [flag] if is_help(flag)) {
+                println!("{SMOKE_USAGE}");
+            } else {
+                let args = options(opts, true)?;
+                return client::smoke(args.config, args.host, args.resume);
+            }
         }
         [cmd, arg] if (cmd == "jobs" || cmd == "status") && is_help(arg) => {
             println!("{USAGE}");
@@ -256,7 +271,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
             return client::inspect(args.config, args.host, None);
         }
         [cmd, args @ ..] if cmd == "status" => {
-            let (job, opts) = status_args(args);
+            let (job, opts) = leading_positional(args);
             let args = options(opts, false)?;
             return client::inspect(args.config, args.host, job);
         }
@@ -319,7 +334,7 @@ mod tests {
             (vec![id, "--host", "FGX"], Some(id), Some("FGX")),
         ] {
             let args: Vec<_> = args.into_iter().map(String::from).collect();
-            let (job, opts) = status_args(&args);
+            let (job, opts) = leading_positional(&args);
             assert_eq!(job, expected_job);
             assert_eq!(options(opts, false).unwrap().host, expected_host);
         }

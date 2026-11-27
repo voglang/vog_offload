@@ -364,18 +364,21 @@ interruption and repeat application on a disposable worker.
 
 ## Full and selective smoke checks
 
-Provide one smoke entry point for a named worker. An operator can run
-the full suite after installation or an upgrade, a group after a policy
-change, or a single provider check after a quota reset. Full and focused
-runs select from the same named checks and use the same pass criteria.
-Illustrative invocations, with final CLI spelling open:
+Run the full suite with `voff smoke`. It uses the same worker selection
+as `voff status`. With one pairing, use it automatically. With several,
+select one with `--host NAME`. An external configuration can be supplied
+with `--config FILE`.
+A check name after `smoke` selects a focused run. Full and focused runs
+use the same checks and pass criteria.
 
-```text
-vog-offload smoke --host FGX all
-vog-offload smoke --host FGX lifecycle isolation
-vog-offload smoke --host FGX providers
-vog-offload smoke --host FGX provider/claude/fable
+```sh
+voff smoke
+voff smoke --host FGX
+voff smoke lifecycle --host FGX
 ```
+
+The current suite contains the lifecycle check. Planned selections include
+isolation, configured providers as a group, and individual provider routes.
 
 Include checks for transport and worker identity, a small real build,
 dispatch and reconnect with verified collection and cleanup, concurrent
@@ -385,7 +388,7 @@ the broker and records the resolved model. Selecting Fable exercises
 that route and its prerequisites without spending a call on Codex or
 GLM. Smoke jobs use synthetic inputs and clean up only their own jobs.
 
-For `all`, take the expected capabilities from the worker's deployment
+For the full suite, take the expected capabilities from the worker's deployment
 configuration. An expected provider with a broken login fails its check;
 a build-only worker lists providers as unconfigured. An explicit request
 for an unconfigured route must report that the request could not run.

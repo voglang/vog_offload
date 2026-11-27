@@ -41,7 +41,7 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("voff smoke lifecycle"), "{help}");
+    assert!(help.contains("voff smoke [lifecycle]"), "{help}");
     assert!(
         help.contains("On the submitter\n  voff submitter provision"),
         "{help}"

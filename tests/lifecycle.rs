@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,14 +27,16 @@ fn binary() -> PathBuf {
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("vog-lifecycle-{}-{stamp}", std::process::id()));
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "vog-lifecycle-{}-{stamp}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
@@ -235,6 +238,138 @@ fn cli_refuses_unknown_route_before_smoke_dispatch() {
     assert!(!result.status.success());
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown configured worker"), "{}", error);
+}
+
+#[test]
+fn smoke_help_describes_both_forms_and_rejects_unimplemented_groups() {
+    for args in [
+        ["smoke", "--help"].as_slice(),
+        &["smoke", "lifecycle", "--help"],
+    ] {
+        let result = Command::new(binary()).args(args).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let help = String::from_utf8_lossy(&result.stdout);
+        for phrase in [
+            "Usage: voff smoke [lifecycle]",
+            "full suite",
+            "--host NAME",
+            "--config CLIENT.json",
+            "--resume RECEIPT",
+        ] {
+            assert!(help.contains(phrase), "{help}");
+        }
+    }
+
+    let result = Command::new(binary())
+        .args(["smoke", "providers"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("unknown smoke group providers"), "{error}");
+    assert!(error.contains("Usage: voff smoke [lifecycle]"), "{error}");
+}
+
+#[test]
+fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
+    let fixture = Fixture::new();
+    let config_home = fixture.0.join("config");
+    let command = || {
+        let mut command = Command::new(binary());
+        command.arg("smoke").env("XDG_CONFIG_HOME", &config_home);
+        command
+    };
+    let error = command().output().unwrap();
+    assert!(!error.status.success(), "{error:?}");
+    assert!(String::from_utf8_lossy(&error.stderr).contains("no paired workers found"));
+
+    let worker_route = json!({
+        "ssh_alias":"test-alias", "worker":"test-worker", "account":"fixture",
+        // SSH exits before contacting any endpoint if its explicit config is absent.
+        "ssh_config": fixture.0.join("missing-ssh-config"),
+    });
+    let client_config = |hosts: Value| {
+        json!({
+            "state_dir": fixture.0.join("state"), "artifact_dir": fixture.0.join("data"),
+            "hosts": hosts,
+        })
+    };
+    let pair = |name: &str| {
+        let route = config_home.join("vog-offload").join(name);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&route)
+            .unwrap();
+        let config = client_config(json!({name: worker_route}));
+        fs::write(route.join("client.json"), config.to_string()).unwrap();
+    };
+    let failed_attempt = |command: &mut Command, expected_host: &str| {
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("SSH transport failed"), "{error}");
+        assert!(error.contains("open user config file"), "{error}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let path = PathBuf::from(
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("Lifecycle receipt: "))
+                .expect("lifecycle receipt path"),
+        );
+        let receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(receipt["host"], expected_host);
+        assert_eq!(receipt["selection"], "lifecycle");
+        path
+    };
+
+    pair("sole");
+    let receipt = failed_attempt(&mut command(), "sole");
+    assert_eq!(
+        failed_attempt(
+            command().args(["lifecycle", "--resume"]).arg(&receipt),
+            "sole"
+        ),
+        receipt,
+    );
+
+    pair("backup");
+    let error = command().output().unwrap();
+    assert!(!error.status.success(), "{error:?}");
+    assert!(
+        String::from_utf8_lossy(&error.stderr).contains("multiple paired workers (backup, sole)")
+    );
+    failed_attempt(command().args(["--host", "backup"]), "backup");
+
+    let explicit = fixture.write(
+        "external.json",
+        &client_config(json!({"external": worker_route})).to_string(),
+        0o600,
+    );
+    failed_attempt(
+        command().args(["lifecycle", "--config"]).arg(&explicit),
+        "external",
+    );
+    fs::write(
+        &explicit,
+        client_config(json!({"external": worker_route, "other": worker_route})).to_string(),
+    )
+    .unwrap();
+    let error = command().arg("--config").arg(&explicit).output().unwrap();
+    assert!(!error.status.success(), "{error:?}");
+    assert!(String::from_utf8_lossy(&error.stderr).contains("client config has multiple workers"));
+    failed_attempt(
+        command()
+            .arg("--config")
+            .arg(&explicit)
+            .args(["--host", "other"]),
+        "other",
+    );
+
+    fs::write(&explicit, client_config(json!({})).to_string()).unwrap();
+    let error = command().arg("--config").arg(&explicit).output().unwrap();
+    assert!(!error.status.success(), "{error:?}");
+    assert!(String::from_utf8_lossy(&error.stderr).contains("client config has no workers"));
 }
 
 #[test]

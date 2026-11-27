@@ -38,12 +38,12 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 | Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
-| Submitter | `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
+| Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
+| Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
 
-With one paired worker, `voff status` and `voff status JOB_ID` find
-its configuration automatically. With several, select one with
+With one paired worker, `voff status` and `voff smoke` find its
+configuration automatically. With several, select one with
 `--host NAME`. Use `--config CLIENT.json` for an external configuration.
-The lifecycle smoke takes both `--host NAME` and `--config CLIENT.json`.
 The restricted SSH endpoint uses `worker` internally and the controller
 starts `execute` for an accepted job. General workload submission and
 submitter cancellation are planned.
@@ -79,16 +79,20 @@ Pairing writes the connection files in the worker’s configuration directory.
 Starting a job creates its local receipt directory. Collecting the first
 verified artifact creates its artifact directory.
 
-## Run the lifecycle smoke
+## Run the smoke suite
 
 From a submitter paired with a worker, including a worker submitting
 to itself, run:
 
 ```sh
-voff smoke lifecycle --host lab --config /absolute/path/client.json
+voff smoke
 ```
 
-The command prints a local receipt path before contacting the worker.
+The suite currently contains one check, `lifecycle`. To run it by name,
+use `voff smoke lifecycle`. With multiple paired workers, select one with
+`voff smoke --host NAME`.
+
+The lifecycle check prints a local receipt path before contacting the worker.
 After an interruption, restart it with the same configuration and add
 `--resume /absolute/path/to/receipt`. The receipt stays in the configured
 state directory and the verified artifacts go in the configured artifact
@@ -285,8 +289,8 @@ With the FGX client configuration in place, run the following on FGX
 as the submitter. Use the same host entry for both commands.
 
 ```sh
-voff status --host FGX --config "$client_config"
-voff smoke lifecycle --host FGX --config "$client_config"
+voff status --host FGX
+voff smoke --host FGX
 ```
 
 Keep the emitted receipt outside the checkout alongside the isolation
