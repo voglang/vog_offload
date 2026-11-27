@@ -103,6 +103,29 @@ fn role_help_lists_subcommands_without_loading_worker_config() {
 }
 
 #[test]
+fn both_worker_authorization_routes_document_the_key_default_and_override() {
+    for route in [
+        ["--help"].as_slice(),
+        ["--admin-host", "fixture-admin", "--help"].as_slice(),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["worker", "authorize", "submitter"])
+            .args(route)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("provisioned public key"), "{help}");
+        assert!(help.contains("saved submitter name"), "{help}");
+        assert!(
+            help.contains("--public-key FILE (or - for stdin)"),
+            "{help}"
+        );
+    }
+}
+
+#[test]
 fn worker_status_help_runs_without_worker_state_or_credentials() {
     for flag in ["--help", "-h"] {
         let output = Command::new(env!("CARGO_BIN_EXE_voff"))

@@ -10,6 +10,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
+mod authorization;
+pub(crate) use authorization::authorization_input;
+
 const INSTALL_DIR: &str = "/Library/VogOffload";
 const LEDGER: &str = "authorized_keys";
 const ACCESS_LOCK: &str = ".access.lock";
@@ -26,6 +29,9 @@ const HELP: &str = "Usage:
   sudo voff worker revoke submitter [--name NAME] [--preview]
 
 In a terminal, enter omitted required inputs and confirm the displayed plan.
+Authorization uses the invoking user's provisioned public key when the name
+matches the saved submitter name. With both flags omitted, that name is the
+default. Pass --public-key FILE (or - for stdin) to use a different key.
 An expiry uses UTC. Without --expires, access lasts until revoked.
 The authorization binds an Ed25519 public key to the submitter's name.";
 
@@ -652,24 +658,21 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
             "application requires an interactive terminal (use --preview to see the plan)".into(),
         );
     }
-    let name = field("--name NAME", "Submitter name: ", name, interactive)?;
-    if !valid_name(&name) {
-        return Err("invalid submitter name".into());
-    }
     if expiry.is_some_and(|expiry| !valid_expiry(expiry)) {
         return Err("--expires requires a valid UTC time in YYYYMMDDHHMMSSZ form".into());
     }
-    let key = if action == "authorize" {
-        let path = field(
-            "--public-key FILE",
-            "Submitter Ed25519 public key file: ",
-            path,
-            interactive,
-        )?;
-        let key = read_public_key(&path)?;
-        Some(key[KEY_TYPE.len() + 1..key.len() - 1].to_owned())
+    let (name, key) = if action == "authorize" {
+        let (name, key) = authorization_input(name, path, interactive)?;
+        (
+            name,
+            Some(key[KEY_TYPE.len() + 1..key.len() - 1].to_owned()),
+        )
     } else {
-        None
+        let name = field("--name NAME", "Submitter name: ", name, interactive)?;
+        if !valid_name(&name) {
+            return Err("invalid submitter name".into());
+        }
+        (name, None)
     };
     let request = Request {
         name,

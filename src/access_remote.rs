@@ -11,7 +11,10 @@ const HELP: &str = "Usage:
 
 Use an OpenSSH alias that connects to a worker administrator on each host.
 Each route needs a verified host key and noninteractive sudo for the worker
-access command. Review the plans and confirm the reachable workers together.";
+access command. Review the plans and confirm the reachable workers together.
+Authorization uses the invoking user's provisioned public key when the name
+matches the saved submitter name. With both flags omitted, that name is the
+default. Pass --public-key FILE (or - for stdin) to use a different key.";
 
 const SSH_OPTIONS: &[&str] = &[
     "-T",
@@ -331,20 +334,15 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
             "application requires an interactive terminal (use --preview to see the plans)".into(),
         );
     }
-    let name = access::field("--name NAME", "Submitter name: ", opts.name, interactive)?;
-    if !access::valid_name(&name) {
-        return Err("invalid submitter name".into());
-    }
-    let public_key = if action == "authorize" {
-        let path = access::field(
-            "--public-key FILE",
-            "Submitter Ed25519 public key file: ",
-            opts.path,
-            interactive,
-        )?;
-        Some(access::read_public_key(&path)?)
+    let (name, public_key) = if action == "authorize" {
+        let (name, key) = access::authorization_input(opts.name, opts.path, interactive)?;
+        (name, Some(key))
     } else {
-        None
+        let name = access::field("--name NAME", "Submitter name: ", opts.name, interactive)?;
+        if !access::valid_name(&name) {
+            return Err("invalid submitter name".into());
+        }
+        (name, None)
     };
     let request = Request {
         action,

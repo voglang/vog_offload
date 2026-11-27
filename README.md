@@ -157,10 +157,29 @@ copy on your path.
    The system-wide Remote Login switch is managed in System Settings.
    The worker starts with an empty list of authorized submitter keys.
    Either role can be provisioned first.
-3. As an administrator on the worker, authorize each submitter separately:
+3. As an administrator on the worker, authorize each submitter separately.
+   On a Mac provisioned for both roles, use the saved submitter identity:
 
    ```sh
-   sudo voff worker authorize submitter --name mac1 --public-key /path/to/mac1.pub
+   sudo voff worker authorize submitter
+   ```
+
+   Accept the suggested submitter name to use its dedicated public key from
+   `~/.ssh/vog-offload/id_ed25519.pub` under your login account.
+
+   To authorize this submitter on a remote worker, run the following on
+   the submitter with the worker’s **administrator SSH alias**. The command
+   sends the public key over SSH and shows the grant for confirmation.
+   The administrative connection requires noninteractive sudo on the worker.
+
+   ```sh
+   voff worker authorize submitter --admin-host worker-admin
+   ```
+
+   Alternatively, give the worker administrator the saved submitter name
+   and a copy of its `.pub` file. On the worker, the administrator runs:
+
+   ```sh
    sudo voff worker authorize submitter --name mac2 --public-key /path/to/mac2.pub
    ```
 

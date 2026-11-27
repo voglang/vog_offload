@@ -293,6 +293,12 @@ then ask only for required values still missing. With no interactive
 input, report the missing flag. Show the resulting plan before asking
 for consent to apply it. Preview ends after showing the plan.
 
+For submitter authorization, use the invoking operator’s provisioned
+submitter name as the suggested name. When that name matches, the
+dedicated voff public key is available locally. For another submitter,
+ask for its public key. An explicit key takes precedence. The worker
+administrator reviews the name and key fingerprint before granting access.
+
 The `--name` flag names the role being provisioned. Provisioning a
 submitter creates one SSH key pair, reusable across workers. Its private
 key stays on that machine. Both roles default to the local hostname on
