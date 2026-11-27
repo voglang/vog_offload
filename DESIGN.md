@@ -232,13 +232,18 @@ input, report the missing flag. Show the resulting plan before asking
 for consent to apply it. Preview ends after showing the plan.
 
 The `--name` flag identifies the role being provisioned. A submitter
-selects its destination with `--worker`, and a worker binds a credential
-to the name supplied with `--submitter`.
+enrolls once per deployment and can submit to every worker in it. Worker
+provisioning establishes trust in that deployment. The submitter chooses
+the destination when running a job. Every worker authenticates the
+submitter before accepting a job and uses that identity for receipts
+and ownership checks. A reachable but unenrolled device is denied.
 
-Submitter setup asks who will submit before asking where jobs will run.
-For a new route, offer the submitting machine's local hostname as the
-identity. An operator can accept or override it. An existing route keeps
-its registered identity across a hostname change or a setup rerun.
+Submitter setup offers the submitting machine's local hostname as its
+initial name. The enrolled identity survives hostname changes and setup
+reruns. Qualify enrollment with two submitters and two workers. Add the
+second submitter after both workers are configured, and add a worker
+while one submitter is offline. Each enrolled submitter must be able to
+use both workers on reconnect and inspect only its own jobs.
 
 Proposed operator workflow: preview the changes for a role, apply them,
 then check readiness. Run the same workflow again after an interruption
