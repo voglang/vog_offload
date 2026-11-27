@@ -94,7 +94,14 @@ completed job in the first case to catch false waits.
 
 ### Execution isolation
 
-Proposed requirement: every submitted command and its descendants run
+Each execution host runs the controller under a dedicated, unprivileged
+worker account. This limits the controller's access to the operator's
+personal files and credentials even if it mishandles a job. An offload
+credential grants access only to the worker entry point. The administrator
+owns the launcher and policy configuration; the worker account can read
+them but cannot change them.
+
+Every submitted command and its descendants run
 inside a worker-enforced boundary scoped to that job. The trusted worker
 controller owns dispatch, receipts and cleanup outside that boundary.
 The job gets its own writable workspace and scratch space, read access
@@ -159,6 +166,13 @@ route cannot enforce the requested control, report it before dispatch.
   handshake does not establish that a model credential or toolchain works.
 
 ## Provisioning a worker
+
+Provision the account once per execution host. Submitter-only machines
+need only the client. The setup preview identifies the account, its
+permissions and any administrator action required. On rerun, verify the
+existing account before using it. The isolation smoke checks the identity
+of the running controller and verifies that it cannot read a synthetic
+owner-private file. Run the per-job isolation checks under that account.
 
 Proposed operator workflow: preview the changes for a role, apply them,
 then check readiness. Run the same workflow again after an interruption
