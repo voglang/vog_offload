@@ -31,9 +31,9 @@ and operator alerts. It uses the same job lifecycle as an ordinary build.
 
 Version the wire protocol, field definitions, validation and synthetic
 fixtures with the implementation. Put each deployment's inventory, SSH
-aliases, mode definitions, worker permission limits, toolchain
+aliases, allowed modes, worker permission limits, toolchain
 locations and broker routes in externally managed configuration. The
-submitter owns its inventory and job profile overrides. The worker
+submitter owns its inventory and selects the job mode. The worker
 administrator controls access to host paths, toolchains and credentials.
 SSH keys and provider tokens stay with SSH and the credential broker.
 Submitters use the XDG configuration base for route settings, the state
@@ -138,46 +138,33 @@ other job continues and that the next job starts with a fresh workspace.
 Measure startup, build and cleanup times separately. Qualify brokered
 model access separately from the standard build profile.
 
-### Execution modes and profile overrides
+### Execution modes
 
-A **mode** names a kind of job and supplies a predefined nono profile.
-A job defaults to the `standard` mode for builds and tests. A submitter
-can select a different mode, such as `llm` for brokered model access.
-Worker provisioning supplies a qualified standard profile. The operator
-can provision an ordinary worker without locating a policy file.
+The initial design has two modes. Each names a predefined nono policy.
 
-For each job, the submitter can use the mode's profile as supplied or
-override it with a custom nono profile. The override applies only to that
-job. It can remove access or request permissions beyond the mode's
-defaults. A trial author can version the custom profile alongside the
-trial and submit its contents with the job. Host-specific bindings
-remain under worker administration.
+| Mode | Use |
+| --- | --- |
+| `standard` (default) | Builds and tests using the job workspace and approved toolchain. The lifecycle smoke runs in this mode with network access blocked. |
+| `llm` | Model-backed jobs using an approved credential broker. |
 
-The worker administrator defines the maximum access permitted for each
-submitter and mode. Before accepting a job, the worker resolves the
-requested profile and checks its effective permissions against that
-limit. For example, a worker can accept a build profile that requests
-read access to an approved SDK and reject one that requests read access
-to another job's workspace. If the worker cannot establish or enforce
-the requested permissions, it rejects the job before execution and
-identifies the permission or profile setting that prevented acceptance.
+Provisioning installs the predefined policy used by the worker launcher.
+The operator supplies the nono executable. The submitter chooses a mode
+when submitting a job. The worker administrator controls which modes are
+available to each submitter. If the worker cannot enforce the selected
+mode or provide its required broker, it rejects the request before
+execution. The job receipt should record the mode and effective policy
+revision so replays can identify what ran.
 
-The receipt records the selected mode, the revision of its predefined
-profile, the digest of any submitted override, and the effective policy
-revision. These identify the policy used even if the mode's defaults
-change between runs. The lifecycle smoke uses a known profile so its
-results remain comparable.
+The current implementation runs the fixed lifecycle smoke in standard
+mode. Brokered execution and mode selection belong to the job submission
+milestone.
 
-The current prototype runs a fixed lifecycle smoke. Its provisioning
-flag `--profile PATH` supplies the smoke launcher's nono policy. Mode
-selection and job profile overrides belong to the submission protocol.
+### Future experiment-specific controls
 
-### Experiment-specific controls
-
-For a blind review, the submitter can select the `llm` mode and supply
-a versioned `blind-review` profile that restricts access to answers and
-external lookup. Each trial arm can then identify its controls from its
-job definition and check the effective policy recorded in the receipt.
+Supplementing or replacing a mode's nono configuration is deferred. In a
+later iteration a trial author could request a versioned profile for one
+job. The worker would check its effective permissions against its limits
+before accepting it and record any accepted override in the receipt.
 
 For a blind review, demonstrate that the configured model can answer an
 ordinary prompt and the agent can inspect the supplied fixture. Pair this

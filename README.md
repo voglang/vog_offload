@@ -121,8 +121,9 @@ copy on your path.
 2. On each worker Mac, run `sudo voff worker provision`. Press Return to
    accept the local hostname or use `--name` to choose a worker name.
    Without a terminal, the first run defaults to the local hostname.
-   Reruns keep the saved worker name. Supply the approved lifecycle
-   profile and the nono executable. Review the proposed changes and
+   Reruns keep the saved worker name. Supply the path to the nono
+   executable. The installer includes the standard sandbox policy used
+   by the lifecycle smoke. Review the proposed changes and
    confirm before provisioning proceeds. To see
    the plan without applying it, run `voff worker provision --preview`
    as your regular user. A new worker starts with an empty access list.

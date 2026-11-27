@@ -14,6 +14,8 @@ done
 nono=$1
 profile=$2
 workspace=$3
+# Resolve Apple's make shim before isolation so the job needs no xcrun cache.
+make_tool=$(/usr/bin/xcrun --no-cache --find make)
 cd "$workspace"
 exec "$nono" wrap --silent --no-diagnostics --profile "$profile" \
     --workdir "$workspace" --allow "$workspace" --block-net -- /bin/sh -ec '
@@ -30,5 +32,5 @@ exec "$nono" wrap --silent --no-diagnostics --profile "$profile" \
 artifact.txt: input.txt
 	/usr/bin/tr a-z A-Z < input.txt > artifact.txt
 makefile
-        /usr/bin/make -f lifecycle.mk artifact.txt
-    '
+        "$1" -f lifecycle.mk artifact.txt
+    ' lifecycle-nono "$make_tool"

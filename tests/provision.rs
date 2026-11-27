@@ -1,6 +1,8 @@
 mod common;
 
 use common::run_in_terminal;
+#[cfg(target_os = "macos")]
+use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -114,6 +116,7 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
         assert!(!help.contains("--submitter"), "{help}");
         assert!(!help.contains("--worker"), "{help}");
         assert!(!help.contains("--public-key"), "{help}");
+        assert!(!help.contains("--profile"), "{help}");
         assert!(help.contains("voff worker authorize submitter"), "{help}");
         assert!(help.contains("--preview"), "{help}");
         assert!(help.contains("sudo voff worker provision"), "{help}");
@@ -130,6 +133,23 @@ fn rejects_an_unknown_worker_option() {
     assert!(!output.status.success(), "{output:?}");
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("--unsupported-option"), "{error}");
+}
+
+#[test]
+fn worker_provision_rejects_a_custom_profile() {
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args([
+            "worker",
+            "provision",
+            "--profile",
+            "custom.json",
+            "--preview",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown option --profile"));
 }
 
 #[test]
@@ -195,7 +215,7 @@ fn missing_worker_provision_values_report_flags_without_a_terminal() {
     assert!(!output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("--profile"), "{error}");
+    assert!(error.contains("--nono"), "{error}");
     assert!(error.contains("interactive terminal"), "{error}");
 }
 
@@ -325,14 +345,16 @@ fn submitter_commands_reject_repeated_preview_and_missing_name_values() {
 #[cfg(target_os = "macos")]
 #[test]
 fn previews_worker_provisioning_and_checks_apply_at_eof() {
-    let fixture = Fixture::new();
-    let profile = fixture.0.join("lifecycle profile.json");
-    fs::write(&profile, "{}\n").unwrap();
     let run = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_voff"))
-            .args(["worker", "provision", "--name", "synthetic", "--profile"])
-            .arg(&profile)
-            .args(["--nono", "/usr/bin/true"])
+            .args([
+                "worker",
+                "provision",
+                "--name",
+                "synthetic",
+                "--nono",
+                "/usr/bin/true",
+            ])
             .args(extra)
             .stdin(Stdio::null())
             .output()
@@ -344,6 +366,11 @@ fn previews_worker_provisioning_and_checks_apply_at_eof() {
     let plan = String::from_utf8(preview.stdout).unwrap();
     assert!(plan.contains("Worker synthetic\n"), "{plan}");
     assert!(plan.contains("vogworker"), "{plan}");
+    let profile_hash = Sha256::digest(include_bytes!("../scripts/lifecycle-profile.json"));
+    assert!(
+        plan.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
+        "{plan}"
+    );
     assert!(plan.contains("Preview only"), "{plan}");
     assert!(!plan.contains("Apply this plan?"), "{plan}");
 

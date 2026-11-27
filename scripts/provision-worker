@@ -1,5 +1,5 @@
 #!/bin/bash
-# Embedded by the CLI. The first two arguments are supplied by the CLI.
+# Embedded by the CLI. The first three arguments are supplied by the CLI.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 077
@@ -18,20 +18,22 @@ prompt_missing() {
     [[ -n "${!variable}" ]] || fail "$requirement"
 }
 
-[ "$#" -ge 2 ] || fail 'missing embedded installer inputs'
+[ "$#" -ge 3 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
-shift 2
+profile=$3
+shift 3
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff worker provision [--name NAME] [--profile PATH] [--nono PATH] [--preview]
+Usage: voff worker provision [--name NAME] [--nono PATH] [--preview]
 
-Provision this Mac as a worker for the fixed lifecycle smoke. Supply absolute
-paths to the lifecycle profile and nono executable. In a terminal, provisioning
-prompts for omitted inputs. Press Return at the worker name prompt to use the
-local hostname. Without a terminal, the hostname is the default. Use --name
-to choose a different name on first run. Reruns keep the installed name.
+Provision this Mac as a worker for the fixed lifecycle smoke. Supply the absolute
+path to the nono executable. Provisioning installs the bundled nono policy.
+In a terminal, provisioning prompts for omitted inputs. Press Return at the
+worker name prompt to use the local hostname. Without a terminal, the hostname
+is the default. Use --name to choose a different name on first run. Reruns keep
+the installed name.
 Use --preview to inspect the plan without sudo. To apply, run
 sudo voff worker provision. You will review the plan and confirm before
 any changes are made.
@@ -41,13 +43,12 @@ HELP
     exit 0
 fi
 
-worker= profile= nono= preview=no
+worker= nono= preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --name|--profile|--nono)
+        --name|--nono)
             case "$1" in
                 --name) option=worker ;;
-                --profile) option=profile ;;
                 --nono) option=nono ;;
             esac
             [[ -z "${!option}" && -n "${2-}" && "$2" != --* ]] ||
@@ -106,18 +107,19 @@ digest() {
 
 check_inputs() {
     local source
-    for source in "$binary" "$nono" "$profile"; do
+    for source in "$binary" "$nono"; do
         [[ "$source" = /* && "$source" != *[[:cntrl:]]* ]] ||
-            fail 'binary, nono and profile paths must be absolute'
+            fail 'binary and nono paths must be absolute'
         [ -f "$source" ] && [ -s "$source" ] || fail "missing or empty regular input $source"
     done
     [ -x "$binary" ] || fail "binary is not executable at $binary"
     [ -x "$nono" ] || fail "nono is not executable at $nono"
     [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
+    [ -n "$profile" ] || fail 'missing embedded lifecycle policy'
 
     binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
-    profile_hash=$(read_source "$profile" | digest) || fail "cannot read $profile"
+    profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
 }
 
 # Existing destinations must be the expected kind, protected from writes by
@@ -176,6 +178,7 @@ render_launcher() {
 #!/bin/sh
 set -eu
 [ "\$#" -eq 1 ] || exit 2
+export HOME=$home
 exec $install_dir/lifecycle-nono $install_dir/nono $install_dir/lifecycle-profile.json "\$1"
 LAUNCHER
 }
@@ -462,7 +465,6 @@ preflight() {
 }
 
 choose_worker_name
-prompt_missing profile 'missing --profile PATH' 'Lifecycle profile (absolute path)'
 prompt_missing nono 'missing --nono PATH' 'nono executable (absolute path)'
 [ "$platform" = Darwin ] || fail 'worker provisioning requires macOS'
 check_inputs
@@ -476,7 +478,7 @@ Worker provisioning plan
   Fixed lifecycle-only worker at $install_dir
   Binary SHA-256 $binary_hash
   nono SHA-256 $nono_hash from $nono
-  Policy SHA-256 $profile_hash from $profile
+  Bundled nono policy SHA-256 $profile_hash
   Account-only SSH rule $sshd_rule
   Public-key authentication, a forced command, no forwarding or PTY
   Remote Login and its access list remain under administrator control
@@ -539,7 +541,7 @@ stage_input() {
 
 stage_input "$binary" "$binary_hash" "$stage/vog-offload"
 stage_input "$nono" "$nono_hash" "$stage/nono"
-stage_input "$profile" "$profile_hash" "$stage/lifecycle-profile.json"
+printf '%s' "$profile" >"$stage/lifecycle-profile.json"
 printf '%s' "$recipe" >"$stage/lifecycle-nono"
 render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"

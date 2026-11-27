@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCRIPT: &str = include_str!("../scripts/provision-worker");
 const RECIPE: &str = include_str!("../scripts/lifecycle-nono");
+const PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
 
 struct WorkerFixture {
     root: PathBuf,
@@ -69,7 +70,6 @@ impl WorkerFixture {
             "Match User other\n    ForceCommand /usr/bin/true\nMatch all\n",
         )
         .unwrap();
-        fs::write(fixture.root.join("policy.json"), "{}\n").unwrap();
         let output = Command::new("/usr/bin/ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(fixture.root.join("submitter"))
@@ -227,16 +227,13 @@ exec /bin/mv "$@"
                 &self.script,
                 "provision-worker",
             ])
-            .args(["/usr/bin/true", RECIPE]);
+            .args(["/usr/bin/true", RECIPE, PROFILE]);
         command
     }
 
     fn command_with_paths(&self) -> Command {
         let mut command = self.command();
-        command
-            .arg("--profile")
-            .arg(self.root.join("policy.json"))
-            .args(["--nono", "/usr/bin/true"]);
+        command.args(["--nono", "/usr/bin/true"]);
         command
     }
 
@@ -270,21 +267,18 @@ impl Drop for WorkerFixture {
 #[test]
 fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     let fixture = WorkerFixture::new();
-    let profile = fixture.root.join("policy.json");
     let preview = run_in_terminal(
-        fixture
-            .command()
-            .args(["--name", "FGX-test", "--nono", "/usr/bin/true", "--preview"]),
-        format!("{}\n", profile.display()).as_bytes(),
+        fixture.command().args(["--name", "FGX-test", "--preview"]),
+        b"/usr/bin/true\n",
     );
     assert!(preview.status.success(), "{preview:?}");
     let prompts = String::from_utf8_lossy(&preview.stderr);
-    assert!(prompts.contains("Lifecycle profile"), "{prompts}");
+    assert_eq!(prompts, "nono executable (absolute path): ");
     for field in [
         "Worker name:",
         "Submitter name:",
         "public key",
-        "nono executable",
+        "Lifecycle profile",
     ] {
         assert!(!prompts.contains(field), "{prompts}");
     }
@@ -297,20 +291,14 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     assert!(plan.contains("Preview only"), "{plan}");
     assert!(!plan.contains("Apply this plan?"), "{plan}");
 
-    let declined = run_in_terminal(
-        &mut fixture.command(),
-        format!("FGX-test\n{}\n/usr/bin/true\nn\n", profile.display()).as_bytes(),
-    );
+    let declined = run_in_terminal(&mut fixture.command(), b"FGX-test\n/usr/bin/true\nn\n");
     assert!(declined.status.success(), "{declined:?}");
     let prompts = String::from_utf8_lossy(&declined.stderr);
-    for field in [
-        "Worker name [Fixture-Mac]:",
-        "Lifecycle profile",
-        "nono executable",
-    ] {
+    for field in ["Worker name [Fixture-Mac]:", "nono executable"] {
         assert!(prompts.contains(field), "{prompts}");
     }
     assert!(!prompts.contains("Submitter name:") && !prompts.contains("public key"));
+    assert!(!prompts.contains("Lifecycle profile"), "{prompts}");
     let plan = String::from_utf8_lossy(&declined.stdout);
     let summary = plan.find("Worker FGX-test\n").unwrap();
     assert!(summary < plan.find("Apply this plan?").unwrap(), "{plan}");
@@ -426,6 +414,21 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     let stdout = String::from_utf8_lossy(&completed.stdout);
     assert!(stdout.contains("Worker installation applied."), "{stdout}");
     assert!(stdout.contains("Add vogworker to the existing Remote Login access list"));
+    let installed_profile = fixture.root.join("install/lifecycle-profile.json");
+    assert_eq!(fs::read(&installed_profile).unwrap(), PROFILE.as_bytes());
+    assert_eq!(
+        fs::metadata(&installed_profile)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    let launcher = fs::read_to_string(fixture.root.join("install/launch-lifecycle")).unwrap();
+    assert!(launcher.contains(&format!(
+        "export HOME={}/data/home\n",
+        fixture.root.display()
+    )));
     assert_eq!(fs::read(identity).unwrap(), reserved_identity);
     assert!(fs::read(&authorized_keys).unwrap().is_empty());
     assert_eq!(
@@ -454,6 +457,21 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(String::from_utf8_lossy(&repeat.stdout).contains("No changes applied."));
     assert_eq!(fs::read_to_string(&authorized_keys).unwrap(), ledger);
     assert!(!fixture.root.join("install/.access-initializing").exists());
+
+    fs::write(&installed_profile, "{}\n").unwrap();
+    let profile_drift = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(!profile_drift.status.success(), "{profile_drift:?}");
+    let error = String::from_utf8_lossy(&profile_drift.stderr);
+    assert!(
+        error.contains("existing file differs") && error.contains("lifecycle-profile.json"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&installed_profile).unwrap(), "{}\n");
+    fs::write(&installed_profile, PROFILE).unwrap();
 
     let backup = fixture.root.join("ledger-backup");
     fs::rename(&authorized_keys, &backup).unwrap();

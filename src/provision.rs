@@ -2,6 +2,7 @@ use std::{env, ffi::OsString, os::unix::process::CommandExt, process::Command};
 
 const WORKER_SCRIPT: &str = include_str!("../scripts/provision-worker");
 const LIFECYCLE_RECIPE: &str = include_str!("../scripts/lifecycle-nono");
+const LIFECYCLE_PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
 
 fn shell(script: &str, command_name: &str) -> Command {
@@ -28,6 +29,7 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
     let error = command
         .arg(executable)
         .arg(LIFECYCLE_RECIPE)
+        .arg(LIFECYCLE_PROFILE)
         .args(args)
         .exec();
     Err(format!("start worker provisioning: {error}"))

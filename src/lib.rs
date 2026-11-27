@@ -19,7 +19,7 @@ On the submitter
   voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
 
 On the worker as administrator
-  voff worker provision [--name NAME] [OPTIONS] [--preview]
+  voff worker provision [--name NAME] [--nono PATH] [--preview]
   voff worker authorize submitter [--name NAME] [--public-key FILE] [--expires UTC] [--admin-host ALIAS ...] [--preview]
   voff worker revoke submitter [--name NAME] [--admin-host ALIAS ...] [--preview]
 
