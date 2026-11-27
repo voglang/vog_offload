@@ -6,7 +6,10 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
 struct Fixture {
     root: PathBuf,
@@ -20,10 +23,11 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("vog-submitter-{}-{timestamp}", std::process::id()));
+        let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "vog-submitter-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
         let home = root.join("fixture home");
         DirBuilder::new()
             .recursive(true)
