@@ -1,6 +1,7 @@
 mod access;
 mod access_remote;
 mod client;
+mod local_address;
 mod provision;
 mod worker;
 
@@ -217,6 +218,16 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [cmd, config, submitter] if cmd == "__discover-worker" => {
             let name = client::discover_worker(Path::new(config), submitter)?;
             println!("{name}");
+        }
+        [cmd, address] if cmd == "__is-local-address" => {
+            println!(
+                "{}",
+                if local_address::is_local(address) {
+                    "local"
+                } else {
+                    "unknown"
+                }
+            );
         }
         [cmd, suite, opts @ ..] if cmd == "smoke" && suite == "lifecycle" => {
             let args = options(opts, true)?;

@@ -289,7 +289,9 @@ Workers use the authenticated identity for job receipts and ownership
 checks. Run `voff submitter provision` and `voff worker provision` on the
 machine taking each role. On the submitter, `voff submitter pair worker`
 uses the address and verified SSH host key to query the authenticated
-worker for its provisioned name. Show that name and address together
+worker for its provisioned name. For self-offload, select the local SSH
+server’s public key when all resolved addresses are local. Keep the
+operator’s address in the saved connection. Show that name and address together
 before saving the pairing. An explicit `--worker NAME` allows a
 submitter to prepare a pairing while the worker is offline or before
 authorization. The worker administrator grants access separately

@@ -53,6 +53,12 @@ impl Fixture {
             &helper,
             r#"#!/bin/bash
 set -eu
+if [[ "$1" == __is-local-address ]]; then
+    [[ $# == 2 ]]
+    printf '%s\n' "$2" > "$fixture_root/address-probe"
+    printf '%s\n' "${fixture_address_classification:-unknown}"
+    exit "${fixture_address_probe_status:-0}"
+fi
 [[ $# == 3 && "$1" == __discover-worker && "$3" == fixture-operator ]]
 config=$2
 printf '%s\n' "${config%/*}" > "$fixture_root/probe-path"
@@ -215,6 +221,126 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
     assert!(!fixture.home.join(".config/vog-offload/local").exists());
     assert!(!fixture.home.join(".config/vog-offload/remote").exists());
     assert!(!fixture.home.join(".local").exists());
+}
+
+#[test]
+fn confirmed_self_addresses_use_the_local_host_key_without_rewriting_the_route() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    for address in ["self.example-tailnet.ts.net", "100.64.0.9"] {
+        let preview = fixture
+            .configured_route("self-worker", address)
+            .env("fixture_address_classification", "local")
+            .arg("--preview")
+            .output()
+            .unwrap();
+        assert!(preview.status.success(), "{preview:?}");
+        assert!(preview.stderr.is_empty(), "{preview:?}");
+        let plan = String::from_utf8_lossy(&preview.stdout);
+        assert!(plan.contains(&format!("vogworker@{address}:22")), "{plan}");
+        assert!(
+            plan.contains(&format!(
+                "Pin the SSH host key from {}",
+                fixture.host_key.display()
+            )),
+            "{plan}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("address-probe")).unwrap(),
+            format!("{address}\n")
+        );
+    }
+
+    let address = "self.example-tailnet.ts.net";
+    let applied = run_in_terminal(
+        fixture
+            .route()
+            .args(["--address", address])
+            .env("fixture_address_classification", "local")
+            .env("fixture_discovery_address", address)
+            .env("fixture_discovered_worker", "self-worker"),
+        b"y\n",
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    fixture.assert_probe_cleaned();
+    let worker = fixture.home.join(".config/vog-offload/self-worker");
+    let ssh_config = fs::read_to_string(worker.join("ssh_config")).unwrap();
+    assert!(
+        ssh_config.contains(&format!("HostName {address}\n")),
+        "{ssh_config}"
+    );
+}
+
+#[test]
+fn explicit_key_skips_address_classification_and_failed_probes_require_a_pin() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let pairing = || {
+        let mut command = fixture.configured_route("named-worker", "worker.example");
+        command
+            .env("fixture_address_classification", "local")
+            .env("fixture_address_probe_status", "1")
+            .arg("--preview");
+        command
+    };
+    let explicit = pairing().args(["--host-key", "host.pub"]).output().unwrap();
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(!fixture.root.join("address-probe").exists());
+
+    let failed = pairing().output().unwrap();
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(failed.stdout.is_empty(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("requires --host-key FILE"));
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("address-probe")).unwrap(),
+        "worker.example\n"
+    );
+}
+
+#[test]
+fn missing_self_host_key_prompts_for_an_explicit_pin_and_unsafe_defaults_fail() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let pairing = || {
+        let mut command = fixture.configured_route("named-worker", "self.example");
+        command
+            .env("fixture_address_classification", "local")
+            .arg("--preview");
+        command
+    };
+    let backup_key = fixture.root.join("verified.pub");
+    fs::rename(&fixture.host_key, &backup_key).unwrap();
+    let missing = pairing().output().unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        error.contains("no local OpenSSH Ed25519 host public key"),
+        "{error}"
+    );
+    assert!(error.contains("Supply --host-key FILE"), "{error}");
+
+    let supplied = run_in_terminal(&mut pairing(), b"verified.pub\n");
+    assert!(supplied.status.success(), "{supplied:?}");
+    let prompts = String::from_utf8_lossy(&supplied.stderr);
+    assert!(prompts.contains("Supply --host-key FILE"), "{prompts}");
+    assert!(
+        prompts.ends_with("Independently verified Ed25519 host public key file: "),
+        "{prompts}"
+    );
+    let plan = String::from_utf8_lossy(&supplied.stdout);
+    assert!(
+        plan.contains(&format!(
+            "Pin the SSH host key from {}",
+            backup_key.display()
+        )),
+        "{plan}"
+    );
+
+    std::os::unix::fs::symlink(&backup_key, &fixture.host_key).unwrap();
+    let unsafe_default = pairing().output().unwrap();
+    assert!(!unsafe_default.status.success(), "{unsafe_default:?}");
+    assert!(unsafe_default.stdout.is_empty(), "{unsafe_default:?}");
+    assert!(String::from_utf8_lossy(&unsafe_default.stderr).contains("symbolic link"));
 }
 
 #[test]

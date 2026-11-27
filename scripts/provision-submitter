@@ -11,9 +11,11 @@ Usage: voff submitter pair worker [--worker NAME] [--address HOST] [--host-key F
 Run on the submitter to save a worker's address and SSH host key for the
 identity created by voff submitter provision.
 Supply --address HOST when running without a terminal.
-For a remote worker, provide its independently verified Ed25519 host public
-key file. For localhost, 127.0.0.1 or ::1, the default key comes from the local
-OpenSSH server.
+For loopback and addresses confirmed to belong to this machine, pairing can
+use the local OpenSSH server's Ed25519 host public key. If the local key is
+missing, provide an independently verified key file. Remote or unconfirmed
+addresses always need an independently verified key file. Use --host-key FILE
+to supply the file explicitly.
 After the worker administrator runs voff worker authorize submitter, pairing
 discovers the worker name over pinned SSH. Supply --worker NAME to pair offline
 or before authorization.
@@ -448,16 +450,33 @@ reject_per_worker_identity() {
     fi
 }
 
+address_is_local() {
+    [[ "$address" == 127.0.0.1 || "$address" == ::1 ]] && return 0
+    local classification
+    classification=$("${VOFF_PAIR_EXE:?missing worker discovery executable}" __is-local-address "$address" </dev/null) &&
+        [[ "$classification" == local ]]
+}
+
 read_host_key() {
-    if [[ "$address" != 127.0.0.1 && "$address" != ::1 ]]; then
-        prompt_missing host_key 'a remote worker requires --host-key FILE with its independently verified Ed25519 public key' \
-            'Independently verified Ed25519 host public key file'
-    fi
     if [[ -z "$host_key" ]]; then
-        host_key=/etc/ssh/ssh_host_ed25519_key.pub
-        owned_path /etc/ssh directory 0 owner-write
-        owned_path "$host_key" file 0 owner-write
-    elif [[ "$host_key" != /* ]]; then
+        local prompt='Independently verified Ed25519 host public key file'
+        if address_is_local; then
+            host_key=/etc/ssh/ssh_host_ed25519_key.pub
+            if present "$host_key"; then
+                owned_path /etc/ssh directory 0 owner-write
+                owned_path "$host_key" file 0 owner-write
+            else
+                local missing_key=$host_key
+                host_key=''
+                local guidance="no local OpenSSH Ed25519 host public key at $missing_key. Supply --host-key FILE"
+                if [[ -t 0 ]]; then printf '%s\n' "$guidance" >&2; fi
+                prompt_missing host_key "$guidance" "$prompt"
+            fi
+        else
+            prompt_missing host_key 'a remote or unconfirmed worker requires --host-key FILE with its independently verified Ed25519 public key' "$prompt"
+        fi
+    fi
+    if [[ "$host_key" != /* ]]; then
         host_key=$PWD/$host_key
     fi
     [[ -f "$host_key" && -r "$host_key" ]] || fail "expected a readable host public key at $host_key"

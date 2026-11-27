@@ -243,6 +243,10 @@ fn submitter_and_pairing_help_describe_their_own_inputs() {
     assert!(help.contains("--address HOST"), "{help}");
     assert!(help.contains("--host-key FILE"), "{help}");
     assert!(
+        help.contains("addresses confirmed to belong to this machine"),
+        "{help}"
+    );
+    assert!(
         help.contains("discovers the worker name over pinned SSH"),
         "{help}"
     );
