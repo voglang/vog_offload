@@ -165,6 +165,44 @@ route cannot enforce the requested control, report it before dispatch.
   policies. Record actual versions and capabilities. A successful SSH
   handshake does not establish that a model credential or toolchain works.
 
+## Monitoring, failures and completion
+
+Keep three timestamps visible: the submitter's last contact with the
+worker, the controller's last observation of the workload process, and
+the last observed work activity with its source. Sources can include
+stdout/stderr growth, a declared result file changing, or a structured
+milestone such as a gate starting. Milestones are optional workload
+reports. Activity is evidence of work, not a percentage-complete estimate.
+Expose timestamps and counters without publishing private output.
+
+The worker records job transitions durably, with ordered event IDs.
+Expose a status snapshot and a resumable watch with a cursor. A client
+that was asleep can recover exits and failures even if the whole run
+occurred between polls. If contact is lost, show the last confirmed
+state, its age and the observation gap. A quiet interval can trigger a
+new check of process and activity signals. Report sustained silence as
+attention-worthy according to the caller's threshold. Silence alone
+never cancels or redispatches a command.
+
+Record the attempt's terminal outcome, including exit code, signal or
+enforced deadline when known. Preserve an unknown outcome when the
+controller cannot establish it. Track collection, local digest
+verification and remote cleanup separately so a collection failure after
+a successful exit can be retried without executing the workload again.
+Receipts for these operations identify the job and execution attempt.
+
+The eval harness consumes these observations and decides which updates
+to post. In its own delivery record it distinguishes an event observed,
+a notification queued and a notification acknowledged. Retain pending
+events across reconnect and deduplicate by event ID. Immediate delivery
+while the submitter is offline requires a separately reachable subscriber.
+
+Include a selectable monitoring smoke. Use a quiet fixture that writes
+its declared output, a silent fixture that exits nonzero, and a client
+which disconnects before exit. Verify activity attribution, recovery of
+the terminal event from the saved cursor, and one operator-visible
+notification when the harness exercises its delivery integration.
+
 ## Provisioning a worker
 
 Provision the account once per execution host. Submitter-only machines
