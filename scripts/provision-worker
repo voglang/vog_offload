@@ -30,7 +30,9 @@ Usage: voff worker provision [--name NAME] [--profile PATH] [--nono PATH] [--pre
 Provision this Mac as a worker for the fixed lifecycle smoke. Supply the
 worker name and absolute paths to the lifecycle profile and nono executable.
 In a terminal, provisioning prompts for omitted required inputs.
-Use --preview to inspect the plan. Apply requires root and confirmation.
+Use --preview to inspect the plan without sudo. To apply, run
+sudo voff worker provision. You will review the plan and confirm before
+any changes are made.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
@@ -61,6 +63,13 @@ while [ "$#" -gt 0 ]; do
         *) fail "unknown option $1" ;;
     esac
 done
+
+if [ "$preview" = no ]; then
+    confirmation='You will review the plan and confirm before any changes are made.'
+    [ "$EUID" -eq 0 ] ||
+        fail "Apply requires administrator privileges. Rerun sudo voff worker provision with the same options. $confirmation"
+    printf '%s\n' "$confirmation" >&2
+fi
 
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
 prompt_missing worker 'missing --name NAME' 'Worker name'
@@ -428,8 +437,6 @@ if ! IFS= read -r answer || [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]
     printf '\n%s\n' 'No changes applied.'
     exit 0
 fi
-[ "$EUID" -eq 0 ] || fail 'apply requires root. Rerun the same command with sudo.'
-
 changed=0
 ensure_directory() {
     if ! exists "$1"; then

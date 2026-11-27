@@ -119,8 +119,11 @@ copy on your path.
    submitter name to the worker administrator. Keep the private key on
    its machine.
 2. On each worker Mac, run `sudo voff worker provision`. Supply the worker
-   name, the approved lifecycle profile, and the nono executable. A new
-   worker starts with an empty access list. Either role can be provisioned first.
+   name, the approved lifecycle profile, and the nono executable. Review
+   the proposed changes and confirm before provisioning proceeds. To see
+   the plan without applying it, run `voff worker provision --preview`
+   as your regular user. A new worker starts with an empty access list.
+   Either role can be provisioned first.
 3. As an administrator on the worker, authorize each submitter separately:
 
    ```sh

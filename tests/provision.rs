@@ -1,3 +1,6 @@
+mod common;
+
+use common::run_in_terminal;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -113,6 +116,7 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
         assert!(!help.contains("--public-key"), "{help}");
         assert!(help.contains("voff worker authorize submitter"), "{help}");
         assert!(help.contains("--preview"), "{help}");
+        assert!(help.contains("sudo voff worker provision"), "{help}");
     }
 }
 
@@ -193,6 +197,34 @@ fn missing_worker_provision_values_report_flags_without_a_terminal() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("--profile"), "{error}");
     assert!(error.contains("interactive terminal"), "{error}");
+}
+
+#[test]
+fn worker_apply_requires_sudo_before_prompting() {
+    // Exercise the actual CLI without applying worker changes.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let output = run_in_terminal(
+        Command::new(env!("CARGO_BIN_EXE_voff")).args(["worker", "provision"]),
+        b"",
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("requires administrator privileges"),
+        "{error}"
+    );
+    assert!(
+        error.contains("sudo voff worker provision with the same options"),
+        "{error}"
+    );
+    assert!(
+        error.contains("You will review the plan and confirm before any changes are made."),
+        "{error}"
+    );
+    assert!(!error.contains("Worker name:"), "{error}");
 }
 
 #[test]
@@ -292,7 +324,7 @@ fn submitter_commands_reject_repeated_preview_and_missing_name_values() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn previews_worker_provisioning_and_declines_apply_at_eof() {
+fn previews_worker_provisioning_and_checks_apply_at_eof() {
     let fixture = Fixture::new();
     let profile = fixture.0.join("lifecycle profile.json");
     fs::write(&profile, "{}\n").unwrap();
@@ -315,8 +347,17 @@ fn previews_worker_provisioning_and_declines_apply_at_eof() {
     assert!(plan.contains("Preview only"), "{plan}");
     assert!(!plan.contains("Apply this plan?"), "{plan}");
 
-    let declined = run(&[]);
-    assert!(declined.status.success(), "{declined:?}");
-    let output = String::from_utf8(declined.stdout).unwrap();
-    assert!(output.contains("No changes applied."), "{output}");
+    let apply = run(&[]);
+    if unsafe { libc::geteuid() } == 0 {
+        assert!(apply.status.success(), "{apply:?}");
+        let error = String::from_utf8_lossy(&apply.stderr);
+        assert!(error.contains("review the plan and confirm"), "{error}");
+        let output = String::from_utf8(apply.stdout).unwrap();
+        assert!(output.contains("No changes applied."), "{output}");
+    } else {
+        assert!(!apply.status.success(), "{apply:?}");
+        assert!(apply.stdout.is_empty(), "{apply:?}");
+        let error = String::from_utf8_lossy(&apply.stderr);
+        assert!(error.contains("sudo voff worker provision"), "{error}");
+    }
 }
