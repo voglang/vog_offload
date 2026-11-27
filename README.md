@@ -6,9 +6,10 @@ Surplex is the working proof of concept. This repository starts with the
 requirements learned from using it for builds, reviews and blind evals.
 
 The first Rust implementation exercises the lifecycle of two synthetic
-builds. General workload submission, provider smokes and provisioning
-belong to later work. The [design and acceptance criteria](DESIGN.md)
-describe the intended service.
+builds. Provisioning supports submitters on macOS and Linux and workers
+on macOS. General workload submission and provider smokes belong to
+later work. The [design and acceptance criteria](DESIGN.md) describe
+the intended service.
 
 ## Build and test
 
@@ -19,9 +20,24 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The installed binary is `vog-offload`. The client uses OpenSSH. A
-worker running the supplied smoke recipe needs nono, make and the
-system text utilities. Cargo is a build-time dependency.
+Use `voff` in the terminal. The existing `vog-offload` name also works.
+The client uses OpenSSH. A worker running the supplied smoke recipe
+needs nono, make and the system text utilities. Cargo is a build-time dependency.
+
+## Operator commands
+
+| Command | Purpose |
+| --- | --- |
+| `voff provision submitter` | Prepare the current user's credential, SSH route and client configuration for a worker. |
+| `voff provision worker` | Show the administrator the account, files and SSH access to be installed, then ask for confirmation. |
+| `voff jobs` | List the authenticated submitter’s jobs on a configured worker. |
+| `voff status JOB_ID` | Inspect one job and its retained execution record. |
+| `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
+
+Use `--host NAME --config CLIENT.json` with jobs, status and smoke.
+The restricted SSH endpoint uses `worker` internally and the controller
+starts `execute` for an accepted job. General workload submission and
+submitter cancellation are planned.
 
 ## Run the lifecycle smoke
 
@@ -29,7 +45,7 @@ From a machine with a provisioned route, including a worker submitting
 to itself, run:
 
 ```sh
-vog-offload smoke lifecycle --host lab --config /absolute/path/client.json
+voff smoke lifecycle --host lab --config /absolute/path/client.json
 ```
 
 The command prints a local receipt path before contacting the worker.
@@ -47,8 +63,8 @@ A fresh client can list the submitter's jobs or inspect one job using
 the same route:
 
 ```sh
-vog-offload jobs --host lab --config /absolute/path/client.json
-vog-offload status JOB_ID --host lab --config /absolute/path/client.json
+voff jobs --host lab --config /absolute/path/client.json
+voff status JOB_ID --host lab --config /absolute/path/client.json
 ```
 
 For example, a client configuration can name a logical worker, its SSH
@@ -69,36 +85,46 @@ alias, and the worker and account identities expected in its replies:
 
 ### Worker provisioning preview
 
-The following are administrator prerequisites for the standalone smoke.
+Run submitter setup on the submitting machine and worker setup on the macOS
+execution host. For self-offload these are two accounts on the same Mac. Build with
+`cargo build --locked --release` and use the resulting
+`./target/release/voff` for the commands below, or use an installed
+copy on your path.
 
-1. Provision the dedicated unprivileged worker account and private state
-   root. Install the binary, the launcher and the execution policy where
-   the workload cannot modify them. Store the real configuration outside
-   the repository.
-2. Bind a restricted SSH credential to a fixed command invoking
-   `/absolute/path/vog-offload worker /absolute/path/worker.json`.
-   Bind the authenticated submitter name in that configuration to the
-   credential. Use a verified host key and disable forwarding and PTYs.
-   The remote command requested by the client is `vog-offload-worker`.
-3. Configure an administrator-owned launcher for the fixed recipe. It
-   receives the absolute job workspace as its only argument. It should
-   exec [lifecycle-nono](scripts/lifecycle-nono) with the installed nono
-   path, the approved external profile path and that workspace. Grant the
-   recipe access to its tools and its own workspace. Keep SSH credentials,
-   policy files, control records and other workspaces outside writable
-   job data. Qualify these effective permissions on the deployment.
+1. As the submitting user on FGX, preview the FGX loopback route:
 
-Example worker configuration with illustrative values:
+   ```sh
+   voff provision submitter --worker FGX --address 127.0.0.1 --preview
+   ```
 
-```json
-{
-  "state_dir": "/absolute/private/worker-state",
-  "worker": "lab-worker",
-  "account": "example-service-account",
-  "submitter": "example-operator",
-  "launcher": "/absolute/admin-owned/lifecycle-launcher"
-}
-```
+   From another machine, use the address of FGX and supply its independently
+   verified SSH host public key with `--host-key /absolute/path/to/host.pub`.
+   Remove `--preview` to see the plan again and confirm.
+   This creates a dedicated SSH identity and a client configuration for
+   that worker. The command prints the submitter's public key path for
+   worker setup. When provisioning a separate machine, transfer that
+   public key to its administrator. Keep the private key with the submitter.
+2. Choose the installed nono executable and the deployment's approved
+   lifecycle profile. Set `submitter` to the name printed in step 1,
+   `public_key` to the path of that public key on FGX, and `profile` to
+   the absolute path of the approved profile. From the FGX
+   checkout, run the following as the administrator:
+
+   ```sh
+   sudo ./target/release/voff provision worker \
+     --worker FGX --submitter "$submitter" \
+     --public-key "$public_key" --profile "$profile" --nono "$(command -v nono)"
+   ```
+
+   Add `--preview` to inspect the plan without applying it. The worker
+   command prints the account, file and SSH changes before asking for
+   confirmation. An empty answer declines.
+   This first worker configuration binds one authenticated submitter.
+   Reapplying the same configuration verifies it. Enrolling additional
+   submitters and rotating credentials are separate deployment work.
+3. Check the reported Remote Login prerequisites and qualify the effective
+   policy as described below. Use the generated client configuration for
+   the first `voff jobs` and `voff smoke lifecycle` requests.
 
 ### Qualify FGX self-offload
 
@@ -125,8 +151,8 @@ With the FGX client configuration in place, run the following on FGX
 as the submitter. Use the same host entry for both commands.
 
 ```sh
-vog-offload jobs --host FGX --config "$client_config"
-vog-offload smoke lifecycle --host FGX --config "$client_config"
+voff jobs --host FGX --config "$client_config"
+voff smoke lifecycle --host FGX --config "$client_config"
 ```
 
 Keep the emitted receipt outside the checkout alongside the isolation

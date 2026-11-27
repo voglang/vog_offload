@@ -1,0 +1,564 @@
+#!/bin/bash
+# Embedded by the CLI. The first two arguments are supplied by the CLI.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+umask 077
+
+fail() {
+    printf 'worker provisioning: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -ge 2 ] || fail 'missing embedded installer inputs'
+binary=$1
+recipe=$2
+shift 2
+
+if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
+    cat <<'HELP'
+vog-offload provision worker --worker NAME --submitter NAME --public-key PATH
+    --profile PATH --nono PATH [--preview]
+
+Provision the dedicated macOS account for the fixed lifecycle smoke.
+Provide absolute paths and the submitter's single OpenSSH public key.
+Use --preview to inspect the plan. Apply requires root and confirmation.
+HELP
+    exit 0
+fi
+
+worker= submitter= public_key= profile= nono= preview=no
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --worker|--submitter|--public-key|--profile|--nono)
+            case "$1" in
+                --worker) option=worker ;;
+                --submitter) option=submitter ;;
+                --public-key) option=public_key ;;
+                --profile) option=profile ;;
+                --nono) option=nono ;;
+            esac
+            [ -z "${!option}" ] && [ -n "${2-}" ] || fail "missing or repeated $1"
+            printf -v "$option" '%s' "$2"
+            shift 2
+            ;;
+        --preview)
+            [ "$preview" = no ] || fail 'repeated --preview'
+            preview=yes
+            shift
+            ;;
+        *) fail "unknown option $1" ;;
+    esac
+done
+
+name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
+[[ "$worker" =~ $name_pattern ]] || fail 'invalid --worker name'
+[[ "$submitter" =~ $name_pattern ]] || fail 'invalid --submitter name'
+[ "$(uname -s)" = Darwin ] || fail 'worker provisioning requires macOS'
+
+account=vogworker
+install_dir=/Library/VogOffload
+data_dir=/private/var/db/vog-offload
+home=$data_dir/home
+state=$data_dir/state
+sshd_main=/private/etc/ssh/sshd_config
+sshd_dir=/private/etc/ssh/sshd_config.d
+sshd_rule=$sshd_dir/000-vog-offload.conf
+entry=$install_dir/ssh-entry
+key_file=$install_dir/authorized_keys
+identity=$install_dir/account-identity
+
+# Reading as the invoking user prevents an input path from causing root to
+# copy bytes that this user could not have supplied directly.
+read_source() {
+    if [ "$EUID" -eq 0 ] && [ -n "${SUDO_UID-}" ] && [ "$SUDO_UID" -ne 0 ]; then
+        /usr/bin/sudo -n -u "#$SUDO_UID" -- /bin/cat "$1"
+    else
+        cat "$1"
+    fi
+}
+
+for source in "$binary" "$nono" "$profile" "$public_key"; do
+    [[ "$source" = /* && "$source" != *[[:cntrl:]]* ]] ||
+        fail 'binary, nono, profile and public key paths must be absolute'
+    [ -f "$source" ] && [ -s "$source" ] || fail "missing or empty regular input $source"
+done
+[ -x "$binary" ] || fail "binary is not executable at $binary"
+[ -x "$nono" ] || fail "nono is not executable at $nono"
+[ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
+
+normalized_key=$(read_source "$public_key" | awk '
+    NR != 1 || NF < 2 { invalid = 1 }
+    NR == 1 {
+        if ($1 !~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$/ ||
+            $2 !~ /^[A-Za-z0-9+\/]+={0,2}$/) invalid = 1
+        print $1 " " $2
+    }
+    END { if (invalid || NR != 1) exit 1 }
+') || fail '--public-key must contain exactly one raw OpenSSH public key'
+fingerprint=$(printf '%s\n' "$normalized_key" | ssh-keygen -l -f /dev/stdin) ||
+    fail '--public-key does not contain a valid OpenSSH public key'
+
+digest() {
+    shasum -a 256 | awk '{print $1}'
+}
+
+binary_hash=$(read_source "$binary" | digest) || fail "cannot read $binary"
+nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
+profile_hash=$(read_source "$profile" | digest) || fail "cannot read $profile"
+
+# Existing destinations must be the expected kind, protected from writes by
+# unprivileged users, and free of ACLs. Root may intentionally administer them.
+exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+without_acl() {
+    local listing
+    listing=$(ls -lde "$1") || fail "cannot inspect permissions of $1"
+    [[ "$listing" != *$'\n'* ]] || fail "unexpected ACL on $1"
+}
+
+root_path() {
+    local path=$1 kind=$2 info owner group mode links
+    [ ! -L "$path" ] || fail "symbolic link at $path"
+    case "$kind" in
+        directory) [ -d "$path" ] || fail "expected directory at $path" ;;
+        file) [ -f "$path" ] || fail "expected regular file at $path" ;;
+    esac
+    info=$(stat -f '%u %g %Lp %l' "$path") || fail "cannot inspect $path"
+    read -r owner group mode links <<<"$info"
+    [ "$owner" = 0 ] && (( (8#$mode & 022) == 0 )) ||
+        fail "expected root ownership and no shared writes at $path"
+    [ "$kind" = directory ] || [ "$links" = 1 ] || fail "unexpected hard link at $path"
+    without_acl "$path"
+}
+
+directory_status() {
+    if exists "$1"; then
+        root_path "$1" directory
+        [ "$(stat -f '%u %g %Lp' "$1")" = '0 0 755' ] ||
+            fail "unexpected directory permissions at $1"
+    fi
+}
+
+render_config() {
+    printf '{\n  "state_dir": "%s",\n  "worker": "%s",\n  "account": "%s",\n  "submitter": "%s",\n  "launcher": "%s/launch-lifecycle"\n}\n' \
+        "$state" "$worker" "$account" "$submitter" "$install_dir"
+}
+
+render_entry() {
+    cat <<ENTRY
+#!/bin/sh
+set -eu
+[ "\${SSH_ORIGINAL_COMMAND-}" = vog-offload-worker ] || exit 126
+exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=$home \\
+    $install_dir/vog-offload worker $install_dir/worker.json
+ENTRY
+}
+
+render_launcher() {
+    cat <<LAUNCHER
+#!/bin/sh
+set -eu
+[ "\$#" -eq 1 ] || exit 2
+exec $install_dir/lifecycle-nono $install_dir/nono $install_dir/lifecycle-profile.json "\$1"
+LAUNCHER
+}
+
+render_ssh_rule() {
+    cat <<RULE
+# Managed by vog-offload worker provisioning.
+Match User $account
+    AuthorizedKeysFile $key_file
+    AuthorizedKeysCommand none
+    TrustedUserCAKeys none
+    AuthenticationMethods publickey
+    PubkeyAuthentication yes
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    HostbasedAuthentication no
+    GSSAPIAuthentication no
+    ForceCommand $entry
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+    PermitTunnel no
+Match all
+RULE
+}
+
+render_key() {
+    printf 'restrict,command="%s" %s\n' "$entry" "$normalized_key"
+}
+
+file_status() {
+    local path=$1 mode=$2 hash=$3
+    if exists "$path"; then
+        root_path "$path" file
+        [ "$(stat -f '%u %g %Lp' "$path")" = "0 0 $mode" ] ||
+            fail "unexpected file permissions at $path"
+        [ "$(digest <"$path")" = "$hash" ] ||
+            fail "existing file differs from the requested installation at $path"
+    fi
+}
+
+directory_record() {
+    local node=$1 record=$2 response
+    if response=$(dscl "$node" -read "$record" 2>&1); then
+        printf '%s\n' "$response"
+    elif [[ "$response" != *eDSRecordNotFound* ]]; then
+        fail "cannot inspect Open Directory record $record on $node"
+    fi
+}
+
+read_identity() {
+    uid= user_guid= group_guid=
+    if exists "$identity"; then
+        root_path "$identity" file
+        [ "$(stat -f '%u %g %Lp' "$identity")" = '0 0 644' ] ||
+            fail "unexpected file permissions at $identity"
+        local record extra
+        record=$(cat "$identity") || fail "cannot read $identity"
+        [[ "$record" != *$'\n'* ]] || fail "invalid $identity"
+        read -r uid user_guid group_guid extra <<<"$record"
+        local guid_pattern='^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'
+        [[ "$uid" =~ ^6[0-9][0-9]$ && "$user_guid" =~ $guid_pattern && "$group_guid" =~ $guid_pattern &&
+            -z "$extra" && "$user_guid" != "$group_guid" ]] || fail "invalid $identity"
+    fi
+}
+
+identity_attribute() {
+    printf '%s\n' "$1" | awk -v name="$2:" '$1 == name {sub(/^[^ ]+ /, ""); print}'
+}
+
+account_status() {
+    local users groups password membership user_ids group_ids
+    users=$(directory_record /Search "/Users/$account") ||
+        fail "cannot read the $account account"
+    groups=$(directory_record /Search "/Groups/$account") ||
+        fail "cannot read the $account group"
+    if [ -n "$groups" ]; then
+        [ -n "$group_guid" ] &&
+            [ "$(identity_attribute "$groups" AppleMetaNodeLocation)" = /Local/Default ] &&
+            [ "$(identity_attribute "$groups" RecordName)" = "$account" ] &&
+            [ "$(identity_attribute "$groups" GeneratedUID)" = "$group_guid" ] &&
+            [ "$(identity_attribute "$groups" PrimaryGroupID)" = "$uid" ] ||
+            fail "refusing to use the existing $account group"
+    fi
+    if [ -n "$users" ]; then
+        password=$(identity_attribute "$users" Password)
+        [ -n "$user_guid" ] &&
+            [ -n "$groups" ] &&
+            [ "$(identity_attribute "$users" AppleMetaNodeLocation)" = /Local/Default ] &&
+            [ "$(identity_attribute "$users" RecordName)" = "$account" ] &&
+            [ "$(identity_attribute "$users" GeneratedUID)" = "$user_guid" ] &&
+            [ "$(identity_attribute "$users" UniqueID)" = "$uid" ] &&
+            [ "$(identity_attribute "$users" PrimaryGroupID)" = "$uid" ] &&
+            [ "$(identity_attribute "$users" NFSHomeDirectory)" = "$home" ] &&
+            [ "$(identity_attribute "$users" UserShell)" = /bin/sh ] &&
+            [[ -z "$password" || "$password" = '*' ]] &&
+            ! grep -Eq '^(dsAttrTypeNative:)?(AuthenticationAuthority|ShadowHashData):' <<<"$users" ||
+            fail "refusing to use the existing $account account"
+        membership=$(dsmemberutil checkmembership -U "$account" -G admin) ||
+            fail "cannot establish $account's admin group membership"
+        [ "$membership" = 'user is not a member of the group' ] ||
+            fail "the $account account must be unprivileged"
+    fi
+    user_record=$users
+    group_record=$groups
+    if [ -n "$uid" ]; then
+        user_ids=$(dscl /Search -list /Users UniqueID) || fail 'cannot list existing user IDs'
+        group_ids=$(dscl /Search -list /Groups PrimaryGroupID) || fail 'cannot list existing group IDs'
+        if printf '%s\n%s\n' "$user_ids" "$group_ids" | awk -v id="$uid" -v expected="$account" '
+            $NF == id && ($1 != expected || NF != 2) {conflict = 1}
+            END {if (!conflict) exit 1}
+        '; then
+            fail "worker ID $uid is now in use by another account or group"
+        fi
+    fi
+}
+
+state_status() {
+    if exists "$state"; then
+        [ -n "$user_record" ] || fail "worker state exists without the managed account at $state"
+        [ ! -L "$state" ] && [ -d "$state" ] || fail "expected a private worker directory at $state"
+        without_acl "$state"
+        local mode contents
+        mode=$(stat -f '%u %g %Lp' "$state") || fail "cannot inspect $state"
+        case "$mode" in
+            "$uid $uid 700") ;;
+            '0 0 700')
+                if [ "$EUID" -eq 0 ]; then
+                    contents=$(ls -A "$state") || fail "cannot inspect contents of $state"
+                    [ -z "$contents" ] || fail "unexpected contents in root-owned $state"
+                fi
+                ;;
+            *) fail "unexpected worker directory permissions at $state" ;;
+        esac
+    fi
+}
+
+ssh_include() {
+    # An unconditional first include and first matching name ensure this Match
+    # sets the initial values for this account under every connection context.
+    local first file
+    first=$(awk 'NF && $1 !~ /^#/ {print tolower($1), $2; exit}' "$sshd_main") ||
+        fail "cannot read $sshd_main"
+    case "$first" in
+        'include /etc/ssh/sshd_config.d/*'|'include /etc/ssh/sshd_config.d/*.conf'|\
+        'include /private/etc/ssh/sshd_config.d/*'|'include /private/etc/ssh/sshd_config.d/*.conf') ;;
+        *) fail "expected the macOS sshd drop-in include first in $sshd_main" ;;
+    esac
+    for file in "$sshd_dir"/*; do
+        exists "$file" || continue
+        case "$first" in
+            *.conf) [[ "$file" = *.conf ]] || continue ;;
+        esac
+        [[ "$file" < "$sshd_rule" ]] &&
+            fail "an existing sshd drop-in precedes the worker rule at $file"
+    done
+    return 0
+}
+
+preflight() {
+    local path
+    for path in / /Library /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
+        root_path "$path" directory
+    done
+    root_path "$sshd_main" file
+    ssh_include
+    directory_status "$install_dir"
+    directory_status "$data_dir"
+    directory_status "$home"
+    read_identity
+    account_status
+    state_status
+    file_status "$install_dir/vog-offload" 755 "$binary_hash"
+    file_status "$install_dir/nono" 755 "$nono_hash"
+    file_status "$install_dir/lifecycle-profile.json" 644 "$profile_hash"
+    file_status "$install_dir/lifecycle-nono" 755 "$(printf '%s' "$recipe" | digest)"
+    file_status "$install_dir/worker.json" 644 "$(render_config | digest)"
+    file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
+    file_status "$entry" 755 "$(render_entry | digest)"
+    file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
+    file_status "$key_file" 644 "$(render_key | digest)"
+    if exists "$key_file"; then
+        [ -n "$user_record" ] && [ -d "$state" ] && exists "$sshd_rule" ||
+            fail "the public key exists without a complete worker account and scoped SSH rule"
+    fi
+}
+
+preflight
+cat <<PLAN
+Worker provisioning plan
+  Worker $worker with one SSH key bound to submitter $submitter
+  Public key $fingerprint
+  Dedicated local non-admin account and group $account
+  Admin-owned home $home and account-private state $state
+  Fixed lifecycle-only worker at $install_dir
+  Binary SHA-256 $binary_hash
+  nono SHA-256 $nono_hash from $nono
+  Policy SHA-256 $profile_hash from $profile
+  Account-only SSH rule $sshd_rule
+  Public-key authentication, a forced command, no forwarding or PTY
+  Remote Login and its access list remain under administrator control
+PLAN
+
+if [ "$preview" = yes ]; then
+    printf '%s\n' 'Preview only. No changes applied.'
+    exit 0
+fi
+
+printf 'Apply this plan? [y/N] '
+if ! IFS= read -r answer || [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
+    printf '\n%s\n' 'No changes applied.'
+    exit 0
+fi
+[ "$EUID" -eq 0 ] || fail 'apply requires root. Rerun the same command with sudo.'
+
+changed=0
+ensure_directory() {
+    if ! exists "$1"; then
+        mkdir -m 755 "$1" || fail "cannot create $1"
+        changed=1
+    fi
+}
+
+ensure_directory "$install_dir"
+directory_status "$install_dir"
+lock=$install_dir/.provision.lock
+if exists "$lock"; then root_path "$lock" file; fi
+shlock -f "$lock" -p "$$" || fail 'another provisioning process holds the worker lock'
+stage= ssh_stage= remove_rule=no
+cleanup() {
+    if [ "$remove_rule" = yes ] &&
+        [ -f "$sshd_rule" ] && [ ! -L "$sshd_rule" ] &&
+        [ "$(digest <"$sshd_rule")" = "$(render_ssh_rule | digest)" ]; then
+        rm -f "$sshd_rule"
+    fi
+    if [ -n "$ssh_stage" ]; then rm -f "$ssh_stage"; fi
+    if [ -n "$stage" ]; then rm -rf "$stage"; fi
+    rm -f "$lock"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+preflight
+stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
+
+publish() {
+    local path=$1 mode=$2 staged=$3
+    if ! exists "$path"; then
+        chmod "$mode" "$staged"
+        mv -n "$staged" "$path"
+        changed=1
+    fi
+}
+
+stage_input() {
+    local path=$1 hash=$2 staged=$3
+    read_source "$path" >"$staged" || fail "cannot copy $path"
+    [ "$(digest <"$staged")" = "$hash" ] || fail "input changed after preview at $path"
+}
+
+stage_input "$binary" "$binary_hash" "$stage/vog-offload"
+stage_input "$nono" "$nono_hash" "$stage/nono"
+stage_input "$profile" "$profile_hash" "$stage/lifecycle-profile.json"
+printf '%s' "$recipe" >"$stage/lifecycle-nono"
+render_config >"$stage/worker.json"
+render_launcher >"$stage/launch-lifecycle"
+render_entry >"$stage/ssh-entry"
+render_ssh_rule >"$stage/sshd.conf"
+render_key >"$stage/authorized_keys"
+
+# A disposable test key allows config validation before macOS has created
+# its Remote Login host keys. It is never installed or used by the service.
+ssh-keygen -q -t ed25519 -N '' -f "$stage/test_host_key" ||
+    fail 'cannot create the disposable sshd validation key'
+
+verify_sshd() {
+    local config=$1 effective expected
+    sshd -t -f "$config" -h "$stage/test_host_key" ||
+        fail "sshd rejected $config"
+    effective=$(sshd -T -f "$config" -h "$stage/test_host_key" \
+        -C "user=$account,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" |
+        awk '{$1 = tolower($1); print}') ||
+        fail 'cannot establish effective sshd settings for the worker'
+    for expected in \
+        "authorizedkeysfile $key_file" 'authorizedkeyscommand none' 'trustedusercakeys none' \
+        'authenticationmethods publickey' 'pubkeyauthentication yes' 'passwordauthentication no' \
+        'kbdinteractiveauthentication no' 'hostbasedauthentication no' 'gssapiauthentication no' \
+        "forcecommand $entry" 'disableforwarding yes' 'permittty no' 'permituserrc no' \
+        'permituserenvironment no' 'permittunnel no' 'strictmodes yes' 'usepam yes'; do
+        printf '%s\n' "$effective" | grep -Fqx "$expected" ||
+            fail "sshd must report '$expected' for $account"
+    done
+}
+
+if ! exists "$sshd_rule"; then
+    # Include the staged rule first while keeping all of the host's actual
+    # configuration, including the absolute references to its other drop-ins.
+    printf 'Include %s\nInclude %s\n' "$stage/sshd.conf" "$sshd_main" >"$stage/sshd-check"
+    verify_sshd "$stage/sshd-check"
+    ssh_stage=$(mktemp "$sshd_dir/.vog-offload.XXXXXXXX")
+    cat "$stage/sshd.conf" >"$ssh_stage"
+    publish "$sshd_rule" 644 "$ssh_stage"
+    remove_rule=yes
+    file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
+    verify_sshd "$sshd_main"
+    remove_rule=no
+fi
+verify_sshd "$sshd_main"
+
+ensure_directory "$data_dir"
+ensure_directory "$home"
+
+if [ -z "$uid" ]; then
+    user_ids=$(dscl /Search -list /Users UniqueID) || fail 'cannot list existing user IDs'
+    group_ids=$(dscl /Search -list /Groups PrimaryGroupID) || fail 'cannot list existing group IDs'
+    uid=$(printf '%s\n%s\n' "$user_ids" "$group_ids" | awk '
+        {used[$NF] = 1}
+        END {for (id = 600; id <= 699; id++) if (!used[id]) {print id; exit}}
+    ')
+    [ -n "$uid" ] || fail 'no free worker user and group ID in the range 600–699'
+    user_guid=$(uuidgen)
+    group_guid=$(uuidgen)
+    printf '%s %s %s\n' "$uid" "$user_guid" "$group_guid" >"$stage/account-identity"
+    publish "$identity" 644 "$stage/account-identity"
+    read_identity
+    account_status
+fi
+
+if [ -z "$group_record" ]; then
+    cat >"$stage/group-import" <<GROUP
+0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Groups 3 dsAttrTypeStandard:RecordName dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:GeneratedUID
+$account:$uid:$group_guid
+GROUP
+    dsimport "$stage/group-import" /Local/Default I || fail "cannot create the $account group"
+    account_status
+    [ -n "$group_record" ] || fail "Open Directory did not create the $account group"
+    changed=1
+fi
+
+if [ -z "$user_record" ]; then
+    # Exclude AuthMethod and Password fields so import sets up no password
+    # authentication. Ignore concurrent conflicting names and numeric IDs.
+    cat >"$stage/user-import" <<USER
+0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 7 dsAttrTypeStandard:RecordName dsAttrTypeStandard:UniqueID dsAttrTypeStandard:PrimaryGroupID dsAttrTypeStandard:GeneratedUID dsAttrTypeStandard:NFSHomeDirectory dsAttrTypeStandard:UserShell dsAttrTypeNative:IsHidden
+$account:$uid:$uid:$user_guid:$home:/bin/sh:1
+USER
+    dsimport "$stage/user-import" /Local/Default I || fail "cannot create the $account account"
+    account_status
+    [ -n "$user_record" ] || fail "Open Directory did not create the $account account"
+    changed=1
+fi
+
+if ! exists "$state"; then
+    mkdir -m 700 "$state"
+    changed=1
+fi
+state_status
+if [ "$(stat -f %u "$state")" = 0 ]; then
+    chown "$uid:$uid" "$state"
+    changed=1
+fi
+state_status
+
+publish "$install_dir/vog-offload" 755 "$stage/vog-offload"
+publish "$install_dir/nono" 755 "$stage/nono"
+publish "$install_dir/lifecycle-profile.json" 644 "$stage/lifecycle-profile.json"
+publish "$install_dir/lifecycle-nono" 755 "$stage/lifecycle-nono"
+publish "$install_dir/worker.json" 644 "$stage/worker.json"
+publish "$install_dir/launch-lifecycle" 755 "$stage/launch-lifecycle"
+publish "$entry" 755 "$stage/ssh-entry"
+
+preflight
+verify_sshd "$sshd_main"
+publish "$key_file" 644 "$stage/authorized_keys"
+file_status "$key_file" 644 "$(render_key | digest)"
+
+if [ "$changed" -eq 0 ]; then
+    printf '%s\n' 'Worker already provisioned. No changes applied.'
+else
+    printf '%s\n' 'Worker installation applied.'
+fi
+
+if launchctl print-disabled system 2>/dev/null | grep -Fq '"com.openssh.sshd" => disabled'; then
+    printf '%s\n' 'Remote Login is disabled. Review System Settings > General > Sharing > Remote Login.'
+elif launchctl print system/com.openssh.sshd >/dev/null 2>&1; then
+    printf '%s\n' 'Remote Login is configured on this Mac.'
+else
+    printf '%s\n' 'Remote Login was not confirmed. Review System Settings > General > Sharing > Remote Login.'
+fi
+restriction=$(directory_record /Search /Groups/com.apple.access_ssh) ||
+    fail 'cannot check the Remote Login access list'
+if [ -n "$restriction" ]; then
+    membership=$(dsmemberutil checkmembership -U "$account" -G com.apple.access_ssh) ||
+        fail 'cannot check worker membership in the Remote Login access list'
+    if [ "$membership" != 'user is a member of the group' ]; then
+        printf '%s\n' "Add $account to the existing Remote Login access list before connecting."
+    fi
+else
+    printf '%s\n' 'Review the host Remote Login access list before enabling access.'
+fi
+printf '%s\n' 'Use a separately verified host key and run the lifecycle and isolation checks before admitting jobs.'

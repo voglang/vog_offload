@@ -3,6 +3,7 @@ name = "vog-offload"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "vog-offload"
 
 [dependencies]
 libc = "0.2"

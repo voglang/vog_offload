@@ -1,0 +1,41 @@
+use std::{env, ffi::OsString, os::unix::process::CommandExt, process::Command};
+
+const WORKER_SCRIPT: &str = include_str!("../scripts/provision-worker");
+const LIFECYCLE_RECIPE: &str = include_str!("../scripts/lifecycle-nono");
+const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
+
+fn shell(script: &str, command_name: &str) -> Command {
+    let mut command = Command::new("/bin/bash");
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LC_ALL", "C")
+        .args(["--noprofile", "--norc", "-c", script, command_name]);
+    command
+}
+
+pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
+    let executable = env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
+    let mut command = shell(WORKER_SCRIPT, "voff provision worker");
+    // Read operator-supplied installation inputs as the account that invoked sudo.
+    if unsafe { libc::geteuid() } == 0 {
+        if let Ok(uid) = env::var("SUDO_UID") {
+            if uid.bytes().all(|byte| byte.is_ascii_digit()) && uid.parse::<u32>().is_ok() {
+                command.env("SUDO_UID", uid);
+            }
+        }
+    }
+    let error = command
+        .arg(executable)
+        .arg(LIFECYCLE_RECIPE)
+        .args(args)
+        .exec();
+    Err(format!("start worker provisioning: {error}"))
+}
+
+pub(crate) fn submitter(args: &[OsString]) -> Result<(), String> {
+    let error = shell(SUBMITTER_SCRIPT, "voff provision submitter")
+        .args(args)
+        .exec();
+    Err(format!("start submitter provisioning: {error}"))
+}

@@ -42,6 +42,8 @@ const FIXTURES: [Fixture; 2] = [
 #[serde(deny_unknown_fields)]
 struct Route {
     ssh_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_config: Option<PathBuf>,
     worker: String,
     account: String,
 }
@@ -210,7 +212,11 @@ fn validate_saved(receipt: &Receipt, host: &str, route: &Route) -> Result<(), St
 }
 
 fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
-    let mut child = Command::new("/usr/bin/ssh")
+    let mut command = Command::new("/usr/bin/ssh");
+    if let Some(config) = &route.ssh_config {
+        command.arg("-F").arg(config);
+    }
+    let mut child = command
         .args([
             "-T",
             "-a",
@@ -601,6 +607,10 @@ fn configured(config: &Path, host: &str) -> Result<(PathBuf, Route), String> {
         .ok_or("unknown configured worker")?;
     if !config.state_dir.is_absolute()
         || !valid_alias(&route.ssh_alias)
+        || route
+            .ssh_config
+            .as_ref()
+            .is_some_and(|config| !config.is_absolute())
         || route.worker.trim().is_empty()
         || route.account.trim().is_empty()
     {
@@ -1089,6 +1099,7 @@ mod tests {
     fn inspection_only_shows_allowlisted_fields_for_authenticated_submitter() {
         let route = Route {
             ssh_alias: "fixture".into(),
+            ssh_config: None,
             worker: "worker".into(),
             account: "account".into(),
         };
