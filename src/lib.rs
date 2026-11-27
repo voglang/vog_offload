@@ -11,10 +11,14 @@ Set up a submitter or worker on this machine.
 
 Operator commands
   voff smoke lifecycle --host NAME --config CLIENT.json [--resume RECEIPT]
-  voff jobs --host NAME --config CLIENT.json
-  voff status JOB --host NAME --config CLIENT.json
+  voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
+  voff jobs [--host NAME] [--config CLIENT.json]
   voff provision worker --worker NAME --submitter NAME --public-key PATH --profile PATH --nono PATH [--preview]
   voff provision submitter --worker NAME --address HOST [--host-key FILE] [--submitter NAME] [--preview]
+
+Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
+With one provisioned worker, status and jobs use it by default.
+Use --host NAME to select a worker. Use --config to select a client file.
 
 Internal worker endpoint
   voff worker WORKER.json
@@ -34,8 +38,8 @@ fn once<'a>(slot: &mut Option<&'a str>, value: &'a str, flag: &str) -> Result<()
 }
 
 struct Options<'a> {
-    config: &'a Path,
-    host: &'a str,
+    config: Option<&'a Path>,
+    host: Option<&'a str>,
     resume: Option<&'a Path>,
 }
 
@@ -54,10 +58,17 @@ fn options(args: &[String], allow_resume: bool) -> Result<Options<'_>, String> {
         }
     }
     Ok(Options {
-        config: Path::new(config.ok_or("missing --config")?),
-        host: host.ok_or("missing --host")?,
+        config: config.map(Path::new),
+        host,
         resume: resume.map(Path::new),
     })
+}
+
+fn status_args(args: &[String]) -> (Option<&str>, &[String]) {
+    match args {
+        [job, opts @ ..] if !job.starts_with('-') => (Some(job), opts),
+        _ => (None, args),
+    }
 }
 
 fn run(args: &[String], program: &str) -> Result<(), String> {
@@ -69,15 +80,23 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [cmd, config, job] if cmd == "execute" => return worker::execute(Path::new(config), job),
         [cmd, suite, opts @ ..] if cmd == "smoke" && suite == "lifecycle" => {
             let args = options(opts, true)?;
-            return client::smoke(args.config, args.host, args.resume);
+            return client::smoke(
+                args.config.ok_or("missing --config")?,
+                args.host.ok_or("missing --host")?,
+                args.resume,
+            );
+        }
+        [cmd, arg] if (cmd == "jobs" || cmd == "status") && (arg == "--help" || arg == "-h") => {
+            println!("{USAGE}");
         }
         [cmd, opts @ ..] if cmd == "jobs" => {
             let args = options(opts, false)?;
             return client::inspect(args.config, args.host, None);
         }
-        [cmd, job, opts @ ..] if cmd == "status" => {
+        [cmd, args @ ..] if cmd == "status" => {
+            let (job, opts) = status_args(args);
             let args = options(opts, false)?;
-            return client::inspect(args.config, args.host, Some(job));
+            return client::inspect(args.config, args.host, job);
         }
         _ => return Err(USAGE.into()),
     }
@@ -111,6 +130,27 @@ pub fn run_cli(program: &str) -> ExitCode {
         Err(error) => {
             eprintln!("{program}: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_accepts_either_a_job_id_or_options_first() {
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for (args, expected_job, expected_host) in [
+            (vec![], None, None),
+            (vec![id], Some(id), None),
+            (vec!["--host", "FGX"], None, Some("FGX")),
+            (vec![id, "--host", "FGX"], Some(id), Some("FGX")),
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            let (job, opts) = status_args(&args);
+            assert_eq!(job, expected_job);
+            assert_eq!(options(opts, false).unwrap().host, expected_host);
         }
     }
 }

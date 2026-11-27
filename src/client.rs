@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    env,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -599,12 +600,19 @@ fn collect_and_clean(
     check_exit(&refreshed)
 }
 
-fn configured(config: &Path, host: &str) -> Result<(PathBuf, Route), String> {
+fn configured(config: &Path, host: Option<&str>) -> Result<(PathBuf, Route), String> {
     let mut config: Config = read_record(config)?;
-    let route = config
-        .hosts
-        .remove(host)
-        .ok_or("unknown configured worker")?;
+    let route = match host {
+        Some(host) => config
+            .hosts
+            .remove(host)
+            .ok_or("unknown configured worker")?,
+        None if config.hosts.len() == 1 => config.hosts.into_values().next().unwrap(),
+        None if config.hosts.is_empty() => return Err("client config has no workers".into()),
+        None => {
+            return Err("client config has multiple workers. Select one with --host NAME".into())
+        }
+    };
     if !config.state_dir.is_absolute()
         || !valid_alias(&route.ssh_alias)
         || route
@@ -626,7 +634,7 @@ fn smoke_with(
     handoff: bool,
     mut transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
 ) -> Result<PathBuf, String> {
-    let (state_dir, route) = configured(config, host)?;
+    let (state_dir, route) = configured(config, Some(host))?;
     let root = state_dir.join("smoke");
     let path = if let Some(path) = resume {
         private_dir(&state_dir)?;
@@ -820,11 +828,115 @@ fn public_job(
     Ok(Value::Object(view))
 }
 
-pub fn inspect(config: &Path, host: &str, job: Option<&str>) -> Result<(), String> {
+fn provisioned_name(name: &str) -> bool {
+    // Match the worker directory names accepted by provision-submitter.
+    let mut bytes = name.bytes();
+    name.len() <= 120
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn provisioned_path(path: &Path, directory: bool) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(&path.display().to_string(), error)),
+    };
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(format!("unexpected file type at {}", path.display()));
+    }
+    // Discovered client files can select an OpenSSH configuration.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "expected {} to be owned and writable only by the submitter",
+            path.display()
+        ));
+    }
+    Ok(true)
+}
+
+fn provisioned_config(home: &Path, host: Option<&str>) -> Result<(String, PathBuf), String> {
+    if let Some(name) = host {
+        if !provisioned_name(name) {
+            return Err("invalid provisioned worker name. Use --config for a custom route".into());
+        }
+    }
+    let config_dir = home.join(".config");
+    let root = config_dir.join("vog-offload");
+    let missing = || {
+        format!(
+            "no provisioned worker found in {}. Run voff provision submitter or pass --config",
+            root.display()
+        )
+    };
+    if !provisioned_path(home, true)?
+        || !provisioned_path(&config_dir, true)?
+        || !provisioned_path(&root, true)?
+    {
+        return Err(missing());
+    }
+    if let Some(name) = host {
+        let worker = root.join(name);
+        let config = worker.join("client.json");
+        if provisioned_path(&worker, true)? && provisioned_path(&config, false)? {
+            return Ok((name.into(), config));
+        }
+        return Err(format!(
+            "no provisioned worker {name}. Expected {}",
+            config.display()
+        ));
+    }
+
+    let entries = fs::read_dir(&root).map_err(|e| io_error(&root.display().to_string(), e))?;
+    let mut workers = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(&root.display().to_string(), e))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| provisioned_name(name)) else {
+            continue;
+        };
+        if !entry
+            .file_type()
+            .map_err(|e| io_error(&entry.path().display().to_string(), e))?
+            .is_dir()
+        {
+            continue;
+        }
+        let worker = entry.path();
+        let config = worker.join("client.json");
+        if provisioned_path(&worker, true)? && provisioned_path(&config, false)? {
+            workers.push((name.to_owned(), config));
+        }
+    }
+    match workers.len() {
+        0 => Err(missing()),
+        1 => Ok(workers.pop().unwrap()),
+        _ => {
+            let mut names: Vec<_> = workers.iter().map(|(name, _)| name.as_str()).collect();
+            names.sort_unstable();
+            Err(format!(
+                "multiple provisioned workers ({}). Select one with --host NAME",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+pub fn inspect(config: Option<&Path>, host: Option<&str>, job: Option<&str>) -> Result<(), String> {
     if job.is_some_and(|id| !valid_id(id)) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
-    let (_, route) = configured(config, host)?;
+    let (_, route) = if let Some(config) = config {
+        configured(config, host)?
+    } else {
+        let home = env::home_dir()
+            .filter(|path| path.is_absolute())
+            .ok_or("could not resolve an absolute home directory. Pass --config")?;
+        let (name, config) = provisioned_config(&home, host)?;
+        configured(&config, Some(&name))?
+    };
     let mut transport = ssh;
     let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
     check_identity(&identity, &route, None)?;
@@ -884,6 +996,82 @@ mod tests {
             "hosts": {"synthetic":{"ssh_alias":"synthetic","worker":"worker-fixture","account":account}}
         }).to_string().as_bytes()).unwrap();
         path
+    }
+
+    #[test]
+    fn provisioned_worker_selection_requires_an_unambiguous_route() {
+        let temp = Temp::new();
+        let root = temp.0.join(".config/vog-offload");
+        assert!(provisioned_config(&temp.0, None)
+            .unwrap_err()
+            .contains("voff provision submitter"));
+
+        let first = root.join("FGX");
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&first)
+            .unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .create(root.join("unfinished"))
+            .unwrap();
+        atomic_write(&first.join("client.json"), b"{}").unwrap();
+        assert_eq!(
+            provisioned_config(&temp.0, None).unwrap(),
+            ("FGX".into(), first.join("client.json"))
+        );
+
+        let second = root.join("backup");
+        DirBuilder::new().mode(0o700).create(&second).unwrap();
+        atomic_write(&second.join("client.json"), b"{}").unwrap();
+        assert!(provisioned_config(&temp.0, None)
+            .unwrap_err()
+            .contains("multiple provisioned workers (FGX, backup)"));
+        assert_eq!(
+            provisioned_config(&temp.0, Some("backup")).unwrap(),
+            ("backup".into(), second.join("client.json"))
+        );
+        assert!(provisioned_config(&temp.0, Some("../FGX"))
+            .unwrap_err()
+            .contains("invalid provisioned worker name"));
+        symlink(first, root.join("linked")).unwrap();
+        assert!(provisioned_config(&temp.0, Some("linked"))
+            .unwrap_err()
+            .contains("unexpected file type"));
+
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(provisioned_config(&temp.0, None)
+            .unwrap_err()
+            .contains("owned and writable only by the submitter"));
+        fs::set_permissions(&second, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            second.join("client.json"),
+            fs::Permissions::from_mode(0o602),
+        )
+        .unwrap();
+        assert!(provisioned_config(&temp.0, Some("backup"))
+            .unwrap_err()
+            .contains("owned and writable only by the submitter"));
+    }
+
+    #[test]
+    fn explicit_config_can_supply_the_worker_when_it_has_only_one() {
+        let temp = Temp::new();
+        let path = client_config(&temp.0, "test-account");
+        assert_eq!(configured(&path, None).unwrap().1.ssh_alias, "synthetic");
+
+        let mut config: Value = read_record(&path).unwrap();
+        config["hosts"]["other"] = config["hosts"]["synthetic"].clone();
+        config["hosts"]["other"]["account"] = json!("other-account");
+        fs::write(&path, config.to_string()).unwrap();
+        assert!(configured(&path, None)
+            .unwrap_err()
+            .contains("multiple workers"));
+        assert_eq!(
+            configured(&path, Some("other")).unwrap().1.account,
+            "other-account"
+        );
     }
 
     fn only_receipt(root: &Path) -> PathBuf {

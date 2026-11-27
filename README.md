@@ -30,11 +30,14 @@ needs nono, make and the system text utilities. Cargo is a build-time dependency
 | --- | --- |
 | `voff provision submitter` | Prepare the current user's credential, SSH route and client configuration for a worker. |
 | `voff provision worker` | Show the administrator the account, files and SSH access to be installed, then ask for confirmation. |
-| `voff jobs` | List the authenticated submitter’s jobs on a configured worker. |
+| `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | `voff status JOB_ID` | Inspect one job and its retained execution record. |
 | `voff smoke lifecycle` | Run two synthetic builds and verify interruption recovery, collection and cleanup. |
 
-Use `--host NAME --config CLIENT.json` with jobs, status and smoke.
+With one provisioned worker, `voff status` and `voff status JOB_ID` find
+its configuration automatically. With several, select one with
+`--host NAME`. Use `--config CLIENT.json` for an external configuration.
+The lifecycle smoke takes both `--host NAME` and `--config CLIENT.json`.
 The restricted SSH endpoint uses `worker` internally and the controller
 starts `execute` for an accepted job. General workload submission and
 submitter cancellation are planned.
@@ -63,7 +66,7 @@ A fresh client can list the submitter's jobs or inspect one job using
 the same route:
 
 ```sh
-voff jobs --host lab --config /absolute/path/client.json
+voff status --host lab --config /absolute/path/client.json
 voff status JOB_ID --host lab --config /absolute/path/client.json
 ```
 
@@ -124,7 +127,7 @@ copy on your path.
    submitters and rotating credentials are separate deployment work.
 3. Check the reported Remote Login prerequisites and qualify the effective
    policy as described below. Use the generated client configuration for
-   the first `voff jobs` and `voff smoke lifecycle` requests.
+   the first `voff status` and `voff smoke lifecycle` requests.
 
 ### Qualify FGX self-offload
 
@@ -151,7 +154,7 @@ With the FGX client configuration in place, run the following on FGX
 as the submitter. Use the same host entry for both commands.
 
 ```sh
-voff jobs --host FGX --config "$client_config"
+voff status --host FGX --config "$client_config"
 voff smoke lifecycle --host FGX --config "$client_config"
 ```
 

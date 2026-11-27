@@ -216,7 +216,7 @@ handoff() {
     printf '\nWorker administrator inputs\n'
     printf '  --worker %q --submitter %q --public-key %q\n' "$worker" "$submitter" "$public_key"
     printf '\nAfter the worker administrator binds this public key, verify the route\n'
-    printf '  voff jobs --host %q --config %q\n' "$worker" "$client_config"
+    printf '  voff status --host %q\n' "$worker"
 }
 
 printf 'Submitter plan for %s (%s)\n' "$login" "$submitter"
