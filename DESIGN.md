@@ -207,6 +207,33 @@ same assertion and that the other providers receive zero new requests.
 
 ## Deployment acceptance
 
+### First lifecycle smoke
+
+Use a small build fixture with known output bytes and a single declared
+artifact. Have the fixture also append one entry per invocation to its
+job-local log. Record the job and dispatch request IDs on the submitter
+before sending the request.
+
+1. Drop the dispatch reply after the worker accepts the request. From a
+   fresh submitter process, repeat the identical request with the same ID.
+   Verify the worker returns the original execution and the invocation
+   log contains exactly one entry. Reusing the ID with different arguments
+   must produce a conflict.
+2. Interrupt collection before the submitter records verified output.
+   Reconnect and collect again. Check the artifact against the fixture's
+   independently known digest and verify the invocation count is still one.
+3. Clean up the verified job and read its receipt from a fresh process.
+   Check the recorded worker exit, submitter, topic and reason. Run a
+   second synthetic job alongside the first and verify it can finish
+   and collect its own artifact after the first job is cleaned.
+
+If the worker cannot establish whether an accepted execution started,
+expose that uncertainty and preserve its evidence. Automatic resubmission
+in that state could duplicate side effects. The lost-reply smoke covers
+submitter recovery while the worker retains its execution record.
+
+### Qualifying the FGX deployment
+
 Qualify a new route on FGX alongside the current service. Exercise a
 standard job, interrupt and reconnect the client, collect and independently
 verify its output, then clear only that job. Repeat with two concurrent
