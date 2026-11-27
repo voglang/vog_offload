@@ -45,6 +45,20 @@ The restricted SSH endpoint uses `worker` internally and the controller
 starts `execute` for an accepted job. General workload submission and
 submitter cancellation are planned.
 
+## Submitter files
+
+Submitter files use the following default locations on macOS and Linux.
+To choose a different base, set its XDG variable to an absolute path
+under directories you trust.
+An empty or relative value uses the default.
+
+| Files | Default location | Base override |
+| --- | --- | --- |
+| Submitter name, worker routes, SSH settings and pinned host public keys | `~/.config/vog-offload/` | `XDG_CONFIG_HOME` |
+| Job receipts and resume state | `~/.local/state/vog-offload/<worker>/` | `XDG_STATE_HOME` |
+| Collected artifacts | `~/.local/share/vog-offload/<worker>/` | `XDG_DATA_HOME` |
+| Submitter’s SSH key pair | `~/.ssh/vog-offload/id_ed25519` and `id_ed25519.pub` | Fixed under the user’s home |
+
 ## Run the lifecycle smoke
 
 From a machine with a provisioned route, including a worker submitting
@@ -56,8 +70,9 @@ voff smoke lifecycle --host lab --config /absolute/path/client.json
 
 The command prints a local receipt path before contacting the worker.
 After an interruption, restart it with the same configuration and add
-`--resume /absolute/path/to/receipt`. Keep this receipt and its collected
-artifacts in the submitter's private state directory.
+`--resume /absolute/path/to/receipt`. The receipt stays in the configured
+state directory and the verified artifacts go in the configured artifact
+directory.
 
 The first build produces known bytes from its staged input. The sibling
 fixture waits for a release marker so the smoke can observe it running
@@ -79,6 +94,7 @@ alias, and the worker and account identities expected in its replies:
 ```json
 {
   "state_dir": "/absolute/private/submitter-state",
+  "artifact_dir": "/absolute/private/submitter-artifacts",
   "hosts": {
     "lab": {
       "ssh_alias": "example-worker",

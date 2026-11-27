@@ -222,6 +222,7 @@ fn cli_refuses_unknown_route_before_smoke_dispatch() {
     let config = fixture.write(
         "client.json",
         &json!({"state_dir":fixture.0.join("state"),
+        "artifact_dir":fixture.0.join("data"),
         "hosts":{"fixture":{"ssh_alias":"test-alias","worker":"test-worker","account":"fixture"}}})
         .to_string(),
         0o600,

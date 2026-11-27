@@ -45,6 +45,11 @@ pub(crate) fn submitter(args: &[OsString], route: bool) -> Result<(), String> {
             "voff provision submitter"
         },
     );
+    for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
+        if let Some(value) = env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     if route {
         command.arg("--route-only");
     }

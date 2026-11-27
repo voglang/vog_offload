@@ -107,6 +107,30 @@ fn submitter_and_route_help_describe_their_own_inputs() {
 }
 
 #[test]
+fn submitter_commands_ignore_shell_startup_files() {
+    let fixture = Fixture::new();
+    let startup = fixture.0.join("startup");
+    fs::write(&startup, "exit 97\n").unwrap();
+
+    for (args, usage) in [
+        (
+            ["provision", "submitter", "--help"],
+            "voff provision submitter",
+        ),
+        (["route", "add", "--help"], "voff route add"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(args)
+            .env("BASH_ENV", &startup)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.starts_with(&format!("Usage: {usage}")), "{help}");
+    }
+}
+
+#[test]
 fn missing_worker_provision_values_report_flags_without_a_terminal() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args(["provision", "worker", "--name", "synthetic", "--preview"])

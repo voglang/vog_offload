@@ -106,16 +106,36 @@ case "$platform" in
         IFS=: read -r _ _ _ _ _ home _ <<< "$home_record" ;;
     *) fail 'this setup supports macOS and Linux' ;;
 esac
-# JSON and OpenSSH both treat some path characters as syntax. Admit
-# ordinary local paths, including spaces, without requiring interpolation.
-[[ "$home" =~ ^/[a-zA-Z0-9_./@+\ -]+$ && ! "$home" =~ /\.\.?(/|$) ]] || fail 'the local account needs an absolute home directory with a supported path'
+# Use path characters that are literal in both JSON strings and quoted
+# OpenSSH arguments, including spaces.
+supported_directory() {
+    [[ "$1" =~ ^/[a-zA-Z0-9_./@+\ -]*$ && ! "$1" =~ /\.\.?(/|$) ]]
+}
 
-config_parent=$home/.config
+xdg_base() {
+    local variable=$1 fallback=$2 path
+    path=${!variable-}
+    [[ "$path" == /* ]] || path=$home/$fallback
+    while [[ "$path" == */ && "$path" != / ]]; do path=${path%/}; done
+    supported_directory "$path" || fail "unsupported directory in $variable"
+    printf '%s\n' "$path"
+}
+
+supported_directory "$home" && [[ "$home" != / ]] || fail 'the local account needs an absolute home directory with a supported path'
+config_parent=$(xdg_base XDG_CONFIG_HOME .config)
 offload_parent=$config_parent/vog-offload
-identity_dir=$offload_parent/.submitter
+binding_dir=$offload_parent/.submitter
+submitter_binding=$binding_dir/submitter
+ssh_parent=$home/.ssh
+identity_dir=$ssh_parent/vog-offload
 identity=$identity_dir/id_ed25519
 public_key=$identity.pub
-submitter_binding=$identity_dir/submitter
+if "$route_only"; then
+    state_parent=$(xdg_base XDG_STATE_HOME .local/state)
+    data_parent=$(xdg_base XDG_DATA_HOME .local/share)
+    state_root=$state_parent/vog-offload
+    artifact_root=$data_parent/vog-offload
+fi
 
 present() {
     [[ -e "$1" || -L "$1" ]]
@@ -191,6 +211,7 @@ render_client_config() {
     cat <<EOF
 {
   "state_dir": "$state",
+  "artifact_dir": "$artifacts",
   "hosts": {
     "$worker": {
       "ssh_alias": "$alias",
@@ -247,6 +268,14 @@ install_directory() {
     owned_path "$path" directory "$uid" "$access"
 }
 
+prepare_base() {
+    local operation=$1 path=$2 parent=${2%/*}
+    if ! present "$path" && [[ -n "$parent" && ! -d "$parent" ]]; then
+        prepare_base "$operation" "$parent"
+    fi
+    "$operation" "$path" owner-write
+}
+
 publish_file() {
     local temp=$1 path=$2
     local option=-T
@@ -287,6 +316,8 @@ check_identity_dirs() {
     owned_path "$home" directory "$uid" owner-write
     if present "$config_parent"; then owned_path "$config_parent" directory "$uid" owner-write; fi
     if present "$offload_parent"; then owned_path "$offload_parent" directory "$uid" owner-write; fi
+    if present "$binding_dir"; then owned_path "$binding_dir" directory "$uid" 700; fi
+    if present "$ssh_parent"; then owned_path "$ssh_parent" directory "$uid" owner-write; fi
     if present "$identity_dir"; then owned_path "$identity_dir" directory "$uid" 700; fi
 }
 
@@ -347,10 +378,12 @@ setup_identity() {
 
     printf 'Submitter identity plan for %s (%s)\n' "$login" "$submitter"
     changes=false
-    plan_directory "$config_parent" owner-write
+    prepare_base plan_directory "$config_parent"
     plan_directory "$offload_parent" owner-write
-    plan_directory "$identity_dir" 700
+    plan_directory "$binding_dir" 700
     plan_file "$submitter_binding" render_submitter
+    plan_directory "$ssh_parent" owner-write
+    plan_directory "$identity_dir" 700
     if present "$identity"; then
         check_private_key
         printf '  Keep dedicated SSH key %s\n' "$identity"
@@ -363,11 +396,18 @@ setup_identity() {
 
     if confirm_changes; then
         check_identity_dirs
-        install_directory "$config_parent" owner-write
+        choose_submitter_name
+        prepare_base install_directory "$config_parent"
         install_directory "$offload_parent" owner-write
+        install_directory "$binding_dir" 700
+        install_directory "$ssh_parent" owner-write
         install_directory "$identity_dir" 700
+        # Stage each file on its destination filesystem for publication by link.
+        (
+            begin_stage "$binding_dir"
+            install_file "$submitter_binding" render_submitter
+        )
         begin_stage "$identity_dir"
-        install_file "$submitter_binding" render_submitter
         if ! present "$identity"; then
             check_missing_key
             ssh-keygen -q -t ed25519 -N '' -C "vog-offload-$submitter" -f "$stage/key"
@@ -391,9 +431,9 @@ check_route_identity() {
     check_content "$public_key" render_public_key
 }
 
-reject_legacy_route() {
+reject_per_worker_identity() {
     if present "$setup/id_ed25519" || present "$setup/id_ed25519.pub" || present "$setup/submitter"; then
-        fail "worker $worker has a per-worker identity at $setup. Keep using the existing route to finish its jobs. To migrate, coordinate enrollment of the shared public key with the worker administrator, archive the old route directory outside $offload_parent, then rerun voff route add --worker $worker"
+        fail "worker $worker has a per-worker identity at $setup"
     fi
 }
 
@@ -414,19 +454,32 @@ read_host_key() {
     fingerprint=$(ssh-keygen -E sha256 -lf /dev/stdin <<< "$pinned_key") || fail "invalid SSH host key in $host_key"
 }
 
+prepare_route_storage() {
+    local operation=$1
+    prepare_base "$operation" "$state_parent"
+    "$operation" "$state_root" owner-write
+    "$operation" "$state" 700
+    if [[ "$data_parent" != "$state_parent" ]]; then
+        prepare_base "$operation" "$data_parent"
+        "$operation" "$artifact_root" owner-write
+        "$operation" "$artifacts" 700
+    fi
+}
+
 add_route() {
-    local alias setup state known_hosts ssh_config client_config pinned_key fingerprint endpoint
+    local alias setup state artifacts known_hosts ssh_config client_config pinned_key fingerprint endpoint
     check_route_identity
     prompt_missing worker 'missing --worker NAME' 'Worker name'
     check_name worker "$worker"
     alias=vog-offload-$worker
     setup=$offload_parent/$worker
-    state=$setup/state
+    state=$state_root/$worker
+    artifacts=$artifact_root/$worker
     known_hosts=$setup/known_hosts
     ssh_config=$setup/ssh_config
     client_config=$setup/client.json
     if present "$setup"; then owned_path "$setup" directory "$uid" 700; fi
-    reject_legacy_route
+    reject_per_worker_identity
 
     prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
     if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
@@ -442,7 +495,7 @@ add_route() {
     printf '  Pin the SSH host key from %s\n  %s\n' "$host_key" "$fingerprint"
     changes=false
     plan_directory "$setup" 700
-    plan_directory "$state" 700
+    prepare_route_storage plan_directory
     plan_file "$known_hosts" render_known_hosts
     plan_file "$ssh_config" render_ssh_config
     plan_file "$client_config" render_client_config
@@ -450,8 +503,8 @@ add_route() {
     if confirm_changes; then
         check_route_identity
         install_directory "$setup" 700
-        reject_legacy_route
-        install_directory "$state" 700
+        reject_per_worker_identity
+        prepare_route_storage install_directory
         begin_stage "$setup"
         install_file "$ssh_config" render_ssh_config
         install_file "$known_hosts" render_known_hosts

@@ -36,8 +36,11 @@ locations and broker routes in externally managed configuration. The
 submitter owns its inventory; the worker administrator owns the execution
 policy. Job input cannot select an arbitrary policy file or credential.
 SSH keys and provider tokens stay with SSH and the credential broker.
-Use a distinct state directory for job identities, receipts, logs and
-collections. A deployment may manage its configuration in a separate
+Submitters use the XDG configuration base for route settings, the state
+base for job history and resume records, and the data base for collected
+artifacts. The submitter SSH key pair lives under `~/.ssh/vog-offload/`.
+Before the 0.2.x line, layout changes may require provisioning a fresh
+identity and routes. A deployment may manage its configuration in a separate
 private repository. A checkout must work in tests with temporary fixtures.
 
 ## Identifying jobs on a shared worker

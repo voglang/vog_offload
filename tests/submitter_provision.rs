@@ -5,7 +5,7 @@ mod common;
 use common::run_in_terminal;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,12 +90,17 @@ hostname() {
         let (setup, remainder) = script.split_once("\npresent() {").unwrap();
         let script = format!(
             "{machine_fixture}\n{setup}\n\
-             [[ \"$home\" == \"$fixture_home\" && \"$offload_parent\" == \"$fixture_home/\"* ]] || exit 91\n\
+             [[ \"$home\" == \"$fixture_home\" ]] || exit 91\n\
+             for path in \"$offload_parent\" \"${{state_root:-$fixture_home}}\" \"${{artifact_root:-$fixture_home}}\" \"$identity_dir\" \"$binding_dir\"; do\n\
+                 [[ \"$path\" == \"$fixture_root/\"* ]] || exit 91\n\
+             done\n\
              present() {{{remainder}"
         );
         let mut command = Command::new("/bin/bash");
         command
+            .current_dir(&self.root)
             .env_clear()
+            .env("fixture_root", &self.root)
             .env("fixture_home", &self.home)
             .env("fixture_host_key", &self.host_key)
             .env("fixture_local_hostname", "fixture-mac")
@@ -118,9 +123,16 @@ hostname() {
         command
     }
 
-    fn install_identity(&self) -> PathBuf {
+    fn install_identity(&self) {
         let applied = run_in_terminal(self.command().args(["--name", "fixture-operator"]), b"y\n");
         assert!(applied.status.success(), "{applied:?}");
+    }
+
+    fn identity_dir(&self) -> PathBuf {
+        self.home.join(".ssh/vog-offload")
+    }
+
+    fn binding_dir(&self) -> PathBuf {
         self.home.join(".config/vog-offload/.submitter")
     }
 }
@@ -160,6 +172,7 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
     assert!(String::from_utf8_lossy(&local.stdout).contains("vogworker@127.0.0.1:22"));
     assert!(!fixture.home.join(".config/vog-offload/local").exists());
     assert!(!fixture.home.join(".config/vog-offload/remote").exists());
+    assert!(!fixture.home.join(".local").exists());
 }
 
 #[test]
@@ -184,6 +197,7 @@ fn submitter_prompts_for_its_name_without_asking_about_workers() {
     assert!(!cancelled.status.success(), "{cancelled:?}");
     assert!(String::from_utf8_lossy(&cancelled.stderr).contains("setup cancelled"));
     assert!(!fixture.home.join(".config").exists());
+    assert!(!fixture.identity_dir().exists());
 }
 
 #[test]
@@ -272,7 +286,8 @@ fn hostname_defaults_in_a_preview_and_an_explicit_name_recovers_an_unusable_defa
 #[test]
 fn omitted_name_retains_the_existing_binding_and_explicit_changes_are_refused() {
     let fixture = Fixture::new();
-    let binding = fixture.install_identity().join("submitter");
+    fixture.install_identity();
+    let binding = fixture.binding_dir().join("submitter");
 
     let command = || {
         let mut command = fixture.command();
@@ -310,7 +325,7 @@ fn omitted_name_retains_the_existing_binding_and_explicit_changes_are_refused() 
     assert!(!String::from_utf8_lossy(&bad_mode.stdout).contains("fixture-operator"));
 
     fs::remove_file(&binding).unwrap();
-    let identity = binding.with_file_name("id_ed25519");
+    let identity = fixture.identity_dir().join("id_ed25519");
     let private_key = fs::read(&identity).unwrap();
     let missing_binding =
         run_in_terminal(fixture.command().args(["--name", "replacement"]), b"y\n");
@@ -324,11 +339,14 @@ fn omitted_name_retains_the_existing_binding_and_explicit_changes_are_refused() 
 #[test]
 fn routes_share_one_identity_and_keep_independent_host_pins() {
     let fixture = Fixture::new();
-    let identity_dir = fixture.install_identity();
+    fixture.install_identity();
+    let identity_dir = fixture.identity_dir();
     let identity = identity_dir.join("id_ed25519");
     let public_key = identity_dir.join("id_ed25519.pub");
     let initial_key = fs::read(&identity).unwrap();
     let initial_public_key = fs::read(&public_key).unwrap();
+    assert!(!fixture.binding_dir().join("id_ed25519").exists());
+    assert!(!fixture.binding_dir().join("id_ed25519.pub").exists());
     let command = |address: &str| {
         let mut command = fixture.configured_route("remote", address);
         command.arg("--host-key").arg(&fixture.host_key);
@@ -375,8 +393,15 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
     ] {
         let dir = fixture.home.join(".config/vog-offload").join(worker);
         assert!(!dir.join("id_ed25519").exists());
-        let client: serde_json::Value =
-            serde_json::from_slice(&fs::read(dir.join("client.json")).unwrap()).unwrap();
+        let client = read_client_config(&dir);
+        assert_client_directory(
+            &client["state_dir"],
+            &fixture.home.join(".local/state/vog-offload").join(worker),
+        );
+        assert_client_directory(
+            &client["artifact_dir"],
+            &fixture.home.join(".local/share/vog-offload").join(worker),
+        );
         let route = &client["hosts"][worker];
         let effective = Command::new("/usr/bin/ssh")
             .args(["-G", "-T", "-F"])
@@ -431,33 +456,152 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
     assert_eq!(fs::read(&public_key).unwrap(), initial_public_key);
 }
 
+fn read_client_config(route: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(route.join("client.json")).unwrap()).unwrap()
+}
+
+fn assert_client_directory(field: &serde_json::Value, expected: &Path) {
+    assert_eq!(field.as_str().map(Path::new), Some(expected));
+    assert!(expected.is_dir(), "{}", expected.display());
+    assert_eq!(
+        fs::metadata(expected).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "{}",
+        expected.display()
+    );
+}
+
 #[test]
-fn reports_how_to_migrate_a_legacy_route_without_changing_it() {
+fn provisions_submitter_and_route_in_separate_xdg_roots() {
+    let fixture = Fixture::new();
+    let config_home = fixture.root.join("config base/nested home");
+    let state_home = fixture.root.join("state base/nested home");
+    let data_home = fixture.root.join("data base/nested home");
+    let configure_xdg = |command: &mut Command| {
+        command
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("XDG_DATA_HOME", &data_home);
+    };
+    let provision = || {
+        let mut command = fixture.command();
+        configure_xdg(&mut command);
+        command.args(["--name", "fixture-operator"]);
+        command
+    };
+    let route = || {
+        let mut command = fixture.configured_route("remote", "worker.example");
+        configure_xdg(&mut command);
+        command.arg("--host-key").arg(&fixture.host_key);
+        command
+    };
+
+    let preview = provision().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(!fixture.identity_dir().exists());
+    for root in [&config_home, &state_home, &data_home] {
+        assert!(!root.parent().unwrap().exists(), "{}", root.display());
+    }
+
+    let applied = run_in_terminal(&mut provision(), b"y\n");
+    assert!(applied.status.success(), "{applied:?}");
+    let binding_dir = config_home.join("vog-offload/.submitter");
+    let binding = binding_dir.join("submitter");
+    let identity = fixture.identity_dir().join("id_ed25519");
+    let initial_key = fs::read(&identity).unwrap();
+    assert!(identity.with_extension("pub").is_file());
+    assert_eq!(fs::read(&binding).unwrap(), b"fixture-operator\n");
+    assert!(!binding_dir.join("id_ed25519").exists());
+    assert!(!binding_dir.join("id_ed25519.pub").exists());
+
+    let route_dir = config_home.join("vog-offload/remote");
+    let preview = route().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(!route_dir.exists());
+    for root in [&state_home, &data_home] {
+        assert!(!root.parent().unwrap().exists(), "{}", root.display());
+    }
+
+    let applied = run_in_terminal(&mut route(), b"y\n");
+    assert!(applied.status.success(), "{applied:?}");
+    let client = read_client_config(&route_dir);
+    assert_client_directory(&client["state_dir"], &state_home.join("vog-offload/remote"));
+    assert_client_directory(
+        &client["artifact_dir"],
+        &data_home.join("vog-offload/remote"),
+    );
+    assert!(!route_dir.join("id_ed25519").exists());
+    assert!(!route_dir.join("id_ed25519.pub").exists());
+    assert!(!fixture.home.join(".config").exists());
+    assert!(!fixture.home.join(".local").exists());
+
+    for repeat in [provision().output().unwrap(), route().output().unwrap()] {
+        assert!(repeat.status.success(), "{repeat:?}");
+        assert!(String::from_utf8_lossy(&repeat.stdout).contains("No changes needed"));
+    }
+    assert_eq!(fs::read(&identity).unwrap(), initial_key);
+    assert_eq!(read_client_config(&route_dir), client);
+}
+
+#[test]
+fn empty_and_relative_xdg_roots_fall_back_to_the_login_home() {
+    for value in ["", "relative base"] {
+        let fixture = Fixture::new();
+        let configure_xdg = |command: &mut Command| {
+            command
+                .env("XDG_CONFIG_HOME", value)
+                .env("XDG_STATE_HOME", value)
+                .env("XDG_DATA_HOME", value);
+        };
+        let mut provision = fixture.command();
+        configure_xdg(&mut provision);
+        let applied = run_in_terminal(provision.args(["--name", "fixture-operator"]), b"y\n");
+        assert!(applied.status.success(), "{applied:?}");
+        assert!(fixture.binding_dir().join("submitter").is_file());
+        assert!(fixture.identity_dir().join("id_ed25519").is_file());
+
+        let mut route = fixture.configured_route("loopback", "localhost");
+        configure_xdg(&mut route);
+        let applied = run_in_terminal(&mut route, b"y\n");
+        assert!(applied.status.success(), "{applied:?}");
+        let client = read_client_config(&fixture.home.join(".config/vog-offload/loopback"));
+        assert_client_directory(
+            &client["state_dir"],
+            &fixture.home.join(".local/state/vog-offload/loopback"),
+        );
+        assert_client_directory(
+            &client["artifact_dir"],
+            &fixture.home.join(".local/share/vog-offload/loopback"),
+        );
+        assert!(!fixture.root.join("relative base").exists());
+    }
+}
+
+#[test]
+fn refuses_to_replace_a_route_with_a_separate_identity() {
     let fixture = Fixture::new();
     fixture.install_identity();
-    let legacy = fixture.home.join(".config/vog-offload/legacy");
-    DirBuilder::new().mode(0o700).create(&legacy).unwrap();
+    let existing = fixture.home.join(".config/vog-offload/existing");
+    DirBuilder::new().mode(0o700).create(&existing).unwrap();
     let originals: [(&str, &[u8]); 4] = [
-        ("submitter", b"old-operator\n"),
-        ("id_ed25519", b"old-private-key\n"),
-        ("ssh_config", b"old-ssh-config\n"),
-        ("client.json", b"old-client-config\n"),
+        ("submitter", b"other-operator\n"),
+        ("id_ed25519", b"other-private-key\n"),
+        ("ssh_config", b"other-ssh-config\n"),
+        ("client.json", b"other-client-config\n"),
     ];
     for (name, bytes) in originals {
-        fs::write(legacy.join(name), bytes).unwrap();
+        fs::write(existing.join(name), bytes).unwrap();
     }
 
     let result = fixture
         .route()
-        .args(["--worker", "legacy", "--preview"])
+        .args(["--worker", "existing", "--preview"])
         .output()
         .unwrap();
     assert!(!result.status.success(), "{result:?}");
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("per-worker identity"), "{error}");
-    assert!(error.contains("archive the old route directory"), "{error}");
-    assert!(error.contains("voff route add --worker legacy"), "{error}");
     for (name, bytes) in originals {
-        assert_eq!(fs::read(legacy.join(name)).unwrap(), bytes);
+        assert_eq!(fs::read(existing.join(name)).unwrap(), bytes);
     }
 }

@@ -6,13 +6,14 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 const DEADLINE: Duration = Duration::from_secs(120);
+const RECEIPT_VERSION: u8 = 2;
 
 struct Fixture {
     topic: &'static str,
@@ -53,7 +54,14 @@ struct Route {
 #[serde(deny_unknown_fields)]
 struct Config {
     state_dir: PathBuf,
+    artifact_dir: PathBuf,
     hosts: BTreeMap<String, Route>,
+}
+
+struct Configured {
+    state_dir: PathBuf,
+    artifact_dir: PathBuf,
+    route: Route,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +71,7 @@ struct Receipt {
     selection: String,
     host: String,
     route: Route,
+    artifact_dir: PathBuf,
     submitter: Option<String>,
     sibling_release: Option<Value>,
     overlap: Option<String>,
@@ -99,8 +108,7 @@ fn require_private(metadata: &fs::Metadata, directory: bool) -> Result<(), Strin
     if !correct_type || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0
     {
         return Err(
-            "smoke state must be private regular files and directories owned by the submitter"
-                .into(),
+            "smoke state and artifacts must use private regular files and directories owned by the submitter".into(),
         );
     }
     Ok(())
@@ -108,8 +116,54 @@ fn require_private(metadata: &fs::Metadata, directory: bool) -> Result<(), Strin
 
 fn private_dir(path: &Path) -> Result<(), String> {
     let metadata =
-        fs::symlink_metadata(path).map_err(|e| io_error("inspect smoke state directory", e))?;
-    require_private(&metadata, true)
+        fs::symlink_metadata(path).map_err(|e| io_error(&path.display().to_string(), e))?;
+    require_private(&metadata, true).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn ensure_private_dir(path: &Path, create: bool, recursive: bool) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            require_private(&metadata, true).map_err(|error| format!("{}: {error}", path.display()))
+        }
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+            match DirBuilder::new()
+                .mode(0o700)
+                .recursive(recursive)
+                .create(path)
+            {
+                Ok(()) => {
+                    sync_parent(path)?;
+                    private_dir(path)
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => private_dir(path),
+                Err(error) => Err(io_error(&path.display().to_string(), error)),
+            }
+        }
+        Err(error) => Err(io_error(&path.display().to_string(), error)),
+    }
+}
+
+fn storage_root(base: &Path, subdir: &str, create: bool) -> Result<PathBuf, String> {
+    ensure_private_dir(base, create, true)?;
+    let root = base.join(subdir);
+    ensure_private_dir(&root, create, false)?;
+    Ok(root)
+}
+
+fn create_run(path: &Path) -> Result<(), String> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| io_error(&path.display().to_string(), error))?;
+    sync_parent(path)?;
+    private_dir(path)
+}
+
+fn sync_parent(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("missing smoke directory parent")?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| io_error(&parent.display().to_string(), e))
 }
 
 fn read_record<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
@@ -182,13 +236,21 @@ fn new_job(fixture: &Fixture) -> Result<Job, String> {
     })
 }
 
-fn validate_saved(receipt: &Receipt, host: &str, route: &Route) -> Result<(), String> {
-    if receipt.v != 1
+fn validate_saved(
+    receipt: &Receipt,
+    host: &str,
+    route: &Route,
+    artifact_dir: &Path,
+) -> Result<(), String> {
+    if receipt.v != RECEIPT_VERSION
         || receipt.selection != "lifecycle"
         || receipt.host != host
         || &receipt.route != route
     {
         return Err("receipt does not match the selected lifecycle worker route".into());
+    }
+    if receipt.artifact_dir != artifact_dir {
+        return Err("receipt does not match the configured lifecycle artifact directory".into());
     }
     if receipt.jobs[0].id == receipt.jobs[1].id {
         return Err("saved lifecycle job IDs must be distinct".into());
@@ -536,7 +598,9 @@ fn collect_and_clean(
     path: &Path,
     index: usize,
 ) -> Result<(), String> {
-    let artifact_path = path.with_file_name(format!("{}.artifact", receipt.jobs[index].id));
+    let artifact_path = receipt
+        .artifact_dir
+        .join(format!("{}.artifact", receipt.jobs[index].id));
     if receipt.jobs[index].verified_digest.is_none() {
         wait_completed(transport, receipt, path, index)?;
         let job = &receipt.jobs[index];
@@ -600,7 +664,7 @@ fn collect_and_clean(
     check_exit(&refreshed)
 }
 
-fn configured(config: &Path, host: Option<&str>) -> Result<(PathBuf, Route), String> {
+fn configured(config: &Path, host: Option<&str>) -> Result<Configured, String> {
     let mut config: Config = read_record(config)?;
     let route = match host {
         Some(host) => config
@@ -613,8 +677,9 @@ fn configured(config: &Path, host: Option<&str>) -> Result<(PathBuf, Route), Str
             return Err("client config has multiple workers. Select one with --host NAME".into())
         }
     };
-    if !config.state_dir.is_absolute()
-        || !valid_alias(&route.ssh_alias)
+    let state_dir = storage_path(&config.state_dir, "state_dir")?;
+    let artifact_dir = storage_path(&config.artifact_dir, "artifact_dir")?;
+    if !valid_alias(&route.ssh_alias)
         || route
             .ssh_config
             .as_ref()
@@ -622,9 +687,66 @@ fn configured(config: &Path, host: Option<&str>) -> Result<(PathBuf, Route), Str
         || route.worker.trim().is_empty()
         || route.account.trim().is_empty()
     {
-        return Err("invalid client state directory or worker route".into());
+        return Err("invalid client worker route".into());
     }
-    Ok((config.state_dir, route))
+    Ok(Configured {
+        state_dir,
+        artifact_dir,
+        route,
+    })
+}
+
+fn storage_path(path: &Path, field: &str) -> Result<PathBuf, String> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(format!(
+            "client {field} must be an absolute path without '..'"
+        ));
+    }
+    Ok(path.components().collect())
+}
+
+fn resume_path(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let outside = "resume path is outside the configured smoke state directory";
+    let run = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| valid_id(name))
+        .ok_or(outside)?;
+    if path.file_name().and_then(|name| name.to_str()) != Some("receipt.json") {
+        return Err(outside.into());
+    }
+    let directory = root.join(run);
+    private_dir(&directory)?;
+    let expected = directory.join("receipt.json");
+    require_private(
+        &fs::symlink_metadata(&expected).map_err(|e| io_error("inspect smoke receipt", e))?,
+        false,
+    )?;
+    require_private(
+        &fs::symlink_metadata(path).map_err(|e| io_error("inspect resume path", e))?,
+        false,
+    )?;
+    if path
+        .canonicalize()
+        .map_err(|e| io_error("resolve resume path", e))?
+        != expected
+            .canonicalize()
+            .map_err(|e| io_error("resolve smoke receipt", e))?
+    {
+        return Err(outside.into());
+    }
+    Ok(expected)
+}
+
+fn check_distinct_dirs(state: &Path, artifacts: &Path) -> Result<(), String> {
+    let state = fs::metadata(state).map_err(|e| io_error("inspect smoke state directory", e))?;
+    let artifacts =
+        fs::metadata(artifacts).map_err(|e| io_error("inspect smoke artifact directory", e))?;
+    if state.dev() == artifacts.dev() && state.ino() == artifacts.ino() {
+        return Err("smoke state and artifacts resolve to the same directory".into());
+    }
+    Ok(())
 }
 
 fn smoke_with(
@@ -633,52 +755,23 @@ fn smoke_with(
     resume: Option<&Path>,
     handoff: bool,
     mut transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
-) -> Result<PathBuf, String> {
-    let (state_dir, route) = configured(config, Some(host))?;
-    let root = state_dir.join("smoke");
+) -> Result<(PathBuf, PathBuf), String> {
+    let Configured {
+        state_dir,
+        artifact_dir,
+        route,
+    } = configured(config, Some(host))?;
+    let root = storage_root(&state_dir, "smoke", resume.is_none())?;
     let path = if let Some(path) = resume {
-        private_dir(&state_dir)?;
-        private_dir(&root)?;
-        require_private(
-            &fs::symlink_metadata(path).map_err(|e| io_error("inspect smoke receipt", e))?,
-            false,
-        )?;
-        let root = root
-            .canonicalize()
-            .map_err(|e| io_error("find smoke state directory", e))?;
-        let path = path
-            .canonicalize()
-            .map_err(|e| io_error("find smoke receipt", e))?;
-        let directory = path.parent().ok_or("missing smoke directory")?;
-        if path.file_name().and_then(|name| name.to_str()) != Some("receipt.json")
-            || directory.parent() != Some(&root)
-            || !directory
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(valid_id)
-        {
-            return Err("resume path is outside the configured smoke state directory".into());
-        }
-        private_dir(directory)?;
-        path
+        resume_path(path, &root)?
     } else {
-        DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&root)
-            .map_err(|e| io_error("create smoke state directory", e))?;
-        private_dir(&state_dir)?;
-        private_dir(&root)?;
         let directory = root.join(random_id()?);
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .map_err(|e| io_error("create smoke receipt directory", e))?;
-        File::open(&root)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|e| io_error("sync smoke state directory", e))?;
+        create_run(&directory)?;
         directory.join("receipt.json")
     };
+    let state = path.parent().ok_or("missing smoke state directory")?;
+    let run = state.file_name().ok_or("missing smoke run ID")?;
+    let artifacts = artifact_dir.join("artifacts").join(run);
     let _lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -698,15 +791,24 @@ fn smoke_with(
         .lock()
         .map_err(|e| io_error("lock smoke receipt", e))?;
     let mut receipt = if resume.is_some() {
-        let receipt = read_record(&path)?;
-        validate_saved(&receipt, host, &route)?;
+        let receipt: Receipt = read_record(&path)?;
+        validate_saved(&receipt, host, &route, &artifacts)?;
+        let create = receipt.jobs.iter().all(|job| job.verified_digest.is_none());
+        let artifact_root = storage_root(&artifact_dir, "artifacts", create)?;
+        check_distinct_dirs(&root, &artifact_root)?;
+        ensure_private_dir(&artifacts, create, false)?;
+        check_distinct_dirs(state, &artifacts)?;
         receipt
     } else {
+        let artifact_root = storage_root(&artifact_dir, "artifacts", true)?;
+        check_distinct_dirs(&root, &artifact_root)?;
+        create_run(&artifacts)?;
         let receipt = Receipt {
-            v: 1,
+            v: RECEIPT_VERSION,
             selection: "lifecycle".into(),
             host: host.into(),
             route,
+            artifact_dir: artifacts.clone(),
             submitter: None,
             sibling_release: None,
             overlap: None,
@@ -743,7 +845,7 @@ fn smoke_with(
             launch_request(&receipt.jobs[0]),
         )?;
         check_dispatched(&job_result(first, &receipt, 0)?)?;
-        return Ok(path);
+        return Ok((path, artifacts));
     }
     launch(&mut transport, &mut receipt, &path, 0)?;
     collect_and_clean(&mut transport, &mut receipt, &path, 0)?;
@@ -758,11 +860,11 @@ fn smoke_with(
                 .into(),
         );
     }
-    Ok(path)
+    Ok((path, artifacts))
 }
 
 pub fn smoke(config: &Path, host: &str, resume: Option<&Path>) -> Result<(), String> {
-    let path = smoke_with(config, host, resume, resume.is_none(), ssh)?;
+    let (path, artifacts) = smoke_with(config, host, resume, resume.is_none(), ssh)?;
     if resume.is_none() {
         // Start a new submitter process after accepting the launch without
         // recording its acknowledgement. It can use only the durable request.
@@ -784,9 +886,10 @@ pub fn smoke(config: &Path, host: &str, resume: Option<&Path>) -> Result<(), Str
         return Ok(());
     }
     println!(
-        "Lifecycle smoke passed with overlapping execution. Verified artifacts and cleaned receipts saved at {}",
+        "Lifecycle smoke passed with overlapping execution. Cleaned job receipts saved at {}",
         path.display()
     );
+    println!("Verified artifacts saved at {}", artifacts.display());
     Ok(())
 }
 
@@ -857,13 +960,12 @@ fn provisioned_path(path: &Path, directory: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-fn provisioned_config(home: &Path, host: Option<&str>) -> Result<(String, PathBuf), String> {
+fn provisioned_config(config_dir: &Path, host: Option<&str>) -> Result<(String, PathBuf), String> {
     if let Some(name) = host {
         if !provisioned_name(name) {
             return Err("invalid provisioned worker name. Use --config for a custom route".into());
         }
     }
-    let config_dir = home.join(".config");
     let root = config_dir.join("vog-offload");
     let missing = || {
         format!(
@@ -871,10 +973,7 @@ fn provisioned_config(home: &Path, host: Option<&str>) -> Result<(String, PathBu
             root.display()
         )
     };
-    if !provisioned_path(home, true)?
-        || !provisioned_path(&config_dir, true)?
-        || !provisioned_path(&root, true)?
-    {
+    if !provisioned_path(config_dir, true)? || !provisioned_path(&root, true)? {
         return Err(missing());
     }
     if let Some(name) = host {
@@ -924,17 +1023,33 @@ fn provisioned_config(home: &Path, host: Option<&str>) -> Result<(String, PathBu
     }
 }
 
+fn discover_config_dir() -> Result<PathBuf, String> {
+    if let Some(base) = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+    {
+        if base.components().any(|part| part == Component::ParentDir) {
+            return Err("XDG_CONFIG_HOME must not contain '..'. Pass --config".into());
+        }
+        return Ok(base.components().collect());
+    }
+    let home = env::home_dir()
+        .filter(|path| path.is_absolute())
+        .ok_or("could not resolve an absolute home directory. Pass --config")?;
+    if !provisioned_path(&home, true)? {
+        return Err("could not find the home directory. Pass --config".into());
+    }
+    Ok(home.join(".config"))
+}
+
 pub fn inspect(config: Option<&Path>, host: Option<&str>, job: Option<&str>) -> Result<(), String> {
     if job.is_some_and(|id| !valid_id(id)) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
-    let (_, route) = if let Some(config) = config {
+    let Configured { route, .. } = if let Some(config) = config {
         configured(config, host)?
     } else {
-        let home = env::home_dir()
-            .filter(|path| path.is_absolute())
-            .ok_or("could not resolve an absolute home directory. Pass --config")?;
-        let (name, config) = provisioned_config(&home, host)?;
+        let (name, config) = provisioned_config(&discover_config_dir()?, host)?;
         configured(&config, Some(&name))?
     };
     let mut transport = ssh;
@@ -990,9 +1105,14 @@ mod tests {
     }
 
     fn client_config(root: &Path, account: &str) -> PathBuf {
+        client_config_with_artifacts(root, account, &root.join("data"))
+    }
+
+    fn client_config_with_artifacts(root: &Path, account: &str, artifact_dir: &Path) -> PathBuf {
         let path = root.join("client.json");
         atomic_write(&path, json!({
             "state_dir": root.join("client"),
+            "artifact_dir": artifact_dir,
             "hosts": {"synthetic":{"ssh_alias":"synthetic","worker":"worker-fixture","account":account}}
         }).to_string().as_bytes()).unwrap();
         path
@@ -1001,8 +1121,9 @@ mod tests {
     #[test]
     fn provisioned_worker_selection_requires_an_unambiguous_route() {
         let temp = Temp::new();
-        let root = temp.0.join(".config/vog-offload");
-        assert!(provisioned_config(&temp.0, None)
+        let base = temp.0.join("nested/config");
+        let root = base.join("vog-offload");
+        assert!(provisioned_config(&base, None)
             .unwrap_err()
             .contains("voff route add"));
 
@@ -1017,34 +1138,34 @@ mod tests {
             .create(root.join("unfinished"))
             .unwrap();
         atomic_write(&first.join("client.json"), b"{}").unwrap();
-        assert!(provisioned_config(&temp.0, Some("unfinished"))
+        assert!(provisioned_config(&base, Some("unfinished"))
             .unwrap_err()
             .contains("voff route add --worker unfinished"));
         assert_eq!(
-            provisioned_config(&temp.0, None).unwrap(),
+            provisioned_config(&base, None).unwrap(),
             ("FGX".into(), first.join("client.json"))
         );
 
         let second = root.join("backup");
         DirBuilder::new().mode(0o700).create(&second).unwrap();
         atomic_write(&second.join("client.json"), b"{}").unwrap();
-        assert!(provisioned_config(&temp.0, None)
+        assert!(provisioned_config(&base, None)
             .unwrap_err()
             .contains("multiple provisioned workers (FGX, backup)"));
         assert_eq!(
-            provisioned_config(&temp.0, Some("backup")).unwrap(),
+            provisioned_config(&base, Some("backup")).unwrap(),
             ("backup".into(), second.join("client.json"))
         );
-        assert!(provisioned_config(&temp.0, Some("../FGX"))
+        assert!(provisioned_config(&base, Some("../FGX"))
             .unwrap_err()
             .contains("invalid provisioned worker name"));
         symlink(first, root.join("linked")).unwrap();
-        assert!(provisioned_config(&temp.0, Some("linked"))
+        assert!(provisioned_config(&base, Some("linked"))
             .unwrap_err()
             .contains("unexpected file type"));
 
         fs::set_permissions(&second, fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(provisioned_config(&temp.0, None)
+        assert!(provisioned_config(&base, None)
             .unwrap_err()
             .contains("owned and writable only by the submitter"));
         fs::set_permissions(&second, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1053,7 +1174,7 @@ mod tests {
             fs::Permissions::from_mode(0o602),
         )
         .unwrap();
-        assert!(provisioned_config(&temp.0, Some("backup"))
+        assert!(provisioned_config(&base, Some("backup"))
             .unwrap_err()
             .contains("owned and writable only by the submitter"));
     }
@@ -1062,17 +1183,20 @@ mod tests {
     fn explicit_config_can_supply_the_worker_when_it_has_only_one() {
         let temp = Temp::new();
         let path = client_config(&temp.0, "test-account");
-        assert_eq!(configured(&path, None).unwrap().1.ssh_alias, "synthetic");
+        assert_eq!(
+            configured(&path, None).unwrap().route.ssh_alias,
+            "synthetic"
+        );
 
         let mut config: Value = read_record(&path).unwrap();
         config["hosts"]["other"] = config["hosts"]["synthetic"].clone();
         config["hosts"]["other"]["account"] = json!("other-account");
         fs::write(&path, config.to_string()).unwrap();
-        assert!(configured(&path, None)
-            .unwrap_err()
-            .contains("multiple workers"));
+        assert!(
+            matches!(configured(&path, None), Err(error) if error.contains("multiple workers"))
+        );
         assert_eq!(
-            configured(&path, Some("other")).unwrap().1.account,
+            configured(&path, Some("other")).unwrap().route.account,
             "other-account"
         );
     }
@@ -1108,14 +1232,22 @@ mod tests {
         let binary = PathBuf::from(env::var_os("VOG_TEST_BINARY").unwrap());
         let mode = env::var("VOG_CLIENT_TEST_INTERRUPT").unwrap();
         let path = only_receipt(&root);
+        let artifact_dir = root
+            .join("data/artifacts")
+            .join(path.parent().unwrap().file_name().unwrap());
         let result = smoke_with(
             &root.join("client.json"),
             "synthetic",
             Some(&path),
             false,
             |_, req| {
-                if mode == "no_remote_clean" && req["op"] == "clean" {
-                    panic!("cleanup reached the worker with damaged local verification");
+                if req["op"] == "clean" {
+                    if mode == "no_remote_clean" {
+                        panic!("cleanup reached the worker with damaged local verification");
+                    }
+                    if mode == "clean" {
+                        return Err("injected transport interruption before cleanup".into());
+                    }
                 }
                 let reply = local_worker(&binary, &root.join("worker.json"), req)?;
                 if req["op"] == "collect" && mode == "collect" && reply["ok"] == true {
@@ -1128,8 +1260,11 @@ mod tests {
             "collect" => assert!(result
                 .unwrap_err()
                 .contains("injected transport interruption")),
+            "clean" => assert!(result
+                .unwrap_err()
+                .contains("injected transport interruption before cleanup")),
             "no_remote_clean" => assert!(result.unwrap_err().contains("local artifact digest")),
-            _ => assert_eq!(result.unwrap(), path),
+            _ => assert_eq!(result.unwrap(), (path, artifact_dir)),
         }
     }
 
@@ -1207,6 +1342,9 @@ mod tests {
 
         let path = only_receipt(&temp.0);
         let before: Receipt = read_record(&path).unwrap();
+        let run = path.parent().unwrap().file_name().unwrap();
+        let artifacts = temp.0.join("data/artifacts").join(run);
+        assert_eq!(before.artifact_dir, artifacts);
         assert_eq!(before.submitter.as_deref(), Some("fixture-identity"));
         assert!(before.jobs.iter().all(|job| job.staged));
         assert!(!before.jobs[0].replay_checked);
@@ -1217,16 +1355,29 @@ mod tests {
             .jobs
             .iter()
             .all(|job| job.replay_checked && job.verified_digest.is_none()));
-        assert!(!path
-            .with_file_name(format!("{}.artifact", before.jobs[0].id))
-            .exists());
+        let artifact = artifacts.join(format!("{}.artifact", before.jobs[0].id));
+        assert!(!artifact.exists());
 
+        run_child(&temp.0, &binary, "clean");
+        let interrupted: Receipt = read_record(&path).unwrap();
+        assert_eq!(
+            interrupted.jobs[0].verified_digest.as_deref(),
+            Some(FIXTURES[0].digest)
+        );
+        assert!(interrupted.jobs[0].cleaned.is_none());
+        let original = fs::read(&artifact).unwrap();
+        fs::write(&artifact, b"changed").unwrap();
+        run_child(&temp.0, &binary, "no_remote_clean");
+        fs::write(&artifact, original).unwrap();
         run_child(&temp.0, &binary, "success");
         let final_receipt: Receipt = read_record(&path).unwrap();
         for (index, job) in final_receipt.jobs.iter().enumerate() {
             assert_eq!(job.id, before.jobs[index].id);
             assert_eq!(job.token, before.jobs[index].token);
             assert_eq!(job.verified_digest.as_deref(), Some(FIXTURES[index].digest));
+            let name = format!("{}.artifact", job.id);
+            verify_local(&artifacts.join(&name), FIXTURES[index].digest).unwrap();
+            assert!(!path.with_file_name(&name).exists());
             let cleaned = job.cleaned.as_ref().unwrap();
             assert_eq!(cleaned["worker"], "worker-fixture");
             assert_eq!(cleaned["account"], account);
@@ -1255,13 +1406,10 @@ mod tests {
         if let Some(export) = env::var_os("VOG_TEST_RECEIPT_EXPORT") {
             atomic_write(Path::new(&export), &fs::read(&path).unwrap()).unwrap();
         }
-        let artifact = path.with_file_name(format!("{}.artifact", before.jobs[0].id));
-        fs::write(&artifact, b"changed").unwrap();
-        run_child(&temp.0, &binary, "no_remote_clean");
     }
 
     #[test]
-    fn resume_rejects_changed_worker_route_and_symlink_lock_before_network() {
+    fn resume_rejects_changed_route_artifact_directory_and_symlink_lock_before_network() {
         let temp = Temp::new();
         let config = client_config(&temp.0, "account");
         smoke_with(&config, "synthetic", None, true, |_, _| {
@@ -1275,6 +1423,14 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("does not match the selected lifecycle worker route"));
+        let changed = temp.0.join("changed-artifacts");
+        client_config_with_artifacts(&temp.0, "account", &changed);
+        let err = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
+            panic!("unexpected connection")
+        })
+        .unwrap_err();
+        assert!(err.contains("does not match the configured lifecycle artifact directory"));
+        assert!(!changed.exists());
         client_config(&temp.0, "account");
         let lock = path.with_file_name("lock");
         fs::remove_file(&lock).unwrap();
@@ -1284,6 +1440,38 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("open smoke receipt lock"));
+    }
+
+    #[test]
+    fn resume_recreates_an_unverified_artifact_directory_and_rejects_symlinks() {
+        let temp = Temp::new();
+        let base = temp.0.join("client");
+        let config = client_config_with_artifacts(&temp.0, "account", &base);
+        let offline = |_: &Route, _: &Value| Err("offline".into());
+        assert!(smoke_with(&config, "synthetic", None, false, offline)
+            .unwrap_err()
+            .contains("offline"));
+        let path = only_receipt(&temp.0);
+        let receipt: Receipt = read_record(&path).unwrap();
+        assert_eq!(
+            receipt.artifact_dir,
+            base.join("artifacts")
+                .join(path.parent().unwrap().file_name().unwrap())
+        );
+        fs::remove_dir(&receipt.artifact_dir).unwrap();
+        assert!(
+            smoke_with(&config, "synthetic", Some(&path), false, offline)
+                .unwrap_err()
+                .contains("offline")
+        );
+        assert!(receipt.artifact_dir.is_dir());
+        fs::remove_dir(&receipt.artifact_dir).unwrap();
+        symlink(path.parent().unwrap(), &receipt.artifact_dir).unwrap();
+        let error = smoke_with(&config, "synthetic", Some(&path), false, |_, _| {
+            panic!("unexpected connection")
+        })
+        .unwrap_err();
+        assert!(error.contains("private regular files and directories"));
     }
 
     #[test]
