@@ -32,7 +32,8 @@ different name on first run. Reruns keep the installed name.
 Use --preview to inspect the plan without sudo. To apply, run
 sudo voff worker provision. You will review the plan and confirm before
 any changes are made. If voffworker needs membership in the existing macOS
-Remote Login group, the plan includes that repair.
+Remote Login group or permissions need repair on its managed directories,
+the plan shows the changes before confirmation.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
@@ -161,6 +162,82 @@ directory_status() {
     fi
 }
 
+directory_snapshot() {
+    local path=$1 details
+    [ ! -L "$path" ] && [ -d "$path" ] || fail "expected a managed directory without a symbolic link at $path"
+    without_acl "$path"
+    details=$(stat -f '%d %i %u %g %Lp' "$path") || fail "cannot inspect $path"
+    [[ "$details" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-7]{1,4}$ ]] ||
+        fail "cannot establish directory metadata at $path"
+    printf '%s\n' "$details"
+}
+
+managed_directory_status() {
+    local path=$1 target=$2 target_mode=$3 device inode owner group mode contents
+    observed_metadata= directory_repair=no
+    if ! exists "$path"; then return; fi
+    if [ "$path" != "$home" ] && [ -z "$user_record" ]; then
+        fail "worker directory exists without the managed account at $path"
+    fi
+    observed_metadata=$(directory_snapshot "$path") || exit 1
+    read -r device inode owner group mode <<<"$observed_metadata"
+    if [ "$owner $group $mode" = "$target $target $target_mode" ]; then return; fi
+    if [ "$path" != "$home" ] && [ "$owner $group $mode" = '0 0 700' ]; then
+        # A root-owned, empty directory is a legitimate interrupted staging step.
+        if [ "$EUID" -eq 0 ] || [ -r "$path" ]; then
+            contents=$(ls -A "$path") || fail "cannot inspect contents of $path"
+            [ -z "$contents" ] || fail "unexpected contents in root-owned $path"
+        fi
+        return
+    fi
+    if [ "$owner" != "$target" ] && { [ "$path" != "$home" ] || [ "$owner" != "$uid" ]; }; then
+        fail "refusing to repair unexpected directory owner UID $owner at $path"
+    fi
+    [ -n "$user_record" ] && [ -n "$group_record" ] ||
+        fail 'cannot repair worker directories without the verified managed account and group'
+    directory_repair=yes
+}
+
+print_directory_repair() {
+    local kind=$1 path=$2 metadata=$3 target_name=$4 target=$5 target_mode=$6 device inode owner group mode
+    read -r device inode owner group mode <<<"$metadata"
+    printf '  Repair worker %s %s from UID %s, GID %s, mode %04o to %s (UID %s, GID %s), mode %04o\n' \
+        "$kind" "$path" "$owner" "$group" "0$mode" "$target_name" "$target" "$target" "0$target_mode"
+}
+
+repair_directory() (
+    local path=$1 planned=$2 target=$3 target_mode=$4 expected current device inode owner group mode
+    [ ! -L "$path" ] && cd -P -- "$path" || fail "cannot enter the reviewed directory at $path"
+    current=$(directory_snapshot .) || exit 1
+    [ "$current" = "$planned" ] || fail "directory metadata changed after preview at $path. Review a new plan"
+    read -r device inode owner group mode <<<"$current"
+    if [ "$owner $group" != "$target $target" ]; then
+        chown "$target:$target" . || fail "cannot repair directory ownership at $path"
+    fi
+    if [ "$mode" != "$target_mode" ]; then
+        chmod "$target_mode" . || fail "cannot repair directory mode at $path"
+    fi
+    expected="$device $inode $target $target $target_mode"
+    [ "$(directory_snapshot .)" = "$expected" ] && [ "$(directory_snapshot "$path")" = "$expected" ] ||
+        fail "cannot verify repaired directory metadata at $path"
+)
+
+require_directory_permissions() {
+    local path=$1 target=$2 target_mode=$3 details device inode owner group mode
+    details=$(directory_snapshot "$path") || exit 1
+    read -r device inode owner group mode <<<"$details"
+    [ "$owner $group $mode" = "$target $target $target_mode" ] ||
+        fail "expected UID $target, GID $target, mode 0$target_mode at $path. Rerun provisioning to review the repair"
+}
+
+verify_managed_directory_permissions() {
+    directory_status "$install_dir"
+    directory_status "$data_dir"
+    require_directory_permissions "$home" 0 755
+    require_directory_permissions "$state" "$uid" 700
+    require_directory_permissions "$enrollment_dir" "$uid" 700
+}
+
 render_config() {
     printf '{\n  "state_dir": "%s",\n  "worker": "%s",\n  "account": "%s",\n  "launcher": "%s/launch-lifecycle"\n}\n' \
         "$state" "$1" "$account" "$install_dir"
@@ -208,23 +285,8 @@ PLIST
 }
 
 enrollment_status() {
-    local mode contents
-    if exists "$enrollment_dir"; then
-        [ ! -L "$enrollment_dir" ] && [ -d "$enrollment_dir" ] ||
-            fail "expected a private enrollment directory at $enrollment_dir"
-        without_acl "$enrollment_dir"
-        mode=$(stat -f '%u %g %Lp' "$enrollment_dir") || fail "cannot inspect $enrollment_dir"
-        case "$mode" in
-            "$uid $uid 700") [ -n "$user_record" ] || fail 'enrollment directory has no matching worker account' ;;
-            '0 0 700')
-                if [ -r "$enrollment_dir" ]; then
-                    contents=$(ls -A "$enrollment_dir") || fail "cannot inspect $enrollment_dir"
-                    [ -z "$contents" ] || fail "unexpected contents in root-owned $enrollment_dir"
-                fi
-                ;;
-            *) fail "unexpected enrollment directory permissions at $enrollment_dir" ;;
-        esac
-    fi
+    managed_directory_status "$enrollment_dir" "$uid" 700
+    enrollment_metadata=$observed_metadata enrollment_repair=$directory_repair
     file_status "$enrollment_plist" 644 "$(render_enrollment_plist | digest)"
     enrollment_launchd_status
 }
@@ -564,23 +626,8 @@ check_remote_login_plan() {
 }
 
 state_status() {
-    if exists "$state"; then
-        [ -n "$user_record" ] || fail "worker state exists without the managed account at $state"
-        [ ! -L "$state" ] && [ -d "$state" ] || fail "expected a private worker directory at $state"
-        without_acl "$state"
-        local mode contents
-        mode=$(stat -f '%u %g %Lp' "$state") || fail "cannot inspect $state"
-        case "$mode" in
-            "$uid $uid 700") ;;
-            '0 0 700')
-                if [ "$EUID" -eq 0 ]; then
-                    contents=$(ls -A "$state") || fail "cannot inspect contents of $state"
-                    [ -z "$contents" ] || fail "unexpected contents in root-owned $state"
-                fi
-                ;;
-            *) fail "unexpected worker directory permissions at $state" ;;
-        esac
-    fi
+    managed_directory_status "$state" "$uid" 700
+    state_metadata=$observed_metadata state_repair=$directory_repair
 }
 
 ssh_include() {
@@ -645,9 +692,10 @@ preflight() {
     ssh_include
     directory_status "$install_dir"
     directory_status "$data_dir"
-    directory_status "$home"
     read_identity
     account_status
+    managed_directory_status "$home" 0 755
+    home_metadata=$observed_metadata home_repair=$directory_repair
     state_status
     enrollment_status
     if legacy_installation; then fail_legacy_installation; fi
@@ -686,6 +734,10 @@ fi
 [ "$platform" = Darwin ] || fail 'worker provisioning requires macOS'
 check_inputs
 preflight
+planned_home_metadata=$home_metadata
+planned_state_metadata=$state_metadata
+planned_enrollment_metadata=$enrollment_metadata
+planned_identity="$uid $user_guid $group_guid"
 planned_group=$(remote_login_group) || exit 1
 planned_membership=unrestricted
 if [ -n "$planned_group" ]; then
@@ -710,6 +762,15 @@ Worker provisioning plan
   Private enrollment inbox $enrollment_dir for $account
   Enrollment listener on TCP port 41773 as $account via $enrollment_plist
 PLAN
+if [ "$home_repair" = yes ]; then
+    print_directory_repair home "$home" "$home_metadata" root:wheel 0 755
+fi
+if [ "$state_repair" = yes ]; then
+    print_directory_repair state "$state" "$state_metadata" "$account:$account" "$uid" 700
+fi
+if [ "$enrollment_repair" = yes ]; then
+    print_directory_repair enrollment "$enrollment_dir" "$enrollment_metadata" "$account:$account" "$uid" 700
+fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
@@ -774,6 +835,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 preflight
+[ "$home_metadata" = "$planned_home_metadata" ] &&
+    [ "$state_metadata" = "$planned_state_metadata" ] &&
+    [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
+    [ "$uid $user_guid $group_guid" = "$planned_identity" ] ||
+    fail 'managed worker directory metadata changed after preview. Review a new plan'
 check_remote_login_plan
 stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
 
@@ -807,6 +873,19 @@ render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
 : >"$stage/authorized_keys"
 : >"$stage/access.lock"
+
+if [ "$home_repair" = yes ]; then
+    repair_directory "$home" "$planned_home_metadata" 0 755
+    changed=1
+fi
+if [ "$state_repair" = yes ]; then
+    repair_directory "$state" "$planned_state_metadata" "$uid" 700
+    changed=1
+fi
+if [ "$enrollment_repair" = yes ]; then
+    repair_directory "$enrollment_dir" "$planned_enrollment_metadata" "$uid" 700
+    changed=1
+fi
 
 # A disposable test key allows config validation before macOS has created
 # its Remote Login host keys. It is never installed or used by the service.
@@ -935,6 +1014,7 @@ publish "$install_dir/launch-lifecycle" 755 "$stage/launch-lifecycle"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
+verify_managed_directory_permissions
 verify_sshd "$sshd_main"
 if ! exists "$access_lock"; then
     publish "$access_initializing" 600 "$stage/access.lock"
@@ -972,6 +1052,7 @@ if [ "$planned_membership" = missing ] && [ "$current_membership" = missing ]; t
     printf 'Added %s to the local Remote Login access list.\n' "$account"
     changed=1
 fi
+verify_managed_directory_permissions
 
 if [ "$changed" -eq 0 ]; then
     printf '%s\n' 'Worker already provisioned. No changes applied.'

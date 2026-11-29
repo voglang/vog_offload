@@ -153,6 +153,10 @@ copy on your path.
    `--nono /absolute/path/to/nono`. Reruns use the saved name and the
    worker’s installed copy of nono. The standard sandbox policy is bundled.
    Run `voff worker provision --preview` as your regular user to see the plan.
+   On an existing worker, rerun `sudo voff worker provision` to repair
+   ownership or modes on its managed home, job state and enrollment
+   directories. Review the listed paths and permission changes before
+   confirming. Each repair applies to the directory itself.
    If macOS restricts Remote Login to a local access group, the plan shows
    whether `voffworker` needs membership. Confirming adds the worker to that
    group and verifies the grant. You can rerun provisioning to repair a

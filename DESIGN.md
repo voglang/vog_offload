@@ -253,7 +253,14 @@ when the harness exercises its delivery integration.
 Provision the dedicated `voffworker` account once per execution host. Submitter-only machines
 need only the client. The provisioning preview identifies the account, its
 permissions and any administrator action required. On rerun, verify the
-existing account before using it. When macOS has a local Remote Login
+existing account before using it. When the identity and containing paths
+establish that voff manages a directory, include recoverable permission
+drift in the provisioning plan. Show the observed and intended metadata,
+recheck the reviewed directory when applying, and verify the result.
+Repair the home, job state and enrollment directory entries individually.
+Preserve the ownership and permissions of their contents.
+
+When macOS has a local Remote Login
 access group, show a missing service-account membership in the plan.
 On confirmation, validate the restricted SSH endpoint and its authorization
 files, add the service account to the existing group, and verify membership.

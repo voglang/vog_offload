@@ -6,7 +6,7 @@ use common::run_in_terminal;
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -126,10 +126,13 @@ esac
         fixture.tool(
             "stat",
             r#"
-case "${*: -1}" in
+target=${*: -1}
+if [ "$target" = . ]; then target=$PWD; fi
+case "$target" in
     "$FIXTURE"*)
         uid=0 gid=0
-        case "${*: -1}" in
+        case "$target" in
+            "$FIXTURE/data/home") owner=home-owner ;;
             "$FIXTURE/data/state") owner=state-owner ;;
             "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
             *) owner= ;;
@@ -138,6 +141,7 @@ case "${*: -1}" in
             read -r uid gid <"$FIXTURE/account/$owner"
         fi
         case "$2" in
+            "%d %i %u %g %Lp") set -- "$1" "%d %i $uid $gid %Lp" "$3" ;;
             "%u %g %Lp %l") set -- "$1" "$uid $gid %Lp %l" "$3" ;;
             "%u %g %Lp") set -- "$1" "$uid $gid %Lp" "$3" ;;
             %u) set -- "$1" "$uid" "$3" ;;
@@ -150,12 +154,43 @@ exec /usr/bin/stat "$@"
         fixture.tool(
             "chown",
             r#"
-case "$2" in
+[ "$#" -eq 2 ]
+target=$2
+if [ "$target" = . ]; then target=$PWD; fi
+case "$target" in
+    "$FIXTURE/data/home") owner=home-owner ;;
     "$FIXTURE/data/state") owner=state-owner ;;
     "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
     *) exit 98 ;;
 esac
+printf '%s %s %s\n' chown "$1" "${target#"$FIXTURE/"}" >>"$FIXTURE/account/directory-edits"
 printf '%s\n' "${1/:/ }" >"$FIXTURE/account/$owner"
+"#,
+        );
+        fixture.tool(
+            "chmod",
+            r#"
+target=${*: -1}
+if [ "$target" = . ]; then target=$PWD; fi
+case "$target" in
+    "$FIXTURE/data/home"|"$FIXTURE/data/state"|"$FIXTURE/install/enrollment")
+        [ "$#" -eq 2 ]
+        printf '%s %s %s\n' chmod "$1" "${target#"$FIXTURE/"}" >>"$FIXTURE/account/directory-edits"
+        ;;
+esac
+exec /bin/chmod "$@"
+"#,
+        );
+        fixture.tool(
+            "lockf",
+            r#"
+if [ "${FIXTURE_REPLACE_REVIEWED_HOME-no}" = yes ]; then
+    [ "$*" = '-s -t 0 8' ]
+    /bin/mv "$FIXTURE/data/home" "$FIXTURE/data/reviewed-home"
+    /bin/mkdir -m 700 "$FIXTURE/data/home"
+    printf '%s\n' 'replacement marker' >"$FIXTURE/data/home/replacement"
+fi
+exec /usr/bin/lockf "$@"
 "#,
         );
         fixture.tool(
@@ -413,6 +448,21 @@ exec /bin/mv "$@"
             return 0;
         }
         fs::read_to_string(edits).unwrap().lines().count()
+    }
+
+    fn directory_edits(&self) -> String {
+        let edits = self.root.join("account/directory-edits");
+        if edits.exists() {
+            return fs::read_to_string(edits).unwrap();
+        }
+        String::new()
+    }
+
+    fn set_managed_directory(&self, directory: &str, owner: &str, ids: &str, mode: u32) -> PathBuf {
+        let path = self.root.join(directory);
+        fs::write(self.root.join("account").join(owner), format!("{ids}\n")).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+        path
     }
 }
 
@@ -1020,6 +1070,221 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
     assert!(repeated.status.success(), "{repeated:?}");
     assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes applied."));
     assert_eq!(fixture.ssh_edits(), 4);
+}
+
+#[test]
+fn worker_repairs_reviewed_directory_permissions_without_touching_contents() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    let initial = fixture.run(None);
+    assert!(initial.status.success(), "{initial:?}");
+    fs::remove_file(fixture.root.join("account/directory-edits")).unwrap();
+
+    // Model the affected installation with a populated, worker-owned home.
+    let home = fixture.set_managed_directory("data/home", "home-owner", "601 601", 0o755);
+    let state = fixture.set_managed_directory("data/state", "state-owner", "601 20", 0o750);
+    let enrollment =
+        fixture.set_managed_directory("install/enrollment", "enrollment-owner", "601 20", 0o750);
+    let directories = [&home, &state, &enrollment];
+    let mut markers = Vec::new();
+    for directory in directories {
+        let contents = directory.join("existing");
+        DirBuilder::new().mode(0o700).create(&contents).unwrap();
+        let marker = contents.join("marker");
+        fs::write(&marker, b"preserve the existing worker data\n").unwrap();
+        fs::set_permissions(&marker, Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::metadata(&marker).unwrap().ino();
+        markers.push((marker, inode));
+    }
+    let before_modes = [0o755, 0o750, 0o750];
+    let owner_files = ["home-owner", "state-owner", "enrollment-owner"];
+    let before_owners = ["601 601\n", "601 20\n", "601 20\n"];
+    let assert_review_only = || {
+        assert!(fixture.directory_edits().is_empty());
+        for ((directory, mode), (owner_file, owner)) in directories
+            .into_iter()
+            .zip(before_modes)
+            .zip(owner_files.into_iter().zip(before_owners))
+        {
+            assert_eq!(fs::metadata(directory).unwrap().mode() & 0o7777, mode);
+            assert_eq!(
+                fs::read_to_string(fixture.root.join("account").join(owner_file)).unwrap(),
+                owner
+            );
+        }
+    };
+
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    for line in [
+        format!("Repair worker home {} from UID 601, GID 601, mode 0755 to root:wheel (UID 0, GID 0), mode 0755", home.display()),
+        format!("Repair worker state {} from UID 601, GID 20, mode 0750 to voffworker:voffworker (UID 601, GID 601), mode 0700", state.display()),
+        format!("Repair worker enrollment {} from UID 601, GID 20, mode 0750 to voffworker:voffworker (UID 601, GID 601), mode 0700", enrollment.display()),
+    ] {
+        assert!(plan.contains(&line), "{plan}");
+    }
+    assert!(plan.contains("Preview only"), "{plan}");
+    assert_review_only();
+
+    let declined = run_in_terminal(&mut fixture.configured_command(), b"n\n");
+    assert!(declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
+    assert_review_only();
+
+    let repaired = fixture.run(None);
+    assert!(repaired.status.success(), "{repaired:?}");
+    let edits = fixture.directory_edits();
+    let mut actual_edits: Vec<_> = edits.lines().collect();
+    actual_edits.sort_unstable();
+    assert_eq!(
+        actual_edits,
+        [
+            "chmod 700 data/state",
+            "chmod 700 install/enrollment",
+            "chown 0:0 data/home",
+            "chown 601:601 data/state",
+            "chown 601:601 install/enrollment",
+        ]
+    );
+    for ((directory, mode), (owner_file, owner)) in directories
+        .into_iter()
+        .zip([0o755, 0o700, 0o700])
+        .zip(
+            owner_files
+                .into_iter()
+                .zip(["0 0\n", "601 601\n", "601 601\n"]),
+        )
+    {
+        assert_eq!(fs::metadata(directory).unwrap().mode() & 0o7777, mode);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("account").join(owner_file)).unwrap(),
+            owner
+        );
+    }
+
+    let repeated = fixture.run(None);
+    assert!(repeated.status.success(), "{repeated:?}");
+    let output = String::from_utf8_lossy(&repeated.stdout);
+    assert!(output.contains("No changes applied."), "{output}");
+    assert!(!output.contains("Repair worker"), "{output}");
+    assert_eq!(fixture.directory_edits(), edits);
+    for (marker, inode) in markers {
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            b"preserve the existing worker data\n"
+        );
+        let metadata = fs::metadata(&marker).unwrap();
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(
+            fs::metadata(marker.parent().unwrap()).unwrap().mode() & 0o7777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn worker_refuses_when_the_reviewed_home_is_replaced_before_lock_recheck() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    let initial = fixture.run(None);
+    assert!(initial.status.success(), "{initial:?}");
+    let home = fixture.set_managed_directory("data/home", "home-owner", "601 601", 0o700);
+    let reviewed = fixture.root.join("data/reviewed-home");
+    let original_inode = fs::metadata(&home).unwrap().ino();
+    fs::write(home.join("existing"), "original marker\n").unwrap();
+    let edits = fixture.directory_edits();
+
+    let raced = fixture.run(Some("FIXTURE_REPLACE_REVIEWED_HOME"));
+    assert!(!raced.status.success(), "{raced:?}");
+    assert!(
+        String::from_utf8_lossy(&raced.stderr)
+            .contains("managed worker directory metadata changed after preview"),
+        "{raced:?}"
+    );
+    assert_eq!(fixture.directory_edits(), edits);
+    assert_eq!(
+        fs::read_to_string(home.join("replacement")).unwrap(),
+        "replacement marker\n"
+    );
+    assert_eq!(
+        fs::read_to_string(reviewed.join("existing")).unwrap(),
+        "original marker\n"
+    );
+    assert_eq!(fs::metadata(&reviewed).unwrap().ino(), original_inode);
+    assert_ne!(fs::metadata(&home).unwrap().ino(), original_inode);
+    for directory in [home, reviewed] {
+        assert_eq!(fs::metadata(directory).unwrap().mode() & 0o7777, 0o700);
+    }
+}
+
+#[test]
+fn worker_refuses_unmanaged_owner_and_symbolic_links_at_repair_paths() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    fs::create_dir(fixture.root.join("data")).unwrap();
+    let home = fixture.root.join("data/home");
+    fs::create_dir(&home).unwrap();
+    fixture.set_managed_directory("data/home", "home-owner", "601 601", 0o700);
+    let unmanaged = fixture.run(None);
+    assert!(!unmanaged.status.success(), "{unmanaged:?}");
+    assert!(fixture.directory_edits().is_empty());
+    assert!(!fixture.root.join("account/user").exists());
+
+    fs::remove_dir(home).unwrap();
+    fs::remove_file(fixture.root.join("account/home-owner")).unwrap();
+    let initial = fixture.run(None);
+    assert!(initial.status.success(), "{initial:?}");
+    let edits = fixture.directory_edits();
+    for (index, (directory, owner_file, ids, mode)) in [
+        ("data/home", "home-owner", "0 0", 0o755),
+        ("data/state", "state-owner", "601 601", 0o700),
+        ("install/enrollment", "enrollment-owner", "601 601", 0o700),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = fixture.set_managed_directory(directory, owner_file, "602 20", mode);
+        let foreign = fixture.run(None);
+        assert!(!foreign.status.success(), "{foreign:?}");
+        assert!(
+            String::from_utf8_lossy(&foreign.stderr).contains(path.to_str().unwrap()),
+            "{foreign:?}"
+        );
+        assert_eq!(fixture.directory_edits(), edits);
+
+        fixture.set_managed_directory(directory, owner_file, ids, mode);
+        let linked = fixture.root.join(format!("linked-target-{index}"));
+        fs::rename(&path, &linked).unwrap();
+        fs::write(linked.join("marker"), "preserve the symlink target\n").unwrap();
+        symlink(&linked, &path).unwrap();
+        let rejected = fixture.run(None);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("symbolic link"),
+            "{rejected:?}"
+        );
+        assert_eq!(fixture.directory_edits(), edits);
+        assert_eq!(fs::read_link(&path).unwrap(), linked);
+        assert_eq!(
+            fs::read_to_string(linked.join("marker")).unwrap(),
+            "preserve the symlink target\n"
+        );
+        assert_eq!(fs::metadata(&linked).unwrap().mode() & 0o7777, mode);
+        fs::remove_file(&path).unwrap();
+        fs::rename(linked, path).unwrap();
+    }
 }
 
 #[test]
