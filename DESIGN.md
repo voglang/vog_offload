@@ -420,10 +420,14 @@ use the same checks and pass criteria.
 voff smoke
 voff smoke --host FGX
 voff smoke lifecycle --host FGX
+voff smoke isolation --host FGX
 ```
 
-The current suite contains the lifecycle check. Planned selections include
-isolation, configured providers as a group, and individual provider routes.
+The current suite includes lifecycle and standard-job workspace isolation.
+The latter checks a job’s own workspace and a known sibling input through
+the deployed launcher. Owner-home and control-directory checks are additional
+deployment acceptance criteria. Planned selections include configured providers
+as a group and individual provider routes.
 
 Include checks for transport and worker identity, a small real build,
 dispatch and reconnect with verified collection and cleanup, concurrent

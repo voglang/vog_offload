@@ -380,16 +380,17 @@ fn cli_refuses_unknown_route_before_smoke_dispatch() {
 }
 
 #[test]
-fn smoke_help_describes_both_forms_and_rejects_unimplemented_groups() {
+fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
     for args in [
         ["smoke", "--help"].as_slice(),
         &["smoke", "lifecycle", "--help"],
+        &["smoke", "isolation", "--help"],
     ] {
         let result = Command::new(binary()).args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let help = String::from_utf8_lossy(&result.stdout);
         for phrase in [
-            "Usage: voff smoke [lifecycle]",
+            "Usage: voff smoke [lifecycle|isolation]",
             "full suite",
             "--host NAME",
             "--config CLIENT.json",
@@ -406,7 +407,17 @@ fn smoke_help_describes_both_forms_and_rejects_unimplemented_groups() {
     assert!(!result.status.success(), "{result:?}");
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown smoke group providers"), "{error}");
-    assert!(error.contains("Usage: voff smoke [lifecycle]"), "{error}");
+    assert!(
+        error.contains("Usage: voff smoke [lifecycle|isolation]"),
+        "{error}"
+    );
+
+    let result = Command::new(binary())
+        .args(["smoke", "isolation", "--resume", "/unused-receipt"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("only available for lifecycle"));
 }
 
 #[test]
@@ -463,7 +474,21 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     };
 
     pair("sole");
-    let receipt = failed_attempt(&mut command(), "sole");
+    let full = command().output().unwrap();
+    let full_stdout = String::from_utf8_lossy(&full.stdout);
+    let full_stderr = String::from_utf8_lossy(&full.stderr);
+    assert!(!full.status.success(), "{full:?}");
+    assert!(full_stdout.contains("Lifecycle receipt: "), "{full_stdout}");
+    assert!(full_stdout.contains("Isolation receipt: "), "{full_stdout}");
+    assert!(
+        full_stderr.contains("Lifecycle smoke failed"),
+        "{full_stderr}"
+    );
+    assert!(
+        full_stderr.contains("Isolation smoke failed"),
+        "{full_stderr}"
+    );
+    let receipt = failed_attempt(command().arg("lifecycle"), "sole");
     assert_eq!(
         failed_attempt(
             command().args(["lifecycle", "--resume"]).arg(&receipt),
@@ -471,6 +496,11 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
         ),
         receipt,
     );
+    let resumed = command().arg("--resume").arg(&receipt).output().unwrap();
+    assert!(!resumed.status.success(), "{resumed:?}");
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(stdout.contains("Lifecycle receipt: "), "{stdout}");
+    assert!(!stdout.contains("Isolation receipt: "), "{stdout}");
 
     pair("backup");
     let error = command().output().unwrap();

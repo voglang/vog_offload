@@ -46,6 +46,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
+| Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
 With one paired worker, `voff status` and `voff smoke` find its
 configuration automatically. With several, select one with
@@ -146,9 +147,22 @@ to itself, run:
 voff smoke
 ```
 
-The suite currently contains one check, `lifecycle`. To run it by name,
-use `voff smoke lifecycle`. With multiple paired workers, select one with
-`voff smoke --host NAME`.
+The suite runs the lifecycle and isolation checks. Select one with
+`voff smoke lifecycle` or `voff smoke isolation`. With multiple paired
+workers, add `--host NAME`.
+
+The isolation check stages two disposable jobs. Each job reads its own
+marker, writes a declared output, and tries to read the other job’s
+marker. A pass requires a permission denial in both directions and
+verified outputs from both jobs. The worker applies its installed nono
+policy through the normal standard launcher. The check prints a receipt
+path for the job IDs, outcomes and diagnostics.
+
+On macOS, a local `sandbox initialization failed: Operation not permitted`
+can occur when the calling process is already sandboxed. To qualify a
+worker, run the check from a paired submitter through the worker endpoint.
+If the worker still runs an older controller, apply the provisioning plan
+on the worker first. Existing pairings continue to work.
 
 The lifecycle check prints a local receipt path before contacting the worker.
 After an interruption, restart it with the same configuration and add

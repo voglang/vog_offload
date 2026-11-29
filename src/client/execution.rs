@@ -1,6 +1,6 @@
 use super::{
     check_identity, private_dir, public_job, random_id, require_private, result, rpc,
-    snapshot::{authenticated_route, ssh_with_limit, validate_id},
+    snapshot::{authenticated_route, control_request, validate_id},
     Route,
 };
 use crate::snapshot::{
@@ -23,10 +23,11 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const CONTROL_LIMIT: usize = 8192;
-const VIEW_LIMIT: usize = 16 * 1024;
+pub(super) const VIEW_LIMIT: usize = 16 * 1024;
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64
@@ -35,9 +36,14 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn control(route: &Route, request: Value, limit: usize) -> Result<Value, String> {
+pub(super) fn control(
+    route: &Route,
+    request: Value,
+    limit: usize,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
     result(rpc(
-        &mut |route, body| ssh_with_limit(route, body, limit),
+        &mut |route, body| control_request(&mut command(route), body, limit),
         route,
         request,
     )?)
@@ -51,6 +57,19 @@ pub(crate) fn execute(
     outputs: &[&str],
     argv: &[String],
 ) -> Result<(), String> {
+    let request = exec_request(id, mode, outputs, argv)?;
+    let (route, submitter) = authenticated_route(config, host)?;
+    let view = execute_on(&route, &submitter, &request, &mut super::ssh_command)?;
+    println!("{view}");
+    Ok(())
+}
+
+pub(super) fn exec_request(
+    id: &str,
+    mode: &str,
+    outputs: &[&str],
+    argv: &[String],
+) -> Result<Value, String> {
     validate_id(id)?;
     if !matches!(mode, "standard" | "llm") {
         return Err("--mode must be standard or llm".into());
@@ -71,15 +90,22 @@ pub(crate) fn execute(
             .map(|path| (*path).to_owned())
             .collect::<Vec<_>>(),
     )?;
-    let (route, submitter) = authenticated_route(config, host)?;
-    let value = control(&route, request.clone(), VIEW_LIMIT).map_err(|error| {
+    Ok(request)
+}
+
+pub(super) fn execute_on(
+    route: &Route,
+    submitter: &str,
+    request: &Value,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
+    let id = request["id"].as_str().expect("validated request ID");
+    let value = control(route, request.clone(), VIEW_LIMIT, command).map_err(|error| {
         format!(
             "{error}. Check voff status {id} on the selected worker before changing the request"
         )
     })?;
-    let view = execution_view(&value, &route, &submitter, &request)?;
-    println!("{view}");
-    Ok(())
+    execution_view(&value, route, submitter, request)
 }
 
 fn execution_view(
@@ -120,12 +146,25 @@ pub(crate) fn clean(
         );
     }
     let (route, submitter) = authenticated_route(config, host)?;
+    let view = clean_on(&route, &submitter, id, hash, &mut super::ssh_command)?;
+    println!("{view}");
+    Ok(())
+}
+
+pub(super) fn clean_on(
+    route: &Route,
+    submitter: &str,
+    id: &str,
+    hash: &str,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
     let value = control(
-        &route,
+        route,
         json!({"v":1,"op":"clean-snapshot","id":id,"manifest_sha256":hash}),
         VIEW_LIMIT,
+        command,
     )?;
-    let view = public_job(&value, &route, &submitter, Some(id))?;
+    let view = public_job(&value, route, submitter, Some(id))?;
     if view["kind"] != "snapshot"
         || view["state"] != "cleaned"
         || view["output_manifest_sha256"] != hash
@@ -133,8 +172,7 @@ pub(crate) fn clean(
     {
         return Err("worker acknowledgment does not match the requested cleanup".into());
     }
-    println!("{view}");
-    Ok(())
+    Ok(view)
 }
 
 fn output_manifest(
@@ -238,13 +276,13 @@ fn protected_parent(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-struct Destination {
+pub(super) struct Destination {
     path: PathBuf,
     parent: File,
 }
 
 impl Destination {
-    fn open(path: &Path) -> Result<Self, String> {
+    pub(super) fn open(path: &Path) -> Result<Self, String> {
         let name = path
             .file_name()
             .ok_or("--dest requires a new destination directory name")?;
@@ -491,25 +529,45 @@ pub(crate) fn collect(
     validate_id(id)?;
     let destination = Destination::open(destination)?;
     let (route, submitter) = authenticated_route(config, host)?;
-    let value = control(
+    let view = collect_on(
         &route,
+        &submitter,
+        id,
+        &destination,
+        &mut super::ssh_command,
+    )?;
+    println!("{view}");
+    Ok(())
+}
+
+pub(super) fn collect_on(
+    route: &Route,
+    submitter: &str,
+    id: &str,
+    destination: &Destination,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
+    let value = control(
+        route,
         json!({"v":1,"op":"collect-snapshot","id":id}),
         MAX_MANIFEST_BYTES + VIEW_LIMIT,
+        command,
     )?;
-    let (manifest, hash) = output_manifest(&value, &route, &submitter, id)?;
-    verify_or_create(&destination, &manifest, |entry, offset, length| {
+    let (manifest, hash) = output_manifest(&value, route, submitter, id)?;
+    verify_or_create(destination, &manifest, |entry, offset, length| {
         let request = json!({"v":1,"op":"read-output","id":id,"path":entry.path,"offset":offset,"limit":MAX_OUTPUT_CHUNK});
-        let value = control(&route, request.clone(), MAX_OUTPUT_CHUNK * 2 + VIEW_LIMIT)?;
-        output_chunk(&value, &route, &submitter, &hash, &request, length)
+        let value = control(
+            route,
+            request.clone(),
+            MAX_OUTPUT_CHUNK * 2 + VIEW_LIMIT,
+            command,
+        )?;
+        output_chunk(&value, route, submitter, &hash, &request, length)
     })?;
-    println!(
-        "{}",
-        json!({
-            "id":id, "worker":route.worker, "account":route.account, "submitter":submitter,
-            "manifest_sha256":hash, "files":manifest.files, "destination":destination.path,
-        })
-    );
-    Ok(())
+    Ok(json!({
+        "id":id, "worker":route.worker, "account":route.account, "submitter":submitter,
+        "manifest_sha256":hash, "files":manifest.files, "destination":destination.path,
+    }))
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(super) mod execution;
+mod isolation;
 pub(super) mod logs;
 pub(super) mod snapshot;
 
@@ -46,7 +47,7 @@ const FIXTURES: [Fixture; 2] = [
     },
 ];
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route {
     ssh_alias: String,
@@ -64,6 +65,7 @@ struct Config {
     hosts: BTreeMap<String, Route>,
 }
 
+#[derive(Clone)]
 struct Configured {
     host: String,
     state_dir: PathBuf,
@@ -326,7 +328,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     result.map_err(|e| io_error(&path.display().to_string(), e))
 }
 
-fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
+fn save(path: &Path, receipt: &impl Serialize) -> Result<(), String> {
     let mut bytes = serde_json::to_vec_pretty(receipt).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     atomic_write(path, &bytes)
@@ -641,9 +643,13 @@ fn quote_argument(value: &str) -> String {
 
 fn log_retry(receipt: &Receipt, index: usize, config: Option<&Path>) -> String {
     let id = &receipt.jobs[index].id;
-    let mut command = format!("voff logs {id}");
-    if !receipt.host.is_empty() {
-        command.push_str(&format!(" --host {}", quote_argument(&receipt.host)));
+    job_command("logs", id, &receipt.host, config)
+}
+
+fn job_command(operation: &str, id: &str, host: &str, config: Option<&Path>) -> String {
+    let mut command = format!("voff {operation} {id}");
+    if !host.is_empty() {
+        command.push_str(&format!(" --host {}", quote_argument(host)));
     }
     if let Some(config) = config {
         let absolute = std::path::absolute(config).ok();
@@ -1149,8 +1155,39 @@ pub fn smoke(
     config: Option<&Path>,
     host: Option<&str>,
     resume: Option<&Path>,
+    group: Option<&str>,
 ) -> Result<(), String> {
     let (_, settings) = resolve_config(config, host)?;
+    match group {
+        Some("isolation") => isolation::smoke(settings, config),
+        Some("lifecycle") => smoke_lifecycle(settings, config, resume),
+        None if resume.is_some() => smoke_lifecycle(settings, config, resume),
+        None => {
+            let lifecycle = smoke_lifecycle(settings.clone(), config, None);
+            let isolation = isolation::smoke(settings, config);
+            let errors: Vec<_> = [("Lifecycle", lifecycle), ("Isolation", isolation)]
+                .into_iter()
+                .filter_map(|(check, result)| {
+                    result
+                        .err()
+                        .map(|error| format!("{check} smoke failed. {error}"))
+                })
+                .collect();
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("\n"))
+            }
+        }
+        _ => unreachable!("validated smoke group"),
+    }
+}
+
+fn smoke_lifecycle(
+    settings: Configured,
+    config: Option<&Path>,
+    resume: Option<&Path>,
+) -> Result<(), String> {
     let host = settings.host.clone();
     let (path, artifacts) = smoke_with(settings, config, resume, resume.is_none(), ssh)?;
     if resume.is_none() {

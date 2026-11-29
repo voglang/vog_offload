@@ -28,7 +28,7 @@ On the submitter
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--output RELPATH]... -- PROGRAM [ARG...]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
-  voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+  voff smoke [lifecycle|isolation] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
@@ -56,16 +56,17 @@ Internal worker endpoint
   Invoke from an administrator-configured restricted SSH entry point.";
 
 const SMOKE_USAGE: &str = "\
-Usage: voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+Usage: voff smoke [lifecycle|isolation] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
-Omit the group to run the full suite. The current suite contains lifecycle,
-which runs two synthetic builds and checks reconnect, collection and cleanup.
+Omit the group to run the full suite. Lifecycle runs two synthetic builds
+and checks reconnect, collection and cleanup. Isolation runs two synthetic
+standard jobs that verify access to their own inputs and denial of sibling reads.
 
 With one paired worker, smoke uses it by default. Select a worker with
 --host NAME or use --config CLIENT.json for an external client configuration.
 If that file contains multiple workers, use --host NAME to select one.
 To continue an interrupted lifecycle smoke, pass --resume RECEIPT and use
-the same worker and configuration.";
+the same worker and configuration. A resume runs only lifecycle.";
 
 const LOGS_USAGE: &str = "\
 Usage: voff logs JOB_ID [--host NAME] [--config CLIENT.json]
@@ -436,14 +437,18 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         }
         [cmd, args @ ..] if cmd == "smoke" => {
             let (group, opts) = leading_positional(args);
-            if let Some(group) = group.filter(|group| *group != "lifecycle") {
+            if let Some(group) = group.filter(|group| !matches!(*group, "lifecycle" | "isolation"))
+            {
                 return Err(format!("unknown smoke group {group}\n{SMOKE_USAGE}"));
             }
             if matches!(opts, [flag] if is_help(flag)) {
                 println!("{SMOKE_USAGE}");
             } else {
                 let args = options(opts, true)?;
-                return client::smoke(args.config, args.host, args.resume);
+                if group == Some("isolation") && args.resume.is_some() {
+                    return Err("--resume is only available for lifecycle smoke".into());
+                }
+                return client::smoke(args.config, args.host, args.resume, group);
             }
         }
         [cmd, arg] if (cmd == "jobs" || cmd == "status") && is_help(arg) => {

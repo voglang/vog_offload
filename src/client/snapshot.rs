@@ -40,17 +40,24 @@ pub(super) fn authenticated_route(
     host: Option<&str>,
 ) -> Result<(Route, String), String> {
     let (_, Configured { route, .. }) = resolve_config(config, host)?;
+    let submitter = authenticated_submitter(&route, &mut ssh_command)?;
+    Ok((route, submitter))
+}
+
+pub(super) fn authenticated_submitter(
+    route: &Route,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<String, String> {
     let identity = result(rpc(
-        &mut |route, request| ssh_with_limit(route, request, REPLY_LIMIT),
-        &route,
+        &mut |route, request| control_request(&mut command(route), request, REPLY_LIMIT),
+        route,
         json!({"v":1, "op":"check"}),
     )?)?;
-    check_identity(&identity, &route, None)?;
-    let submitter = identity["submitter"]
+    check_identity(&identity, route, None)?;
+    identity["submitter"]
         .as_str()
-        .ok_or("missing authenticated submitter")?
-        .to_owned();
-    Ok((route, submitter))
+        .map(str::to_owned)
+        .ok_or_else(|| "missing authenticated submitter".into())
 }
 
 struct Input {
@@ -152,13 +159,13 @@ fn exchange_with_limit(
     response.map_err(|error| format!("invalid SSH worker reply: {error}"))
 }
 
-pub(super) fn ssh_with_limit(
-    route: &Route,
+pub(super) fn control_request(
+    command: &mut Command,
     request: &Value,
     reply_limit: usize,
 ) -> Result<Value, String> {
     exchange_with_limit(
-        &mut ssh_command(route),
+        command,
         |input| writeln!(input, "{request}").map_err(|error| format!("send SSH request: {error}")),
         reply_limit,
     )
@@ -217,6 +224,22 @@ pub(crate) fn stage(
     root: &Path,
     request: StageRequest<'_>,
 ) -> Result<(), String> {
+    validate_stage(&request)?;
+    let (manifest, manifest_bytes) = prepare(root)?;
+    let (route, submitter) = authenticated_route(config, host)?;
+    let view = stage_prepared(
+        &route,
+        &submitter,
+        root,
+        &request,
+        (manifest, manifest_bytes),
+        &mut ssh_command,
+    )?;
+    println!("{view}");
+    Ok(())
+}
+
+fn validate_stage(request: &StageRequest<'_>) -> Result<(), String> {
     validate_id(request.id)?;
     for (flag, text, limit) in [
         ("--topic", request.topic, 120),
@@ -229,34 +252,52 @@ pub(crate) fn stage(
             ));
         }
     }
-    let (manifest, manifest_bytes) = prepare(root)?;
+    Ok(())
+}
+
+pub(super) fn stage_on(
+    route: &Route,
+    submitter: &str,
+    root: &Path,
+    request: &StageRequest<'_>,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
+    validate_stage(request)?;
+    stage_prepared(route, submitter, root, request, prepare(root)?, command)
+}
+
+fn stage_prepared(
+    route: &Route,
+    submitter: &str,
+    root: &Path,
+    request: &StageRequest<'_>,
+    (manifest, manifest_bytes): (Manifest, Vec<u8>),
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
     let hash = digest(&manifest_bytes)?;
     let total = manifest.files.iter().map(|entry| entry.size).sum();
-    let (route, submitter) = authenticated_route(config, host)?;
-    let header = stage_header(&request, manifest_bytes.len(), &hash);
+    let header = stage_header(request, manifest_bytes.len(), &hash);
     let mut transport = |route: &Route, header: &Value| {
         upload(
-            &mut ssh_command(route),
+            &mut command(route),
             header,
             root,
             &manifest,
             &manifest_bytes,
         )
     };
-    let response = rpc(&mut transport, &route, header).map_err(|error| {
+    let response = rpc(&mut transport, route, header).map_err(|error| {
         format!("{error}. Check voff status {} on the selected worker or retry with the same ID and unchanged snapshot", request.id)
     })?;
-    let view = staged_view(
+    staged_view(
         &result(response)?,
-        &route,
-        &submitter,
-        &request,
+        route,
+        submitter,
+        request,
         &hash,
         manifest.files.len(),
         total,
-    )?;
-    println!("{view}");
-    Ok(())
+    )
 }
 
 fn discarded_view(
