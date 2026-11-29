@@ -549,13 +549,20 @@ fn launch_request(job: &Job) -> Value {
 }
 
 fn check_exit(value: &Value) -> Result<(), String> {
-    if value["exit_code"].as_i64() != Some(0) {
-        return Err(format!("synthetic build exit: {}", value["exit_code"]));
-    }
-    if value["invocations"].as_u64() != Some(1) {
-        return Err("synthetic build did not run exactly once".into());
-    }
-    Ok(())
+    let outcome = match value["exit_code"].as_i64() {
+        Some(0) if value["invocations"].as_u64() == Some(1) => return Ok(()),
+        Some(0) => return Err("synthetic build did not run exactly once".into()),
+        Some(code) => format!("exited with code {code}"),
+        None => match value["signal"].as_u64().filter(|signal| *signal > 0) {
+            Some(signal) => format!("was terminated by signal {signal}"),
+            None => "has no recorded exit code or termination signal".into(),
+        },
+    };
+    let job = value["id"].as_str().unwrap_or("unknown");
+    let worker = value["worker"].as_str().unwrap_or("unknown");
+    Err(format!(
+        "synthetic build job {job} on worker {worker:?} {outcome}. Run sudo voff worker status on that worker to find the job logs."
+    ))
 }
 
 fn status(
@@ -1254,6 +1261,35 @@ mod tests {
         env,
         os::unix::fs::{symlink, PermissionsExt},
     };
+
+    #[test]
+    fn smoke_exit_failure_identifies_the_job_worker_and_recorded_outcome() {
+        let job = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for (code, signal, outcome) in [
+            (json!(75), Value::Null, "exited with code 75"),
+            (Value::Null, json!(6), "was terminated by signal 6"),
+            (
+                Value::Null,
+                Value::Null,
+                "has no recorded exit code or termination signal",
+            ),
+        ] {
+            let value =
+                json!({"id": job, "worker": "fixture-worker", "exit_code": code, "signal": signal});
+            let error = check_exit(&value).unwrap_err();
+            assert!(error.contains(job), "{error}");
+            assert!(error.contains("fixture-worker"), "{error}");
+            assert!(error.contains(outcome), "{error}");
+            assert!(error.contains("sudo voff worker status"), "{error}");
+        }
+    }
+
+    #[test]
+    fn smoke_exit_success_still_requires_one_invocation() {
+        assert!(check_exit(&json!({"exit_code": 0, "invocations": 1})).is_ok());
+        let error = check_exit(&json!({"exit_code": 0, "invocations": 2})).unwrap_err();
+        assert_eq!(error, "synthetic build did not run exactly once");
+    }
 
     struct Temp(PathBuf);
 
