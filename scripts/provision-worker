@@ -686,7 +686,8 @@ controller_status() {
             if "$installed_binary" __enrollment-serve --check-host-key >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-logs >/dev/null 2>&1 &&
                 "$installed_binary" __check-snapshot-stage >/dev/null 2>&1 &&
-                "$installed_binary" __check-standard-exec >/dev/null 2>&1; then
+                "$installed_binary" __check-standard-exec >/dev/null 2>&1 &&
+                "$installed_binary" __check-event-watch >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -835,7 +836,7 @@ fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s for sandboxed standard command execution\n' "$installed_binary"
+    printf '  Replace the installed controller at %s for resumable job events\n' "$installed_binary"
 fi
 if [ "$enrollment_loaded" = no ]; then
     printf '  Start the enrollment listener at %s\n' "$enrollment_service"
@@ -931,6 +932,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support verified snapshot staging'
     "$stage/vog-offload" __check-standard-exec >/dev/null 2>&1 ||
         fail 'the supplied controller does not support standard command execution'
+    "$stage/vog-offload" __check-event-watch >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support resumable job events'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
@@ -1163,4 +1166,4 @@ fi
 printf '%s\n' 'Approve pending access requests on this worker with sudo voff worker authorize submitter.'
 printf '%s\n' 'On each authorized submitter, run voff submitter pair worker with the worker address. Tailnet pairing can discover this worker’s SSH host public key. Use --host-key FILE with an independently verified key if discovery is unavailable.'
 printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
-printf 'Run voff smoke --host %q from the paired submitter to check lifecycle and workspace isolation.\n' "$worker"
+printf 'Run voff smoke --host %q from the paired submitter to check lifecycle, workspace isolation and event catch-up.\n' "$worker"

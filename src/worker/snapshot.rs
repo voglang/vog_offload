@@ -1,7 +1,7 @@
 use super::{
     controlled_file, display, err, field, hex, job_id, lease_is_live, millis, owned_receipt,
-    private_dir, publish, publish_json, registry, remove_workspace, result, stage_lock, sync_dir,
-    Config, REQUEST_LIMIT, STAGE_LOCK,
+    private_dir, publish_json, registry, remove_workspace, result, stage_lock, sync_dir, Config,
+    REQUEST_LIMIT, STAGE_LOCK,
 };
 use crate::snapshot::{validate_manifest, Manifest, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
@@ -456,7 +456,7 @@ fn receive_reserved(
             return Err(error);
         }
     };
-    let _registry = registry(config)?;
+    let registry = registry(config)?;
     if exists(&workspace)? || exists(&control.join("receipt.json"))? {
         return Err("conflict: snapshot workspace appeared before publication".into());
     }
@@ -471,7 +471,7 @@ fn receive_reserved(
     receipt["staged_ms"] = json!(millis());
     receipt["file_count"] = json!(manifest.files.len());
     receipt["snapshot_bytes"] = json!(bytes);
-    publish(control, &receipt)?;
+    registry.publish(&reservation.binding.id, &receipt)?;
     Ok(result(&receipt))
 }
 
@@ -496,15 +496,15 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
         write_reservation(&control, &reservation)?;
     }
     if receipt["state"] == "staged" {
-        let _registry = registry(config)?;
+        let registry = registry(config)?;
         receipt["state"] = json!("cleaning");
-        publish(&control, &receipt)?;
+        registry.publish(id, &receipt)?;
     }
     remove_promoted_workspace(&config.workspace(id), &reservation)?;
     remove_workspace(&control.join(INCOMING))?;
-    let _registry = registry(config)?;
+    let registry = registry(config)?;
     receipt["state"] = json!("cleaned");
     receipt["cleaned_ms"] = json!(reservation.discard_ms);
-    publish(&control, &receipt)?;
+    registry.publish(id, &receipt)?;
     Ok(result(&receipt))
 }

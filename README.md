@@ -43,9 +43,11 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff collect JOB_ID --dest DIRECTORY` | Save and verify the declared output files. |
 | Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
 | Submitter | `voff discard JOB_ID` | Remove a staged snapshot and retain its receipt. |
+| Submitter | `voff watch [--after CURSOR]` | Read one page of job events for the paired submitter. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
+| Submitter | `voff smoke watch` | Verify that a saved cursor recovers a failed job on reconnect. |
 | Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
 With one paired worker, `voff status` and `voff smoke` find its
@@ -107,6 +109,36 @@ and withdraw it with `sudo voff worker revoke submitter --name NAME --mode llm`.
 Model jobs also require a credential broker. This release implements
 the grant and rejects LLM dispatch while broker execution is unavailable.
 
+## Catch up after a disconnect
+
+Run `voff watch --host FGX` to read up to 64 retained events for your
+submitter on that worker. The command returns JSON and exits, including
+when the page is empty. Pass the returned cursor to read the next page.
+
+```sh
+voff watch --host FGX --after "$cursor"
+```
+
+Each event has an opaque `event_id`, a `job_id`, a `kind`, the job
+`state`, the worker’s `observed_ms` timestamp, and nullable `exit_code`
+and `signal`, along with available job attribution (topic, reason and
+requester). A job that exits nonzero is still `completed`. An
+`uncertain` outcome means the worker could not establish how it ended.
+
+Save the event IDs and the next cursor durably with your handling of
+the events. If the connection or consumer fails before that save, retry
+the last saved cursor and deduplicate by event ID. Each event ID can
+also serve as a cursor when checkpointing one event at a time. Drain
+pages while `has_more` is true, then poll later with `next_cursor`.
+Use a separate cursor for each worker and submitter.
+
+After upgrading a worker, a `baseline` event records the known state of
+each existing job when first encountered. A job still running under the
+old controller gets its baseline after the old controller finishes or
+loses its lease. Historical transitions that predate recording cannot
+be reconstructed. A snapshot upload that stops before it publishes a job
+receipt can be inspected using `voff status JOB_ID`.
+
 ## Inspect the local worker
 
 Run `sudo voff worker status` on the execution host, including a Mac that
@@ -147,9 +179,13 @@ to itself, run:
 voff smoke
 ```
 
-The suite runs the lifecycle and isolation checks. Select one with
-`voff smoke lifecycle` or `voff smoke isolation`. With multiple paired
-workers, add `--host NAME`.
+The suite runs the lifecycle, isolation and watch checks. Select one with
+`voff smoke lifecycle`, `voff smoke isolation`, or `voff smoke watch`.
+With multiple paired workers, add `--host NAME`.
+
+The watch check saves a cursor and runs a synthetic job that exits
+with a known nonzero code. It reads the missed outcome from that cursor
+and checks that retrying yields the same event ID.
 
 The isolation check stages two disposable jobs. Each job reads its own
 marker, writes a declared output, and tries to read the other job’s

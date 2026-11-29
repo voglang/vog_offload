@@ -16,6 +16,8 @@ pub(super) mod execution;
 mod isolation;
 pub(super) mod logs;
 pub(super) mod snapshot;
+pub(super) mod watch;
+mod watch_smoke;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
@@ -1160,19 +1162,25 @@ pub fn smoke(
     let (_, settings) = resolve_config(config, host)?;
     match group {
         Some("isolation") => isolation::smoke(settings, config),
+        Some("watch") => watch_smoke::smoke(settings, config),
         Some("lifecycle") => smoke_lifecycle(settings, config, resume),
         None if resume.is_some() => smoke_lifecycle(settings, config, resume),
         None => {
             let lifecycle = smoke_lifecycle(settings.clone(), config, None);
-            let isolation = isolation::smoke(settings, config);
-            let errors: Vec<_> = [("Lifecycle", lifecycle), ("Isolation", isolation)]
-                .into_iter()
-                .filter_map(|(check, result)| {
-                    result
-                        .err()
-                        .map(|error| format!("{check} smoke failed. {error}"))
-                })
-                .collect();
+            let isolation = isolation::smoke(settings.clone(), config);
+            let watch = watch_smoke::smoke(settings, config);
+            let errors: Vec<_> = [
+                ("Lifecycle", lifecycle),
+                ("Isolation", isolation),
+                ("Watch", watch),
+            ]
+            .into_iter()
+            .filter_map(|(check, result)| {
+                result
+                    .err()
+                    .map(|error| format!("{check} smoke failed. {error}"))
+            })
+            .collect();
             if errors.is_empty() {
                 Ok(())
             } else {

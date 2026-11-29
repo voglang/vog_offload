@@ -154,7 +154,9 @@ fn exchange_with_limit(
         ));
     }
     if stdout.len() > reply_limit {
-        return Err("SSH worker reply exceeds the snapshot acknowledgment limit".into());
+        return Err(format!(
+            "SSH worker reply exceeds the {reply_limit}-byte limit"
+        ));
     }
     response.map_err(|error| format!("invalid SSH worker reply: {error}"))
 }
@@ -394,7 +396,10 @@ mod tests {
         let mut oversized = Command::new("/bin/sh");
         oversized.args(["-c", "cat >/dev/null; head -c 262144 /dev/zero"]);
         let error = exchange(piped(&mut oversized), |_| Ok(())).unwrap_err();
-        assert!(error.contains("acknowledgment limit"), "{error}");
+        assert!(
+            error.contains(&format!("{REPLY_LIMIT}-byte limit")),
+            "{error}"
+        );
 
         let mut failed_source = Command::new("/bin/cat");
         let error = exchange(piped(&mut failed_source), |input| {

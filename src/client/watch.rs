@@ -1,0 +1,304 @@
+use super::{
+    check_identity, resolve_config, result, rpc, snapshot, ssh_command, valid_id, Configured, Route,
+};
+use crate::watch::MAX_EVENTS_PER_PAGE;
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+    path::Path,
+    process::Command,
+};
+
+const MAX_CURSOR_BYTES: usize = 256;
+const REPLY_LIMIT: usize = 128 * 1024;
+
+fn valid_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= MAX_CURSOR_BYTES
+        && cursor.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
+    let job_id = event["job_id"]
+        .as_str()
+        .filter(|id| valid_id(id))
+        .ok_or("invalid job ID in worker watch event")?;
+    let state = event["state"]
+        .as_str()
+        .filter(|state| {
+            matches!(
+                *state,
+                "staged" | "running" | "completed" | "uncertain" | "cleaning" | "cleaned"
+            )
+        })
+        .ok_or("invalid state in worker watch event")?;
+    let kind = event["kind"]
+        .as_str()
+        .filter(|kind| {
+            *kind == state || *kind == "baseline" || (*kind == "collected" && state == "completed")
+        })
+        .ok_or("invalid kind in worker watch event")?;
+    let observed_ms = event["observed_ms"]
+        .as_u64()
+        .ok_or("invalid observation time in worker watch event")?;
+    let exit_code = match event.get("exit_code") {
+        Some(Value::Null) => None,
+        Some(code) => Some(
+            code.as_u64()
+                .and_then(|code| u8::try_from(code).ok())
+                .ok_or("invalid exit code in worker watch event")?,
+        ),
+        None => return Err("missing exit code in worker watch event".into()),
+    };
+    let signal = match event.get("signal") {
+        Some(Value::Null) => None,
+        Some(signal) => Some(
+            signal
+                .as_i64()
+                .and_then(|signal| i32::try_from(signal).ok())
+                .filter(|signal| *signal > 0)
+                .ok_or("invalid signal in worker watch event")?,
+        ),
+        None => return Err("missing signal in worker watch event".into()),
+    };
+    if exit_code.is_some() && signal.is_some() {
+        return Err("worker watch event cannot have both an exit code and a signal".into());
+    }
+    let mut view = json!({
+        "event_id": event_id, "job_id": job_id, "kind": kind, "state": state,
+        "observed_ms": observed_ms, "exit_code": exit_code, "signal": signal,
+    });
+    if let Some(collected) = event.get("collected") {
+        view["collected"] = json!(collected
+            .as_bool()
+            .ok_or("invalid collection in worker watch event")?);
+    }
+    for (field, limit) in [("topic", 120), ("reason", 480), ("requested_by", 120)] {
+        if let Some(value) = event.get(field) {
+            let valid = value.is_null()
+                || value.as_str().is_some_and(|text| {
+                    text.len() <= limit
+                        && !text.trim().is_empty()
+                        && !text.chars().any(char::is_control)
+                });
+            if !valid {
+                return Err(format!("invalid {field} in worker watch event"));
+            }
+            view[field] = value.clone();
+        }
+    }
+    Ok(view)
+}
+
+fn page_view(value: &Value, after: Option<&str>) -> Result<Value, String> {
+    let events = value["events"]
+        .as_array()
+        .filter(|events| events.len() <= MAX_EVENTS_PER_PAGE)
+        .ok_or("invalid event list or page size in worker watch reply")?;
+    let next_cursor = value["next_cursor"]
+        .as_str()
+        .filter(|cursor| valid_cursor(cursor))
+        .ok_or("invalid next cursor in worker watch reply")?;
+    let has_more = value["has_more"]
+        .as_bool()
+        .ok_or("invalid has_more in worker watch reply")?;
+    if let Some(last) = events.last() {
+        if last["event_id"].as_str() != Some(next_cursor) {
+            return Err("worker watch cursor does not match the last event".into());
+        }
+    } else if has_more || after.is_some_and(|after| after != next_cursor) {
+        return Err("worker watch cursor or has_more is inconsistent with an empty page".into());
+    }
+
+    let mut views = Vec::with_capacity(events.len());
+    let mut seen = HashSet::with_capacity(events.len());
+    for event in events {
+        let event_id = event["event_id"]
+            .as_str()
+            .filter(|id| valid_cursor(id))
+            .ok_or("invalid event ID in worker watch reply")?;
+        if Some(event_id) == after || !seen.insert(event_id) {
+            return Err("repeated event ID in worker watch reply".into());
+        }
+        views.push(event_view(event, event_id)?);
+    }
+    Ok(json!({
+        "worker": value["worker"], "account": value["account"], "submitter": value["submitter"],
+        "events": views, "next_cursor": next_cursor, "has_more": has_more,
+    }))
+}
+
+fn fetch(
+    transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
+    route: &Route,
+    submitter: &str,
+    after: Option<&str>,
+) -> Result<Value, String> {
+    let mut request = json!({"v": 1, "op": "watch"});
+    if let Some(after) = after {
+        request["after"] = json!(after);
+    }
+    let response = rpc(transport, route, request)?;
+    let legacy_worker = response["ok"] == false
+        && matches!(
+            response["error"].as_str(),
+            Some("missing or invalid id" | "unsupported operation")
+        );
+    let value = result(response).map_err(|error| {
+        if legacy_worker {
+            return format!(
+                "{error}\nInstall the current voff release on the worker and run sudo voff worker provision there."
+            );
+        }
+        error
+    })?;
+    check_identity(&value, route, Some(submitter))?;
+    page_view(&value, after)
+}
+
+pub(super) fn page_on(
+    route: &Route,
+    submitter: &str,
+    after: Option<&str>,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
+    fetch(
+        &mut |route, request| snapshot::control_request(&mut command(route), request, REPLY_LIMIT),
+        route,
+        submitter,
+        after,
+    )
+}
+
+pub(crate) fn show(
+    config: Option<&Path>,
+    host: Option<&str>,
+    after: Option<&str>,
+) -> Result<(), String> {
+    if after.is_some_and(|after| !valid_cursor(after)) {
+        return Err("invalid --after cursor. Use next_cursor from a watch page.".into());
+    }
+    let (_, Configured { route, .. }) = resolve_config(config, host)?;
+    let mut command = ssh_command;
+    let submitter = snapshot::authenticated_submitter(&route, &mut command)?;
+    let page = page_on(&route, &submitter, after, &mut command)?;
+    writeln!(io::stdout().lock(), "{page}").map_err(|error| format!("write watch page: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const JOB_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn route() -> Route {
+        Route {
+            ssh_alias: "fixture-alias".into(),
+            ssh_config: None,
+            worker: "fixture-worker".into(),
+            account: "voffworker".into(),
+        }
+    }
+
+    fn response() -> Value {
+        json!({"v": 1, "ok": true, "result": {
+            "worker": "fixture-worker", "account": "voffworker", "submitter": "fixture",
+            "events": [{
+                "event_id": "a-new-event", "job_id": JOB_ID, "kind": "completed", "state": "completed",
+                "observed_ms": 123, "exit_code": 7, "signal": null, "collected": false,
+            }],
+            "next_cursor": "a-new-event", "has_more": false,
+        }})
+    }
+
+    #[test]
+    fn fetch_passes_the_opaque_cursor_once_and_validates_identity() {
+        let route = route();
+        let response = response();
+        let mut transport = |selected: &Route, request: &Value| {
+            assert_eq!(selected, &route);
+            assert_eq!(
+                request,
+                &json!({"v": 1, "op": "watch", "after": "start-token"})
+            );
+            Ok(response.clone())
+        };
+        assert_eq!(
+            fetch(&mut transport, &route, "fixture", Some("start-token")).unwrap(),
+            response["result"]
+        );
+        for field in ["worker", "account", "submitter"] {
+            let mut bad = response.clone();
+            bad["result"][field] = json!("different");
+            assert!(fetch(&mut |_, _| Ok(bad.clone()), &route, "fixture", None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_fields_overflow_and_inconsistent_cursors() {
+        let reply = response();
+        let page = &reply["result"];
+        for (field, wrong) in [
+            ("event_id", json!("a\nb")),
+            ("job_id", json!("malformed")),
+            ("state", json!("unknown")),
+            ("kind", json!("running")),
+            ("observed_ms", json!(-1)),
+            ("exit_code", json!(256)),
+            ("signal", json!(9)),
+            ("collected", json!("false")),
+        ] {
+            let mut bad = page.clone();
+            bad["events"][0][field] = wrong;
+            assert!(page_view(&bad, None).is_err(), "{field}");
+        }
+        for (field, wrong) in [
+            ("next_cursor", json!("other")),
+            ("next_cursor", json!("X".repeat(MAX_CURSOR_BYTES + 1))),
+            ("has_more", json!(null)),
+            (
+                "events",
+                json!(vec![page["events"][0].clone(); MAX_EVENTS_PER_PAGE + 1]),
+            ),
+            ("events", json!(vec![page["events"][0].clone(); 2])),
+        ] {
+            let mut bad = page.clone();
+            bad[field] = wrong;
+            assert!(page_view(&bad, None).is_err(), "{field}");
+        }
+        assert!(page_view(page, Some("a-new-event")).is_err());
+    }
+
+    #[test]
+    fn an_empty_page_keeps_its_cursor_and_cannot_promise_more_events() {
+        let mut response = response();
+        let page = &mut response["result"];
+        page["events"] = json!([]);
+        assert!(page_view(page, None).is_ok());
+        assert!(page_view(page, Some("a-new-event")).is_ok());
+        assert!(page_view(page, Some("start-token")).is_err());
+        page["has_more"] = json!(true);
+        assert!(page_view(page, None).is_err());
+    }
+
+    #[test]
+    fn suggests_upgrading_a_worker_that_does_not_support_watch() {
+        for (reason, should_suggest_upgrade) in [
+            ("missing or invalid id", true),
+            ("unsupported operation", true),
+            ("invalid watch cursor for this worker and submitter", false),
+        ] {
+            let mut transport =
+                |_: &Route, _: &Value| Ok(json!({"v": 1, "ok": false, "error": reason}));
+            let error =
+                fetch(&mut transport, &route(), "fixture", Some("start-token")).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(
+                error.contains("sudo voff worker provision"),
+                should_suggest_upgrade,
+                "{error}"
+            );
+        }
+    }
+}

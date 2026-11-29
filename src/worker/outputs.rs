@@ -1,6 +1,6 @@
 use super::{
-    effective_uid, err, field, hex, millis, owned_receipt, private_dir, publish, registry,
-    remove_workspace, result, snapshot, stage_lock, sync_dir, Config,
+    effective_uid, err, field, hex, millis, owned_receipt, private_dir, registry, remove_workspace,
+    result, snapshot, stage_lock, sync_dir, Config,
 };
 use crate::snapshot::{
     add_size, executable, open_regular, open_root, read_file, validate_manifest, validate_paths,
@@ -205,10 +205,10 @@ fn collect(
         verified
     };
     if receipt["output_manifest_sha256"].is_null() {
-        let _registry = registry(config)?;
+        let registry = registry(config)?;
         receipt["output_manifest_sha256"] = json!(digest);
         receipt["collected_ms"] = json!(millis());
-        publish(&control, receipt)?;
+        registry.publish(id, receipt)?;
     } else if receipt["output_manifest_sha256"] != digest {
         return Err("sealed output digest does not match the job receipt".into());
     }
@@ -288,9 +288,9 @@ fn clean(
                 return Err("sealed output digest does not match the job receipt".into());
             }
             snapshot::verify_workspace(config, submitter, id, None)?;
-            let _registry = registry(config)?;
+            let registry = registry(config)?;
             receipt["state"] = json!("cleaning");
-            publish(&control, receipt)?;
+            registry.publish(id, receipt)?;
         }
         Some("cleaning") => {}
         _ => return Err("cleanup requires a terminal completed snapshot".into()),
@@ -299,10 +299,10 @@ fn clean(
     // A retry may observe an already removed workspace before its parent was synced.
     sync_dir(&config.root.join("workspaces"))?;
     remove_workspace(&control.join(SEALED))?;
-    let _registry = registry(config)?;
+    let registry = registry(config)?;
     receipt["state"] = json!("cleaned");
     receipt["cleaned_ms"] = json!(millis());
-    publish(&control, receipt)?;
+    registry.publish(id, receipt)?;
     Ok(result(receipt))
 }
 
@@ -343,6 +343,7 @@ pub(super) fn request(
 
 #[cfg(test)]
 mod tests {
+    use super::super::write_receipt;
     use super::*;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
@@ -385,7 +386,7 @@ mod tests {
             receipt["state"] = json!("completed");
             receipt["signal"] = json!(6);
             receipt["outputs"] = json!(paths);
-            publish(&config.control(ID), &receipt).unwrap();
+            write_receipt(&config.control(ID), &receipt).unwrap();
             (fixture, config)
         }
     }
@@ -569,7 +570,7 @@ mod tests {
             .unwrap()
             .remove("output_manifest_sha256");
         receipt.as_object_mut().unwrap().remove("collected_ms");
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         fs::write(workspace.join("output"), b"edited after seal").unwrap();
         assert_eq!(
             request(&config, OWNER, ID, &collect_request()).unwrap(),
@@ -578,7 +579,7 @@ mod tests {
 
         let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
         receipt["state"] = json!("cleaning");
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         snapshot::remove_owned_workspace(&config, OWNER, ID).unwrap();
         let result = request(&config, OWNER, ID, &clean_request(&collected)).unwrap();
         assert_eq!(result["state"], "cleaned");
@@ -591,7 +592,7 @@ mod tests {
         fs::write(config.workspace(ID).join("output"), b"not terminal").unwrap();
         let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
         receipt["state"] = json!("uncertain");
-        publish(&config.control(ID), &receipt).unwrap();
+        write_receipt(&config.control(ID), &receipt).unwrap();
         assert!(request(&config, OWNER, ID, &collect_request())
             .unwrap_err()
             .contains("terminal completed"));

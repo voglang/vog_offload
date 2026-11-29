@@ -246,7 +246,13 @@ reports. Activity is evidence of work, not a percentage-complete estimate.
 Expose timestamps and counters without publishing private output.
 
 The worker records job transitions durably, with ordered event IDs.
-Expose a status snapshot and a resumable watch with a cursor. A client
+Each paired submitter has a stream on the selected worker. A page of
+`voff watch` includes ordered event IDs that double as exclusive
+resume cursors. The worker records a transition with the same durable
+receipt update that records the job state. Cleanup retains that history.
+Repeated reads can deliver an event again until the consumer checkpoints
+its ID. The consumer records its pending notifications before advancing
+its cursor. A client
 that was asleep can recover exits and failures even if the whole run
 occurred between polls. If contact is lost, show the last confirmed
 state, its age and the observation gap. A quiet interval can trigger a
@@ -421,11 +427,13 @@ voff smoke
 voff smoke --host FGX
 voff smoke lifecycle --host FGX
 voff smoke isolation --host FGX
+voff smoke watch --host FGX
 ```
 
-The current suite includes lifecycle and standard-job workspace isolation.
-The latter checks a job’s own workspace and a known sibling input through
-the deployed launcher. Owner-home and control-directory checks are additional
+The current suite includes lifecycle, workspace isolation and watch catch-up.
+Isolation checks a job’s own workspace and a known sibling input through
+the deployed launcher. The watch check recovers a terminal event from a saved
+cursor and verifies its identity on replay. Owner-home and control-directory checks are additional
 deployment acceptance criteria. Planned selections include configured providers
 as a group and individual provider routes.
 

@@ -1,6 +1,7 @@
 //! Each request gets a fresh endpoint process. The launcher and both jobs live in this test's fixture.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -251,6 +252,153 @@ fn wait_exit(config: &Path, id: &str) -> Value {
 }
 
 #[test]
+fn watch_recovers_job_outcomes_after_all_endpoints_disconnect() {
+    let fixture = Fixture::new();
+    let launcher = fixture.write(
+        "build",
+        r#"#!/bin/sh
+set -eu
+gate=${0%/*}/release
+n=0
+while [ ! -e "$gate" ]; do
+  [ -d "${gate%/*}" ] || exit 99
+  [ "$n" -lt 200 ] || exit 99
+  /bin/sleep 0.1
+  n=$((n + 1))
+done
+case "$(/bin/cat input.txt)" in
+  alpha) printf 'quiet result\n' > artifact.txt ;;
+  beta)
+    if [ -e send-signal ]; then
+      kill -TERM "$$"
+    fi
+    exit 23
+    ;;
+  *) exit 98 ;;
+esac
+"#,
+        0o700,
+    );
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(account.status.success());
+    let account = String::from_utf8(account.stdout).unwrap();
+    let state = fixture.0.join("state");
+    let config = fixture.write(
+        "worker.json",
+        &json!({"state_dir":state,"worker":"test-worker","submitter":"test-owner",
+        "account":account.trim(),"launcher":launcher})
+        .to_string(),
+        0o600,
+    );
+    let jobs = [
+        (FIRST, "alpha\n", "success", Some(0), None),
+        (SECOND, "beta\n", "failure", Some(23), None),
+        (
+            "cccccccccccccccccccccccccccccccc",
+            "beta\n",
+            "signal",
+            None,
+            Some(libc::SIGTERM),
+        ),
+    ];
+    for (id, input, reason, _, signal) in jobs {
+        rpc(
+            &config,
+            json!({"v":1,"op":"stage","id":id,"topic":"watch","reason":reason,
+            "requested_by":"fixture","input":input}),
+        );
+        if signal.is_some() {
+            fs::write(state.join("workspaces").join(id).join("send-signal"), "").unwrap();
+        }
+        let launch = rpc(
+            &config,
+            json!({"v":1,"op":"launch","id":id,"target":"artifact","token":TOKEN}),
+        );
+        assert_eq!(launch["state"], "running", "{launch}");
+    }
+    let baseline = rpc(&config, json!({"v":1,"op":"watch"}));
+    assert_eq!(baseline["has_more"], false, "{baseline}");
+    let baseline_events = baseline["events"].as_array().unwrap();
+    assert!(!baseline_events.is_empty(), "{baseline}");
+    assert!(
+        baseline_events
+            .iter()
+            .all(|event| event["kind"] != "completed"),
+        "{baseline}"
+    );
+    let saved_cursor = baseline["next_cursor"].as_str().unwrap();
+    assert!(!saved_cursor.is_empty());
+
+    // Every request has exited. Read the worker's files to wait without reconnecting.
+    fixture.write("release", "", 0o600);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for (id, _, _, code, signal) in jobs {
+        let path = state.join("control").join(id).join("receipt.json");
+        loop {
+            let receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if receipt["state"] == "completed" {
+                assert_eq!(receipt["exit_code"], json!(code), "{receipt}");
+                assert_eq!(receipt["signal"], json!(signal), "{receipt}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "job did not finish: {receipt}");
+            sleep(Duration::from_millis(30));
+        }
+    }
+
+    let reconnect = json!({"v":1,"op":"watch","after":saved_cursor});
+    let page = rpc(&config, reconnect.clone());
+    assert_eq!(page["worker"], "test-worker");
+    assert_eq!(page["submitter"], "test-owner");
+    assert_eq!(page["account"], account.trim());
+    assert_eq!(page["has_more"], false, "{page}");
+    let events = page["events"].as_array().unwrap();
+    let mut event_ids: HashSet<_> = baseline_events
+        .iter()
+        .map(|event| event["event_id"].as_str().unwrap())
+        .collect();
+    for event in events {
+        let event_id = event["event_id"].as_str().unwrap();
+        assert!(
+            !event_id.is_empty() && event_ids.insert(event_id),
+            "{event}"
+        );
+    }
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "completed")
+        .collect();
+    assert_eq!(finished.len(), jobs.len(), "{page}");
+    for (id, _, reason, code, signal) in jobs {
+        let event = finished
+            .iter()
+            .find(|event| event["job_id"] == id)
+            .unwrap_or_else(|| panic!("missing completion for {id}: {page}"));
+        assert_eq!(event["state"], "completed", "{event}");
+        assert_eq!(event["topic"], "watch", "{event}");
+        assert_eq!(event["reason"], reason, "{event}");
+        assert_eq!(event["requested_by"], "fixture", "{event}");
+        assert_eq!(event.get("exit_code"), Some(&json!(code)), "{event}");
+        assert_eq!(event.get("signal"), Some(&json!(signal)), "{event}");
+        assert!(
+            event["observed_ms"].as_u64().is_some_and(|ms| ms > 0),
+            "{event}"
+        );
+    }
+    assert_eq!(
+        rpc(&config, reconnect),
+        page,
+        "retry changed the event IDs or cursor"
+    );
+    let next_cursor = page["next_cursor"].as_str().unwrap();
+    assert_ne!(next_cursor, saved_cursor);
+    let consumed = rpc(&config, json!({"v":1,"op":"watch","after":next_cursor}));
+    assert_eq!(consumed["events"], json!([]), "{consumed}");
+    assert_eq!(consumed["has_more"], false, "{consumed}");
+    assert_eq!(consumed["next_cursor"], next_cursor, "{consumed}");
+}
+
+#[test]
 fn duplicate_dispatch_and_collection_across_endpoint_restarts() {
     let fixture = Fixture::new();
     let launcher = fixture.write(
@@ -385,12 +533,13 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
         ["smoke", "--help"].as_slice(),
         &["smoke", "lifecycle", "--help"],
         &["smoke", "isolation", "--help"],
+        &["smoke", "watch", "--help"],
     ] {
         let result = Command::new(binary()).args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let help = String::from_utf8_lossy(&result.stdout);
         for phrase in [
-            "Usage: voff smoke [lifecycle|isolation]",
+            "Usage: voff smoke [lifecycle|isolation|watch]",
             "full suite",
             "--host NAME",
             "--config CLIENT.json",
@@ -408,16 +557,18 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown smoke group providers"), "{error}");
     assert!(
-        error.contains("Usage: voff smoke [lifecycle|isolation]"),
+        error.contains("Usage: voff smoke [lifecycle|isolation|watch]"),
         "{error}"
     );
 
-    let result = Command::new(binary())
-        .args(["smoke", "isolation", "--resume", "/unused-receipt"])
-        .output()
-        .unwrap();
-    assert!(!result.status.success(), "{result:?}");
-    assert!(String::from_utf8_lossy(&result.stderr).contains("only available for lifecycle"));
+    for group in ["isolation", "watch"] {
+        let result = Command::new(binary())
+            .args(["smoke", group, "--resume", "/unused-receipt"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("only available for lifecycle"));
+    }
 }
 
 #[test]
@@ -480,6 +631,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     assert!(!full.status.success(), "{full:?}");
     assert!(full_stdout.contains("Lifecycle receipt: "), "{full_stdout}");
     assert!(full_stdout.contains("Isolation receipt: "), "{full_stdout}");
+    assert!(full_stdout.contains("Watch receipt: "), "{full_stdout}");
     assert!(
         full_stderr.contains("Lifecycle smoke failed"),
         "{full_stderr}"
@@ -488,6 +640,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
         full_stderr.contains("Isolation smoke failed"),
         "{full_stderr}"
     );
+    assert!(full_stderr.contains("Watch smoke failed"), "{full_stderr}");
     let receipt = failed_attempt(command().arg("lifecycle"), "sole");
     assert_eq!(
         failed_attempt(

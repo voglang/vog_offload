@@ -124,15 +124,22 @@ at dispatch. Once status reports `completed`, run `voff collect JOB_ID --dest DI
 be retried independently of execution. Use the verified output manifest
 digest for `voff clean JOB_ID --digest SHA256`. The worker automatically
 admits standard jobs from authorized submitters. Model stages require
-an explicit LLM grant and a working broker. Brokered execution and the
-resumable event watch remain outstanding for the rehearsal.
+an explicit LLM grant and a working broker. Brokered execution remains
+outstanding for model-backed stages.
 
 For item 2, allocate a fresh job ID per turn and carry forward the
 verified Git pack, packet and resume transcript required by that turn.
 This matches the current cadence stage builder. The rehearsal must
 exercise the checkpoint-to-continue handoff before a paid replay.
 
-## Open questions for the voff session
+## Supervisor catch-up
 
-- What cursor and event fields should the harness persist so its watcher
-  can catch up after a disconnect?
+For item 5, use `voff watch --host NAME [--after CURSOR]`. Each call
+returns one page. Save `next_cursor` with the worker and submitter
+identity after durably recording the returned events. Follow
+`has_more` to drain the backlog. Deduplicate notifications by
+`event_id`. Keep the cursor unchanged on a failed call. A `completed`
+event carries the exit code or signal, and an `uncertain` event
+preserves an unknown outcome. Each pre-upgrade job contributes a
+`baseline` with its observed state. The harness owns operator notification
+and acknowledgment.

@@ -1,5 +1,5 @@
 use super::{
-    accept_launch, effective_uid, err, field, observe, owned_receipt, registry, result, snapshot,
+    accept_launch, effective_uid, err, field, owned_receipt, registry, result, snapshot,
     stage_lock, Config,
 };
 use crate::snapshot::validate_paths;
@@ -177,8 +177,8 @@ pub(super) fn launch(
     }
     let spec = Spec::parse(request)?;
     let _workspace = stage_lock(&config.control(id), false)?;
-    let _registry = registry(config)?;
-    let mut receipt = observe(config, submitter, id)?;
+    let registry = registry(config)?;
+    let mut receipt = registry.observe(submitter, id)?;
     if !receipt["mode"].is_null() {
         if !spec.matches(&receipt) {
             return Err("conflict: snapshot execution mode, arguments, or outputs changed".into());
@@ -196,7 +196,7 @@ pub(super) fn launch(
     receipt["policy_sha256"] = json!(policy.policy_sha256);
     receipt["launcher"] = json!(policy.launcher);
     receipt["launcher_sha256"] = json!(policy.launcher_sha256);
-    accept_launch(config, id, receipt)
+    accept_launch(&registry, id, receipt)
 }
 
 pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Command, String> {

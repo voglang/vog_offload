@@ -7,6 +7,7 @@ mod enrollment_server;
 mod local_address;
 mod provision;
 mod snapshot;
+mod watch;
 mod worker;
 
 use sha2::{Digest, Sha256};
@@ -23,12 +24,13 @@ On the submitter
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
   voff logs JOB_ID [--host NAME] [--config CLIENT.json]
+  voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--host NAME] [--config CLIENT.json]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--output RELPATH]... -- PROGRAM [ARG...]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
-  voff smoke [lifecycle|isolation] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+  voff smoke [lifecycle|isolation|watch] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
   voff worker provision [--name NAME] [--nono PATH] [--preview]
@@ -41,6 +43,7 @@ On the worker as administrator
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 Logs shows retained stdout and stderr for one job.
+Watch prints one page of your job events as JSON.
 Stage saves a directory snapshot. Discard removes a staged snapshot and keeps its receipt.
 Exec starts a staged snapshot. Collect verifies declared outputs. Clean retires the
 worker's workspace after verified collection.
@@ -56,11 +59,12 @@ Internal worker endpoint
   Invoke from an administrator-configured restricted SSH entry point.";
 
 const SMOKE_USAGE: &str = "\
-Usage: voff smoke [lifecycle|isolation] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+Usage: voff smoke [lifecycle|isolation|watch] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
 standard jobs that verify access to their own inputs and denial of sibling reads.
+Watch recovers a synthetic job's exit from a saved cursor and verifies its output.
 
 With one paired worker, smoke uses it by default. Select a worker with
 --host NAME or use --config CLIENT.json for an external client configuration.
@@ -74,6 +78,15 @@ Usage: voff logs JOB_ID [--host NAME] [--config CLIENT.json]
 Show retained stdout and stderr for one of your jobs. The heading identifies
 whether a stream is unavailable or contains only part of the original output.
 With one paired worker, logs uses it by default. Select a worker with --host NAME
+or use --config CLIENT.json for an external client configuration.";
+
+const WATCH_USAGE: &str = "\
+Usage: voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
+
+Print one page of retained job events as JSON and exit. Omit --after to
+start at the beginning. Save next_cursor after processing the page and
+pass it as --after to continue. If has_more is true, another page is ready.
+With one paired worker, watch uses it by default. Select a worker with --host NAME
 or use --config CLIENT.json for an external client configuration.";
 
 const STAGE_USAGE: &str = "\
@@ -262,6 +275,24 @@ fn is_help(arg: &str) -> bool {
     matches!(arg, "--help" | "-h")
 }
 
+fn watch_jobs(args: &[String]) -> Result<(), String> {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if let [flag] = remainder {
+        return Err(format!("{flag} needs a value\n{WATCH_USAGE}"));
+    }
+    let (mut after, mut config, mut host) = (None, None, None);
+    for [flag, value] in pairs {
+        let slot = match flag.as_str() {
+            "--after" => &mut after,
+            "--config" => &mut config,
+            "--host" => &mut host,
+            _ => return Err(format!("unknown option {flag}\n{WATCH_USAGE}")),
+        };
+        once(slot, value, flag)?;
+    }
+    client::watch::show(config.map(Path::new), host, after)
+}
+
 fn stage_directory(directory: &str, args: &[String]) -> Result<(), String> {
     let (mut id, mut topic, mut reason, mut requested_by, mut config, mut host) =
         (None, None, None, None, None, None);
@@ -365,7 +396,10 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [arg]
             if matches!(
                 arg.as_str(),
-                "__check-job-logs" | "__check-snapshot-stage" | "__check-standard-exec"
+                "__check-job-logs"
+                    | "__check-snapshot-stage"
+                    | "__check-standard-exec"
+                    | "__check-event-watch"
             ) =>
         {
             return Ok(())
@@ -437,7 +471,8 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         }
         [cmd, args @ ..] if cmd == "smoke" => {
             let (group, opts) = leading_positional(args);
-            if let Some(group) = group.filter(|group| !matches!(*group, "lifecycle" | "isolation"))
+            if let Some(group) =
+                group.filter(|group| !matches!(*group, "lifecycle" | "isolation" | "watch"))
             {
                 return Err(format!("unknown smoke group {group}\n{SMOKE_USAGE}"));
             }
@@ -445,7 +480,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 println!("{SMOKE_USAGE}");
             } else {
                 let args = options(opts, true)?;
-                if group == Some("isolation") && args.resume.is_some() {
+                if matches!(group, Some("isolation" | "watch")) && args.resume.is_some() {
                     return Err("--resume is only available for lifecycle smoke".into());
                 }
                 return client::smoke(args.config, args.host, args.resume, group);
@@ -471,6 +506,13 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 let job = job.ok_or_else(|| format!("missing JOB_ID\n{LOGS_USAGE}"))?;
                 let args = options(opts, false)?;
                 return client::logs::show(args.config, args.host, job);
+            }
+        }
+        [cmd, args @ ..] if cmd == "watch" => {
+            if matches!(args, [flag] if is_help(flag)) {
+                println!("{WATCH_USAGE}");
+            } else {
+                return watch_jobs(args);
             }
         }
         [cmd, args @ ..] if cmd == "stage" => {
@@ -669,6 +711,38 @@ mod tests {
             invalid.contains("32 lowercase hexadecimal characters"),
             "{invalid}"
         );
+    }
+
+    #[test]
+    fn watch_help_and_capability_probe_need_no_configuration() {
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args, "voff")
+        };
+        for args in [
+            ["watch", "--help"].as_slice(),
+            ["watch", "-h"].as_slice(),
+            ["__check-event-watch"].as_slice(),
+        ] {
+            assert!(run_args(args).is_ok(), "{args:?}");
+        }
+        assert!(run_args(&["__check-event-watch", "extra"]).is_err());
+        for (args, message) in [
+            (vec!["watch", "--after"], "--after needs a value"),
+            (vec!["watch", "--after", ""], "empty or repeated --after"),
+            (
+                vec!["watch", "--after", "a", "--after", "b"],
+                "empty or repeated --after",
+            ),
+            (vec!["watch", "--follow", "true"], "unknown option --follow"),
+            (
+                vec!["watch", "--after", "\n", "--config", "/missing"],
+                "invalid --after cursor",
+            ),
+        ] {
+            let error = run_args(&args).unwrap_err();
+            assert!(error.contains(message), "{args:?}: {error}");
+        }
     }
 
     #[test]

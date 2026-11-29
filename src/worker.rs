@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod events;
 mod logs;
 mod outputs;
 mod snapshot;
@@ -223,17 +224,45 @@ fn lease_is_live(file: &File) -> io::Result<bool> {
     }
 }
 
-fn registry(config: &Config) -> Result<File, String> {
+struct Registry<'a> {
+    config: &'a Config,
+    _lock: File,
+}
+
+impl Registry<'_> {
+    fn publish(&self, id: &str, receipt: &Value) -> Result<(), String> {
+        events::publish(self, id, receipt)
+    }
+
+    fn uncertain(&self, id: &str, receipt: &mut Value, why: &str) -> Result<(), String> {
+        receipt["state"] = json!("uncertain");
+        receipt["diagnostic"] = json!(why);
+        self.publish(id, receipt)
+    }
+
+    fn observe(&self, submitter: &str, id: &str) -> Result<Value, String> {
+        let mut receipt = owned_receipt(self.config, submitter, id)?;
+        if reconcile(self.config, submitter, id, &mut receipt)? {
+            self.publish(id, &receipt)?;
+        }
+        Ok(receipt)
+    }
+}
+
+fn registry(config: &Config) -> Result<Registry<'_>, String> {
     let file = controlled_file(&config.root.join("registry.lock"), true)?;
     lock(&file, false).map_err(err)?;
-    Ok(file)
+    Ok(Registry {
+        config,
+        _lock: file,
+    })
 }
 
 fn sync_dir(path: &Path) -> Result<(), String> {
     File::open(path).and_then(|dir| dir.sync_all()).map_err(err)
 }
 
-fn publish(control: &Path, receipt: &Value) -> Result<(), String> {
+fn write_receipt(control: &Path, receipt: &Value) -> Result<(), String> {
     publish_json(control, "receipt.json", "receipt.new", receipt)
 }
 
@@ -276,12 +305,21 @@ fn stage_lock(control: &Path, create: bool) -> Result<File, String> {
     }
 }
 
-fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
+fn read_stored_receipt(config: &Config, id: &str) -> Result<Option<Value>, String> {
     let control = config.control(id);
     private_dir(&control, false)?;
-    let file = controlled_file(&control.join("receipt.json"), false)?;
-    let value: Value =
-        serde_json::from_reader(file).map_err(|e| format!("invalid receipt: {e}"))?;
+    let path = control.join("receipt.json");
+    if !snapshot::exists(&path)? {
+        return Ok(None);
+    }
+    let file = controlled_file(&path, false)?;
+    serde_json::from_reader(file)
+        .map(Some)
+        .map_err(|e| format!("invalid receipt: {e}"))
+}
+
+fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
+    let value = read_stored_receipt(config, id)?.ok_or("job receipt is unavailable")?;
     if value["id"] != id
         || value["worker"] != config.worker
         || value["account"] != config.account
@@ -312,36 +350,42 @@ fn result(receipt: &Value) -> Value {
         "claimed",
         "launcher",
         "launcher_sha256",
+        events::HISTORY,
     ] {
         fields.remove(private);
     }
     visible
 }
 
-fn uncertain(control: &Path, receipt: &mut Value, why: &str) -> Result<(), String> {
-    receipt["state"] = json!("uncertain");
-    receipt["diagnostic"] = json!(why);
-    publish(control, receipt)
+fn collected(receipt: &Value) -> bool {
+    !receipt["digest"].is_null() || !receipt["output_manifest_sha256"].is_null()
 }
 
-fn observe(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
-    let mut value = owned_receipt(config, submitter, id)?;
-    if value["kind"] == "snapshot" && value["state"] == "staged" {
-        if snapshot::discard_pending(config, submitter, id)? {
-            value["state"] = json!("cleaning");
-        }
-    } else if value["state"] == "running" {
-        let control = config.control(id);
-        let lease = controlled_file(&control.join("lease.lock"), false)?;
-        if !lease_is_live(&lease).map_err(err)? {
-            uncertain(
-                &control,
-                &mut value,
-                "accepted execution has no live controller lease",
-            )?;
-        }
+fn reconcile(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    value: &mut Value,
+) -> Result<bool, String> {
+    if value["kind"] == "snapshot"
+        && value["state"] == "staged"
+        && snapshot::discard_pending(config, submitter, id)?
+    {
+        value["state"] = json!("cleaning");
+        return Ok(true);
     }
-    Ok(value)
+    if value["state"] == "running" {
+        let lease = config.control(id).join("lease.lock");
+        if snapshot::exists(&lease)?
+            && lease_is_live(&controlled_file(&lease, false)?).map_err(err)?
+        {
+            return Ok(false);
+        }
+        value["state"] = json!("uncertain");
+        value["diagnostic"] = json!("accepted execution has no live controller lease");
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn remove_workspace(path: &Path) -> Result<(), String> {
@@ -370,11 +414,11 @@ fn stage(config: &Config, submitter: &str, id: &str, request: &Value) -> Result<
     }
     let control = config.control(id);
     let _stage = stage_lock(&control, true)?;
-    let _registry = registry(config)?;
+    let registry = registry(config)?;
     snapshot::check_legacy_stage(&control, submitter)?;
     match fs::symlink_metadata(control.join("receipt.json")) {
         Ok(_) => {
-            let existing = observe(config, submitter, id)?;
+            let existing = registry.observe(submitter, id)?;
             if existing["kind"] != "snapshot"
                 && existing["topic"] == topic
                 && existing["reason"] == reason
@@ -409,12 +453,17 @@ fn stage(config: &Config, submitter: &str, id: &str, request: &Value) -> Result<
         "topic": topic, "reason": reason, "requested_by": requested, "input": input,
         "state": "staged", "staged_ms": millis(), "exit_code": null, "invocations": 0
     });
-    publish(&control, &value)?;
+    registry.publish(id, &value)?;
     sync_dir(&config.root.join("control"))?;
     Ok(result(&value))
 }
 
-fn launch(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Result<Value, String> {
+fn launch(
+    registry: &Registry<'_>,
+    id: &str,
+    request: &Value,
+    mut receipt: Value,
+) -> Result<Value, String> {
     let token = field(request, "token")?;
     let target = field(request, "target")?;
     if !hex(token, 32) {
@@ -431,11 +480,12 @@ fn launch(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Res
     }
     receipt["token"] = json!(token);
     receipt["target"] = json!(target);
-    receipt["launcher"] = json!(config.launcher);
-    accept_launch(config, id, receipt)
+    receipt["launcher"] = json!(registry.config.launcher);
+    accept_launch(registry, id, receipt)
 }
 
-fn accept_launch(config: &Config, id: &str, mut receipt: Value) -> Result<Value, String> {
+fn accept_launch(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Result<Value, String> {
+    let config = registry.config;
     let control = config.control(id);
     let lease = controlled_file(&control.join("lease.lock"), true)?;
     lock(&lease, true).map_err(err)?;
@@ -443,7 +493,7 @@ fn accept_launch(config: &Config, id: &str, mut receipt: Value) -> Result<Value,
     let binary = std::env::current_exe().map_err(err)?;
     receipt["state"] = json!("running");
     receipt["accepted_ms"] = json!(millis());
-    publish(&control, &receipt)?;
+    registry.publish(id, &receipt)?;
 
     let mut child = Command::new(binary);
     child
@@ -466,11 +516,7 @@ fn accept_launch(config: &Config, id: &str, mut receipt: Value) -> Result<Value,
         });
     }
     if child.spawn().is_err() {
-        uncertain(
-            &control,
-            &mut receipt,
-            "could not start detached controller",
-        )?;
+        registry.uncertain(id, &mut receipt, "could not start detached controller")?;
     }
     Ok(result(&receipt))
 }
@@ -543,7 +589,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let mut receipt;
     let mut command;
     {
-        let _registry = registry(&config)?;
+        let registry = registry(&config)?;
         // The lease and durable receipt authorize this detached execution.
         receipt = read_receipt(&config, id)?;
         if receipt["state"] != "running" || receipt["claimed"] == true {
@@ -552,12 +598,12 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         command = if receipt["kind"] == "snapshot" {
             match standard::command(&config, id, &receipt) {
                 Ok(command) => command,
-                Err(why) => return uncertain(&control, &mut receipt, &why),
+                Err(why) => return registry.uncertain(id, &mut receipt, &why),
             }
         } else {
             if receipt["launcher"] != json!(config.launcher) {
-                return uncertain(
-                    &control,
+                return registry.uncertain(
+                    id,
                     &mut receipt,
                     "configured launcher changed after launch",
                 );
@@ -568,7 +614,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         };
         receipt["claimed"] = json!(true);
         receipt["claimed_ms"] = json!(millis());
-        publish(&control, &receipt)?;
+        registry.publish(id, &receipt)?;
     }
     let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
     let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
@@ -583,9 +629,9 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let mut launcher = match launched {
         Ok(child) => child,
         Err(_) => {
-            let _registry = registry(&config)?;
-            return uncertain(
-                &control,
+            let registry = registry(&config)?;
+            return registry.uncertain(
+                id,
                 &mut receipt,
                 "could not execute the configured launcher",
             );
@@ -604,10 +650,10 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let stdout = std::thread::spawn(move || stdout_log.run(stdout));
     let stderr = std::thread::spawn(move || stderr_log.run(stderr));
     {
-        let _registry = registry(&config)?;
+        let registry = registry(&config)?;
         receipt["started_ms"] = json!(started);
         receipt["invocations"] = json!(invocations.as_ref().ok());
-        publish(&control, &receipt)?;
+        registry.publish(id, &receipt)?;
     }
     let native = launcher.wait();
     let finished = millis();
@@ -615,7 +661,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         stdout.join().ok().and_then(Result::ok),
         stderr.join().ok().and_then(Result::ok),
     ];
-    let _registry = registry(&config)?;
+    let registry = registry(&config)?;
     receipt = owned_receipt(&config, field(&receipt, "submitter")?, id)?;
     match native {
         Ok(status) => {
@@ -629,9 +675,9 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
             if counts.iter().any(Option::is_none) || receipt["invocations"].is_null() {
                 receipt["diagnostic"] = json!("private execution evidence is incomplete");
             }
-            publish(&control, &receipt)
+            registry.publish(id, &receipt)
         }
-        Err(_) => uncertain(&control, &mut receipt, "could not establish launcher exit"),
+        Err(_) => registry.uncertain(id, &mut receipt, "could not establish launcher exit"),
     }
 }
 
@@ -659,25 +705,31 @@ fn artifact(config: &Config, id: &str) -> Result<(String, String), String> {
     Ok((content, checksum))
 }
 
-fn collect(config: &Config, id: &str, mut receipt: Value) -> Result<Value, String> {
+fn collect(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Result<Value, String> {
     if receipt["state"] != "completed" {
         return Err("job has no collectable terminal artifact".into());
     }
-    let (content, digest) = artifact(config, id)?;
+    let (content, digest) = artifact(registry.config, id)?;
     if !receipt["digest"].is_null() && receipt["digest"] != digest {
         return Err("artifact changed after collection".into());
     }
     if receipt["digest"].is_null() {
         receipt["digest"] = json!(digest);
         receipt["collected_ms"] = json!(millis());
-        publish(&config.control(id), &receipt)?;
+        registry.publish(id, &receipt)?;
     }
     let mut visible = result(&receipt);
     visible["artifact"] = json!(content);
     Ok(visible)
 }
 
-fn clean(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Result<Value, String> {
+fn clean(
+    registry: &Registry<'_>,
+    id: &str,
+    request: &Value,
+    mut receipt: Value,
+) -> Result<Value, String> {
+    let config = registry.config;
     let digest = field(request, "digest")?;
     if !hex(digest, 64) || receipt["digest"] != digest {
         return Err("cleanup requires the digest of the collected artifact".into());
@@ -689,7 +741,7 @@ fn clean(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Resu
                 return Err("artifact changed after collection".into());
             }
             receipt["state"] = json!("cleaning");
-            publish(&config.control(id), &receipt)?;
+            registry.publish(id, &receipt)?;
         }
         "cleaning" => {}
         _ => return Err("cleanup requires a collectable terminal job".into()),
@@ -697,17 +749,18 @@ fn clean(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Resu
     remove_workspace(&config.workspace(id))?;
     receipt["state"] = json!("cleaned");
     receipt["cleaned_ms"] = json!(millis());
-    publish(&config.control(id), &receipt)?;
+    registry.publish(id, &receipt)?;
     Ok(result(&receipt))
 }
 
 fn release(
-    config: &Config,
+    registry: &Registry<'_>,
     submitter: &str,
     id: &str,
     request: &Value,
     mut beta: Value,
 ) -> Result<Value, String> {
+    let config = registry.config;
     let primary = field(request, "primary")?;
     if !hex(primary, 32) || primary == id || beta["input"] != "beta\n" {
         return Err("release requires distinct alpha and beta jobs".into());
@@ -747,7 +800,7 @@ fn release(
                 return Err("first release requires a running beta launcher".into());
             }
             beta["release_primary"] = json!(primary);
-            publish(&config.control(id), &beta)?;
+            registry.publish(id, &beta)?;
             let temporary = workspace.join("release-beta.new");
             match fs::remove_file(&temporary) {
                 Ok(()) => {}
@@ -764,11 +817,12 @@ fn release(
     }
     sync_dir(&workspace)?;
     beta["released_ms"] = json!(millis());
-    publish(&config.control(id), &beta)?;
+    registry.publish(id, &beta)?;
     Ok(result(&beta))
 }
 
-fn list(config: &Config, submitter: &str) -> Result<Value, String> {
+fn list(registry: &Registry<'_>, submitter: &str) -> Result<Value, String> {
+    let config = registry.config;
     let mut jobs = Vec::new();
     for entry in fs::read_dir(config.root.join("control")).map_err(err)? {
         let name = entry.map_err(err)?.file_name();
@@ -787,7 +841,7 @@ fn list(config: &Config, submitter: &str) -> Result<Value, String> {
         let value: Value = serde_json::from_reader(controlled_file(&path, false)?)
             .map_err(|e| format!("invalid receipt: {e}"))?;
         if value["submitter"] == submitter && value["worker"] == config.worker {
-            jobs.push(result(&observe(config, submitter, id)?));
+            jobs.push(result(&registry.observe(submitter, id)?));
         }
     }
     jobs.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -833,25 +887,28 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     if matches!(op, "collect-snapshot" | "read-output" | "clean-snapshot") {
         return outputs::request(config, submitter, job_id(request)?, request);
     }
-    let _registry = registry(config)?;
+    let registry = registry(config)?;
     if op == "list" {
-        return list(config, submitter);
+        return list(&registry, submitter);
+    }
+    if op == "watch" {
+        return events::watch(&registry, submitter, request);
     }
     let id = job_id(request)?;
     if op == "status" && !snapshot::exists(&config.control(id).join("receipt.json"))? {
         return snapshot::unpublished(config, submitter, id)?
             .ok_or_else(|| "job is unavailable to this submitter and worker".into());
     }
-    let receipt = observe(config, submitter, id)?;
+    let receipt = registry.observe(submitter, id)?;
     if receipt["kind"] == "snapshot" && op != "status" {
         return Err("operation is unavailable for snapshot jobs".into());
     }
     match op {
-        "launch" => launch(config, id, request, receipt),
+        "launch" => launch(&registry, id, request, receipt),
         "status" => Ok(result(&receipt)),
-        "collect" => collect(config, id, receipt),
-        "clean" => clean(config, id, request, receipt),
-        "release" => release(config, submitter, id, request, receipt),
+        "collect" => collect(&registry, id, receipt),
+        "clean" => clean(&registry, id, request, receipt),
+        "release" => release(&registry, submitter, id, request, receipt),
         _ => Err("unsupported operation".into()),
     }
 }
@@ -964,7 +1021,7 @@ mod tests {
             let mut receipt = read_receipt(&config, ID).unwrap();
             receipt["state"] = json!("completed");
             receipt["exit_code"] = json!(0);
-            publish(&config.control(ID), &receipt).unwrap();
+            write_receipt(&config.control(ID), &receipt).unwrap();
             config
         }
     }
@@ -1004,6 +1061,209 @@ mod tests {
         wire
     }
 
+    fn watch(config: &Config, after: Option<&Value>) -> Value {
+        let mut request = json!({"v": 1, "op": "watch"});
+        if let Some(cursor) = after {
+            request["after"] = cursor.clone();
+        }
+        dispatch(config, &request).unwrap()
+    }
+
+    fn watch_kinds(page: &Value) -> Vec<&str> {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn watch_keeps_transitions_when_stale_receipt_values_are_republished() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let staged = watch(&config, None);
+        let cursor = &staged["next_cursor"];
+        assert_eq!(watch_kinds(&staged), ["staged"]);
+        let mut stale = read_receipt(&config, ID).unwrap();
+        {
+            let registry = registry(&config).unwrap();
+            let mut running = stale.clone();
+            running["state"] = json!("running");
+            registry.publish(ID, &running).unwrap();
+            stale["state"] = json!("completed");
+            stale["exit_code"] = json!(9);
+            registry.publish(ID, &stale).unwrap();
+        }
+        fs::write(
+            config.workspace(ID).join("artifact.txt"),
+            "fixture output\n",
+        )
+        .unwrap();
+        let request = json!({"v": 1, "op": "collect", "id": ID});
+        let first = dispatch(&config, &request).unwrap();
+        let second = dispatch(&fixture.config(), &request).unwrap();
+        assert_eq!(first, second);
+        assert!(first.get(events::HISTORY).is_none());
+        let page = watch(&fixture.config(), Some(cursor));
+        assert_eq!(watch_kinds(&page), ["running", "completed", "collected"]);
+        let records = page["events"].as_array().unwrap();
+        assert_eq!(records[1]["exit_code"], 9);
+        assert_eq!(records[1]["collected"], false);
+        assert_eq!(records[2]["state"], "completed");
+        assert_eq!(records[2]["collected"], true);
+        assert!(records[2].get("artifact").is_none());
+        assert_eq!(records[2]["reason"], "test");
+        assert_eq!(watch(&fixture.config(), Some(cursor)), page);
+        let empty = watch(&config, Some(&page["next_cursor"]));
+        assert!(watch_kinds(&empty).is_empty());
+        assert_eq!(empty["next_cursor"], page["next_cursor"]);
+        assert_eq!(empty["has_more"], false);
+    }
+
+    #[test]
+    fn watch_seeds_legacy_receipts_and_waits_for_an_older_live_controller() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let control = config.control(ID);
+        private_dir(&control, true).unwrap();
+        let mut old = json!({
+            "id": ID, "worker": config.worker, "account": config.account,
+            "submitter": "fixture-user", "state": "running", "started_ms": 4,
+            "token": TOKEN,
+        });
+        write_receipt(&control, &old).unwrap();
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        lock(&lease, true).unwrap();
+        let original = watch(&config, None);
+        assert!(watch_kinds(&original).is_empty());
+        assert!(read_receipt(&config, ID)
+            .unwrap()
+            .get(events::HISTORY)
+            .is_none());
+
+        old["state"] = json!("completed");
+        old["signal"] = json!(15);
+        write_receipt(&control, &old).unwrap();
+        drop(lease);
+        let page = watch(&fixture.config(), Some(&original["next_cursor"]));
+        assert_eq!(watch_kinds(&page), ["baseline"]);
+        assert_eq!(page["events"][0]["state"], "completed");
+        assert_eq!(page["events"][0]["signal"], 15);
+        assert_eq!(page["events"][0]["topic"], Value::Null);
+        assert!(page["events"][0].get("token").is_none());
+        assert_eq!(watch(&fixture.config(), None), page);
+
+        let control = config.control(TOKEN);
+        private_dir(&control, true).unwrap();
+        old["id"] = json!(TOKEN);
+        old["state"] = json!("running");
+        old["signal"] = Value::Null;
+        write_receipt(&control, &old).unwrap();
+        let lost = watch(&config, Some(&page["next_cursor"]));
+        assert_eq!(watch_kinds(&lost), ["baseline", "uncertain"]);
+        assert_eq!(read_receipt(&config, TOKEN).unwrap()["state"], "uncertain");
+        assert_eq!(watch(&config, Some(&page["next_cursor"])), lost);
+    }
+
+    #[test]
+    fn watch_pages_concurrent_receipts_and_rejects_unrelated_cursors() {
+        let fixture = Fixture::new();
+        let primary = fixture.config();
+        let mut other = fixture.config();
+        other.configured_submitter = Some("other-user".into());
+        let empty = watch(&primary, None);
+        let empty_other = watch(&other, None);
+        assert_ne!(empty["next_cursor"], empty_other["next_cursor"]);
+        stage(
+            &other,
+            "other-user",
+            TOKEN,
+            &json!({
+                "topic": "other user's sample", "reason": "private", "input": "beta\n"
+            }),
+        )
+        .unwrap();
+        let total = crate::watch::MAX_EVENTS_PER_PAGE + 5;
+        std::thread::scope(|scope| {
+            for jobs in [(0..total).step_by(2), (1..total).step_by(2)] {
+                let config = &primary;
+                scope.spawn(move || {
+                    for index in jobs {
+                        stage(
+                            config,
+                            "fixture-user",
+                            &format!("{index:032x}"),
+                            &json!({
+                                "topic": "private sample", "reason": "sample", "input": "alpha\n"
+                            }),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let first = watch(&primary, Some(&empty["next_cursor"]));
+        let second = watch(&fixture.config(), Some(&first["next_cursor"]));
+        assert_eq!(first["has_more"], true);
+        assert_eq!(second["has_more"], false);
+        assert_eq!(watch_kinds(&first).len(), crate::watch::MAX_EVENTS_PER_PAGE);
+        assert_eq!(watch_kinds(&second).len(), 5);
+        let mut ids = std::collections::HashSet::new();
+        for page in [&first, &second] {
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.last().unwrap()["event_id"], page["next_cursor"]);
+            for event in events {
+                assert!(ids.insert(event["job_id"].as_str().unwrap()));
+            }
+        }
+        assert_eq!(ids.len(), total);
+        let other_jobs = watch(&other, Some(&empty_other["next_cursor"]));
+        assert_eq!(watch_kinds(&other_jobs), ["staged"]);
+        assert_eq!(other_jobs["events"][0]["job_id"], TOKEN);
+        assert!(!ids.contains(TOKEN));
+        let independent = Fixture::new();
+        for (config, cursor) in [
+            (&other, first["next_cursor"].clone()),
+            (&independent.config(), empty["next_cursor"].clone()),
+            (&primary, json!("bad cursor")),
+            (&primary, Value::Null),
+            (&primary, json!("f".repeat(64))),
+        ] {
+            let request =
+                json!({"v": 1, "op": "watch", "after": cursor, "submitter": "fixture-user"});
+            assert!(dispatch(config, &request)
+                .unwrap_err()
+                .contains("invalid watch cursor"));
+        }
+    }
+
+    #[test]
+    fn watch_rejects_missing_or_corrupt_sequence_state_with_retained_events() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let original = watch(&config, None);
+        let stream = fs::read_dir(config.root.join("event-streams"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let sequence = fs::read(&stream).unwrap();
+        let mut changed: Value = serde_json::from_slice(&sequence).unwrap();
+        changed["sequence"] = json!(0);
+        fs::write(&stream, changed.to_string()).unwrap();
+        let request = json!({"v": 1, "op": "watch"});
+        assert!(dispatch(&config, &request)
+            .unwrap_err()
+            .contains("integrity check"));
+        fs::remove_file(&stream).unwrap();
+        assert!(dispatch(&config, &request).unwrap_err().contains("missing"));
+        assert!(!stream.exists());
+        output_log(&stream).unwrap().write_all(&sequence).unwrap();
+        assert_eq!(watch(&fixture.config(), None), original);
+    }
+
     #[test]
     fn existing_snapshot_with_an_optional_requester_remains_inspectable_and_discardable() {
         let fixture = Fixture::new();
@@ -1017,7 +1277,7 @@ mod tests {
         });
         let mut receipt = read_receipt(&config, ID).unwrap();
         receipt["requested_by"] = Value::Null;
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         let status = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
         assert_eq!(status["state"], "staged");
         assert!(status["requested_by"].is_null());
@@ -1378,13 +1638,13 @@ mod tests {
         fs::remove_file(config.root.join("registry.lock")).unwrap();
         let mut active = read_receipt(&config, running).unwrap();
         active["state"] = json!("running");
-        publish(&config.control(running), &active).unwrap();
+        write_receipt(&config.control(running), &active).unwrap();
         let lease = controlled_file(&config.control(running).join("lease.lock"), true).unwrap();
         lock(&lease, true).unwrap();
 
         let mut uncertain = read_receipt(&config, stale).unwrap();
         uncertain["state"] = json!("running");
-        publish(&config.control(stale), &uncertain).unwrap();
+        write_receipt(&config.control(stale), &uncertain).unwrap();
         let shared_probe =
             controlled_file(&config.control(stale).join("lease.lock"), true).unwrap();
         flock(&shared_probe, libc::LOCK_SH | libc::LOCK_NB).unwrap();
@@ -1393,7 +1653,7 @@ mod tests {
 
         let mut inactive = read_receipt(&config, cleaned).unwrap();
         inactive["state"] = json!("cleaned");
-        publish(&config.control(cleaned), &inactive).unwrap();
+        write_receipt(&config.control(cleaned), &inactive).unwrap();
         remove_workspace(&config.workspace(cleaned)).unwrap();
 
         let orphan = "cccccccccccccccccccccccccccccccc";
@@ -1524,7 +1784,7 @@ mod tests {
         receipt["state"] = json!("running");
         receipt["token"] = json!(TOKEN);
         receipt["target"] = json!("artifact");
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         let same = json!({"v":1,"op":"launch","id":ID,"token":TOKEN,"target":"artifact"});
         assert_eq!(dispatch(&config, &same).unwrap()["state"], "uncertain");
         let mut changed = same.clone();
@@ -1610,7 +1870,7 @@ mod tests {
         );
         let mut receipt = read_receipt(&config, ID).unwrap();
         receipt["state"] = json!("running");
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
 
         let capture = logs::Capture::init(&control, logs::STDOUT).unwrap();
         let log_file = control.join("stdout.tail");
@@ -1660,14 +1920,14 @@ mod tests {
 
         receipt["state"] = json!("completed");
         receipt["stdout_bytes"] = Value::Null;
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         let incomplete = dispatch(&config, &request).unwrap();
         assert_eq!(incomplete["stdout"]["total_bytes"], Value::Null);
         assert_eq!(incomplete["stdout"]["text"], logs["stdout"]["text"]);
 
         receipt["state"] = json!("cleaned");
         receipt.as_object_mut().unwrap().remove("stdout_bytes");
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         assert_eq!(dispatch(&config, &request).unwrap(), incomplete);
     }
 
@@ -1687,7 +1947,7 @@ mod tests {
             .unwrap();
         let mut receipt = read_receipt(&config, ID).unwrap();
         receipt["stderr_bytes"] = json!(0);
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         let logs = dispatch(&config, &request).unwrap();
         assert_eq!(
             logs["stdout"],
@@ -1703,7 +1963,7 @@ mod tests {
             })
         );
         receipt["stdout_bytes"] = json!(logs::LIMIT + 100);
-        publish(&control, &receipt).unwrap();
+        write_receipt(&control, &receipt).unwrap();
         assert_eq!(
             dispatch(&config, &request).unwrap()["stdout"]["total_bytes"],
             logs::LIMIT + 100
@@ -1802,7 +2062,7 @@ mod tests {
         let mut beta = read_receipt(&config, beta_id).unwrap();
         beta["state"] = json!("running");
         beta["invocations"] = json!(1);
-        publish(&beta_control, &beta).unwrap();
+        write_receipt(&beta_control, &beta).unwrap();
         let release_args = json!({"v":1,"op":"release","id":beta_id,"primary":ID});
         assert!(dispatch(&config, &release_args).is_err());
 
@@ -1823,7 +2083,7 @@ mod tests {
         let mut beta = read_receipt(&config, beta_id).unwrap();
         beta["state"] = json!("completed");
         beta["released_ms"] = Value::Null;
-        publish(&beta_control, &beta).unwrap();
+        write_receipt(&beta_control, &beta).unwrap();
         let recovered = dispatch(&config, &release_args).unwrap();
         assert_eq!(recovered["state"], "completed");
         assert!(recovered["released_ms"].is_number());
