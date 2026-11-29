@@ -208,6 +208,17 @@ behind without a matching receipt. A newly provisioned worker with no
 jobs should report an empty snapshot. Submitter-facing `voff status`
 continues to use the authenticated submitter's view.
 
+The submitter can read one job’s bounded stdout and stderr with
+`voff logs JOB_ID` over its existing pairing. The worker checks job
+ownership before opening either stream and resolves both names within
+the job’s control directory. Show how much output each stream retained
+and whether it came from the beginning or end when truncated.
+
+When a smoke job fails, save its terminal status before requesting
+stderr. Include the returned stderr in the local receipt and display it
+with the outcome. If retrieval fails, report both the known job outcome
+and the command to retry log retrieval for that job.
+
 Keep three timestamps visible: the submitter's last contact with the
 worker, the controller's last observation of the workload process, and
 the last observed work activity with its source. Sources can include

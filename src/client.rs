@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod logs;
+
 const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
 const DISCOVERY_ALIAS: &str = "vog-offload-discovery";
@@ -93,8 +95,26 @@ struct Job {
     staged: bool,
     replay_checked: bool,
     last_terminal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<Diagnosis>,
     verified_digest: Option<String>,
     cleaned: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Diagnosis {
+    outcome: String,
+    retry: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stderr: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct SmokePaths<'a> {
+    receipt: &'a Path,
+    config: Option<&'a Path>,
 }
 
 fn io_error(context: &str, err: io::Error) -> String {
@@ -322,6 +342,7 @@ fn new_job(fixture: &Fixture) -> Result<Job, String> {
         staged: false,
         replay_checked: false,
         last_terminal: None,
+        diagnosis: None,
         verified_digest: None,
         cleaned: None,
     })
@@ -504,7 +525,7 @@ fn stage(
 fn launch(
     transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
     receipt: &mut Receipt,
-    path: &Path,
+    paths: SmokePaths<'_>,
     index: usize,
 ) -> Result<(), String> {
     let job = &receipt.jobs[index];
@@ -519,13 +540,13 @@ fn launch(
         receipt,
         index,
     )?;
-    check_dispatched(&first)?;
+    check_dispatched(transport, receipt, paths, index, first)?;
     let replay = job_result(
         rpc(transport, &receipt.route, request.clone())?,
         receipt,
         index,
     )?;
-    check_dispatched(&replay)?;
+    check_dispatched(transport, receipt, paths, index, replay)?;
     let mut conflict = request;
     conflict["target"] = json!("conflicting-artifact");
     let rejected = rpc(transport, &receipt.route, conflict)?;
@@ -533,13 +554,25 @@ fn launch(
         return Err("worker did not reject conflicting launch arguments".into());
     }
     receipt.jobs[index].replay_checked = true;
-    save(path, receipt)
+    save(paths.receipt, receipt)
 }
 
-fn check_dispatched(value: &Value) -> Result<(), String> {
+fn check_dispatched(
+    transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
+    receipt: &mut Receipt,
+    paths: SmokePaths<'_>,
+    index: usize,
+    value: Value,
+) -> Result<(), String> {
     match value["state"].as_str() {
-        Some("running" | "completed") => Ok(()),
-        Some("uncertain") => Err("worker could not establish execution outcome".into()),
+        Some("running") => Ok(()),
+        Some("completed" | "uncertain") => {
+            let outcome = terminal_outcome(&value);
+            if outcome.is_ok() {
+                return Ok(());
+            }
+            record_terminal(transport, receipt, paths, index, value, outcome)
+        }
         _ => Err("launch did not return an accepted execution".into()),
     }
 }
@@ -554,15 +587,129 @@ fn check_exit(value: &Value) -> Result<(), String> {
         Some(0) => return Err("synthetic build did not run exactly once".into()),
         Some(code) => format!("exited with code {code}"),
         None => match value["signal"].as_u64().filter(|signal| *signal > 0) {
-            Some(signal) => format!("was terminated by signal {signal}"),
+            Some(signal) => {
+                // These signal numbers agree on macOS workers and Linux clients.
+                let name = match signal {
+                    6 => Some("SIGABRT"),
+                    9 => Some("SIGKILL"),
+                    11 => Some("SIGSEGV"),
+                    15 => Some("SIGTERM"),
+                    _ => None,
+                };
+                match name {
+                    Some(name) => format!("was terminated by signal {signal} ({name})"),
+                    None => format!("was terminated by signal {signal}"),
+                }
+            }
             None => "has no recorded exit code or termination signal".into(),
         },
     };
     let job = value["id"].as_str().unwrap_or("unknown");
     let worker = value["worker"].as_str().unwrap_or("unknown");
     Err(format!(
-        "synthetic build job {job} on worker {worker:?} {outcome}. Run sudo voff worker status on that worker to find the job logs."
+        "synthetic build job {job} on worker {worker:?} {outcome}."
     ))
+}
+
+fn terminal_outcome(value: &Value) -> Result<(), String> {
+    if value["state"] == "uncertain" {
+        let job = value["id"].as_str().unwrap_or("unknown");
+        let worker = value["worker"].as_str().unwrap_or("unknown");
+        return Err(format!("worker {worker:?} could not establish the execution outcome of synthetic build job {job}."));
+    }
+    check_exit(value)
+}
+
+fn quote_argument(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._/".contains(&byte))
+    {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn log_retry(receipt: &Receipt, index: usize, config: Option<&Path>) -> String {
+    let id = &receipt.jobs[index].id;
+    let mut command = format!("voff logs {id}");
+    if !receipt.host.is_empty() {
+        command.push_str(&format!(" --host {}", quote_argument(&receipt.host)));
+    }
+    if let Some(config) = config {
+        let absolute = std::path::absolute(config).ok();
+        let config = absolute.as_deref().unwrap_or(config);
+        command.push_str(&format!(
+            " --config {}",
+            quote_argument(&config.to_string_lossy())
+        ));
+    }
+    command
+}
+
+fn record_terminal(
+    transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
+    receipt: &mut Receipt,
+    paths: SmokePaths<'_>,
+    index: usize,
+    value: Value,
+    outcome: Result<(), String>,
+) -> Result<(), String> {
+    receipt.jobs[index].last_terminal = Some(value);
+    let Err(outcome) = outcome else {
+        return save(paths.receipt, receipt);
+    };
+
+    let retry = log_retry(receipt, index, paths.config);
+    let previous_stderr = receipt.jobs[index]
+        .diagnosis
+        .take()
+        .filter(|diagnosis| diagnosis.outcome == outcome)
+        .and_then(|diagnosis| diagnosis.stderr)
+        .filter(|stderr| stderr["available"] == true);
+    receipt.jobs[index].diagnosis = Some(Diagnosis {
+        outcome: outcome.clone(),
+        retry: retry.clone(),
+        stderr: previous_stderr,
+        log_error: None,
+    });
+    // Keep the terminal outcome and retry command even if log retrieval disconnects.
+    if let Err(error) = save(paths.receipt, receipt) {
+        return Err(format!(
+            "{outcome}\nCould not save the failure diagnosis: {error}\nInspect logs with {retry}"
+        ));
+    }
+
+    let job = &mut receipt.jobs[index];
+    let diagnosis = job
+        .diagnosis
+        .as_mut()
+        .expect("terminal diagnosis initialized");
+    if diagnosis.stderr.is_none() {
+        let logs = receipt
+            .submitter
+            .as_deref()
+            .ok_or_else(|| "missing authenticated submitter".to_owned())
+            .and_then(|submitter| logs::fetch(transport, &receipt.route, submitter, &job.id));
+        match logs {
+            Ok(logs) => diagnosis.stderr = Some(logs["stderr"].clone()),
+            Err(error) => diagnosis.log_error = Some(error),
+        }
+    }
+    let diagnostic = match (&diagnosis.stderr, &diagnosis.log_error) {
+        (Some(stderr), _) => logs::render_stream("stderr", stderr),
+        (None, Some(error)) => format!("Could not retrieve stderr: {error}\n"),
+        (None, None) => "Stderr is unavailable\n".into(),
+    };
+    let mut error = format!("{outcome}\n{diagnostic}Inspect logs with {retry}");
+    if let Err(save_error) = save(paths.receipt, receipt) {
+        error.push_str(&format!(
+            "\nCould not update the failure diagnosis: {save_error}"
+        ));
+    }
+    Err(error)
 }
 
 fn status(
@@ -583,7 +730,7 @@ fn status(
 fn wait_completed(
     transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
     receipt: &mut Receipt,
-    path: &Path,
+    paths: SmokePaths<'_>,
     index: usize,
 ) -> Result<(), String> {
     let started = Instant::now();
@@ -591,15 +738,8 @@ fn wait_completed(
         let value = status(transport, receipt, index)?;
         match value["state"].as_str() {
             Some("completed" | "uncertain") => {
-                let completed = value["state"] == "completed";
-                let outcome = if completed {
-                    check_exit(&value)
-                } else {
-                    Err("worker could not establish execution outcome".into())
-                };
-                receipt.jobs[index].last_terminal = Some(value);
-                save(path, receipt)?;
-                return outcome;
+                let outcome = terminal_outcome(&value);
+                return record_terminal(transport, receipt, paths, index, value, outcome);
             }
             Some("running") if started.elapsed() < DEADLINE => {
                 thread::sleep(Duration::from_millis(150))
@@ -614,7 +754,8 @@ fn wait_completed(
 
 fn wait_sibling_started(
     transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
-    receipt: &Receipt,
+    receipt: &mut Receipt,
+    paths: SmokePaths<'_>,
 ) -> Result<(), String> {
     let started = Instant::now();
     loop {
@@ -629,6 +770,12 @@ fn wait_sibling_started(
                 thread::sleep(Duration::from_millis(150))
             }
             Some("running") => return Err("timed out waiting for sibling fixture to start".into()),
+            Some("completed" | "uncertain") => {
+                let outcome = terminal_outcome(&value).and(Err(
+                    "sibling fixture did not stay running before primary dispatch".into(),
+                ));
+                return record_terminal(transport, receipt, paths, 1, value, outcome);
+            }
             _ => return Err("sibling fixture did not stay running before primary dispatch".into()),
         }
     }
@@ -637,15 +784,15 @@ fn wait_sibling_started(
 fn release_sibling(
     transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
     receipt: &mut Receipt,
-    path: &Path,
+    paths: SmokePaths<'_>,
 ) -> Result<(), String> {
     if receipt.sibling_release.is_none() {
         let request =
             json!({"v":1, "op":"release", "id":receipt.jobs[1].id, "primary":receipt.jobs[0].id});
         let release = job_result(rpc(transport, &receipt.route, request)?, receipt, 1)?;
-        check_dispatched(&release)?;
+        check_dispatched(transport, receipt, paths, 1, release.clone())?;
         receipt.sibling_release = Some(release);
-        save(path, receipt)?;
+        save(paths.receipt, receipt)?;
     }
     Ok(())
 }
@@ -693,15 +840,16 @@ fn verify_local(path: &Path, expected: &str) -> Result<(), String> {
 fn collect_and_clean(
     transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
     receipt: &mut Receipt,
-    path: &Path,
+    paths: SmokePaths<'_>,
     index: usize,
 ) -> Result<(), String> {
+    let path = paths.receipt;
     let state = path.parent().ok_or("missing smoke state directory")?;
     let artifact_path = receipt
         .artifact_dir
         .join(format!("{}.artifact", receipt.jobs[index].id));
     if receipt.jobs[index].verified_digest.is_none() {
-        wait_completed(transport, receipt, path, index)?;
+        wait_completed(transport, receipt, paths, index)?;
         let job = &receipt.jobs[index];
         let request = json!({"v":1, "op":"collect", "id":job.id});
         // Interrupt local collection before committing any bytes or verification.
@@ -872,6 +1020,7 @@ fn prepare_artifacts(artifacts: &Path, state: &Path, create: bool) -> Result<boo
 
 fn smoke_with(
     configured: Configured,
+    config: Option<&Path>,
     resume: Option<&Path>,
     handoff: bool,
     mut transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
@@ -890,6 +1039,10 @@ fn smoke_with(
         let directory = root.join(random_id()?);
         create_run(&directory)?;
         directory.join("receipt.json")
+    };
+    let paths = SmokePaths {
+        receipt: &path,
+        config,
     };
     let state = path.parent().ok_or("missing smoke state directory")?;
     if !storage_dir(state, private_storage_access(&state_dir), false, false)? {
@@ -955,9 +1108,9 @@ fn smoke_with(
     for index in 0..receipt.jobs.len() {
         stage(&mut transport, &mut receipt, &path, index)?;
     }
-    launch(&mut transport, &mut receipt, &path, 1)?;
+    launch(&mut transport, &mut receipt, paths, 1)?;
     if !receipt.jobs[0].replay_checked {
-        wait_sibling_started(&mut transport, &receipt)?;
+        wait_sibling_started(&mut transport, &mut receipt, paths)?;
     }
     if handoff {
         let first = rpc(
@@ -965,13 +1118,14 @@ fn smoke_with(
             &receipt.route,
             launch_request(&receipt.jobs[0]),
         )?;
-        check_dispatched(&job_result(first, &receipt, 0)?)?;
+        let first = job_result(first, &receipt, 0)?;
+        check_dispatched(&mut transport, &mut receipt, paths, 0, first)?;
         return Ok((path, artifacts));
     }
-    launch(&mut transport, &mut receipt, &path, 0)?;
-    collect_and_clean(&mut transport, &mut receipt, &path, 0)?;
-    release_sibling(&mut transport, &mut receipt, &path)?;
-    collect_and_clean(&mut transport, &mut receipt, &path, 1)?;
+    launch(&mut transport, &mut receipt, paths, 0)?;
+    collect_and_clean(&mut transport, &mut receipt, paths, 0)?;
+    release_sibling(&mut transport, &mut receipt, paths)?;
+    collect_and_clean(&mut transport, &mut receipt, paths, 1)?;
     let overlap = execution_overlap(&receipt);
     receipt.overlap = Some(if overlap { "observed" } else { "unverified" }.into());
     save(&path, &receipt)?;
@@ -989,9 +1143,9 @@ pub fn smoke(
     host: Option<&str>,
     resume: Option<&Path>,
 ) -> Result<(), String> {
-    let (config, settings) = resolve_config(config, host)?;
+    let (_, settings) = resolve_config(config, host)?;
     let host = settings.host.clone();
-    let (path, artifacts) = smoke_with(settings, resume, resume.is_none(), ssh)?;
+    let (path, artifacts) = smoke_with(settings, config, resume, resume.is_none(), ssh)?;
     if resume.is_none() {
         // Start a new submitter process after accepting the launch without
         // recording its acknowledgement. It can use only the durable request.
@@ -1002,9 +1156,10 @@ pub fn smoke(
         if !host.is_empty() {
             command.arg("--host").arg(host);
         }
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
+        }
         let status = command
-            .arg("--config")
-            .arg(config)
             .arg("--resume")
             .arg(&path)
             .status()
@@ -1267,7 +1422,11 @@ mod tests {
         let job = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         for (code, signal, outcome) in [
             (json!(75), Value::Null, "exited with code 75"),
-            (Value::Null, json!(6), "was terminated by signal 6"),
+            (
+                Value::Null,
+                json!(6),
+                "was terminated by signal 6 (SIGABRT)",
+            ),
             (
                 Value::Null,
                 Value::Null,
@@ -1280,7 +1439,6 @@ mod tests {
             assert!(error.contains(job), "{error}");
             assert!(error.contains("fixture-worker"), "{error}");
             assert!(error.contains(outcome), "{error}");
-            assert!(error.contains("sudo voff worker status"), "{error}");
         }
     }
 
@@ -1516,7 +1674,13 @@ mod tests {
         handoff: bool,
         transport: impl FnMut(&Route, &Value) -> Result<Value, String>,
     ) -> Result<(PathBuf, PathBuf), String> {
-        smoke_with(configured(config, Some(host))?, resume, handoff, transport)
+        smoke_with(
+            configured(config, Some(host))?,
+            Some(config),
+            resume,
+            handoff,
+            transport,
+        )
     }
 
     fn only_receipt(root: &Path) -> PathBuf {
@@ -1542,6 +1706,122 @@ mod tests {
         let output = worker.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
         Ok(serde_json::from_slice(&output.stdout).unwrap())
+    }
+
+    fn fixture_worker_binary() -> PathBuf {
+        env::var_os("VOG_TEST_BINARY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                env::current_exe()
+                    .unwrap()
+                    .ancestors()
+                    .skip(1)
+                    .map(|dir| dir.join("vog-offload"))
+                    .find(|candidate| candidate.is_file())
+                    .expect("build the worker binary alongside the client test")
+            })
+    }
+
+    #[test]
+    fn failed_smoke_persists_outcome_before_fetching_worker_stderr() {
+        let binary = fixture_worker_binary();
+        let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+        assert!(account.status.success());
+        let account = std::str::from_utf8(&account.stdout).unwrap().trim();
+        for interrupt_logs in [false, true] {
+            let temp = Temp::new();
+            let config = client_config(&temp.0, account);
+            let explicit = temp.0.join("operator's client.json");
+            fs::copy(&config, &explicit).unwrap();
+            let launcher = temp.0.join("fail-fixture");
+            fs::write(
+                &launcher,
+                b"#!/bin/sh\nprintf 'synthetic launcher stderr\\n' >&2\nexit 23\n",
+            )
+            .unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            let worker_config = temp.0.join("worker.json");
+            fs::write(
+                &worker_config,
+                json!({
+                    "state_dir": temp.0.join("worker"), "worker": "worker-fixture",
+                    "submitter": "fixture-identity", "account": account, "launcher": launcher,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut fetched = false;
+            let explicit_config = (!interrupt_logs).then_some(explicit.as_path());
+            let configuration = configured(&explicit, Some("synthetic")).unwrap();
+            let error = smoke_with(configuration, explicit_config, None, false, |_, request| {
+                if request["op"] == "logs" {
+                    fetched = true;
+                    let receipt: Receipt = read_record(&only_receipt(&temp.0)).unwrap();
+                    let sibling = &receipt.jobs[1];
+                    assert_eq!(request["id"], sibling.id);
+                    assert_eq!(sibling.last_terminal.as_ref().unwrap()["exit_code"], 23);
+                    let diagnosis = sibling.diagnosis.as_ref().unwrap();
+                    assert!(diagnosis.outcome.contains("exited with code 23"));
+                    assert!(diagnosis.stderr.is_none());
+                    if interrupt_logs {
+                        return Err("test disconnect during log fetch".into());
+                    }
+                }
+                if request["op"] == "status" {
+                    let receipt: Receipt = read_record(&only_receipt(&temp.0)).unwrap();
+                    assert_eq!(request["id"], receipt.jobs[1].id);
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    loop {
+                        let response = local_worker(&binary, &worker_config, request)?;
+                        if response["result"]["state"] != "running" {
+                            return Ok(response);
+                        }
+                        assert!(Instant::now() < deadline, "failing fixture did not exit");
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                local_worker(&binary, &worker_config, request)
+            })
+            .unwrap_err();
+            assert!(fetched, "{error}");
+            let receipt: Receipt = read_record(&only_receipt(&temp.0)).unwrap();
+            let sibling = &receipt.jobs[1];
+            let diagnosis = sibling.diagnosis.as_ref().unwrap();
+            assert!(receipt.jobs[0].last_terminal.is_none());
+            assert!(receipt.jobs[0].diagnosis.is_none());
+            assert!(error.contains(&sibling.id), "{error}");
+            assert!(error.contains("worker-fixture"), "{error}");
+            assert!(error.contains("exited with code 23"), "{error}");
+            let mut retry = format!("voff logs {} --host synthetic", sibling.id);
+            if explicit_config.is_some() {
+                retry.push_str(&format!(
+                    " --config '{}/operator'\\''s client.json'",
+                    temp.0.display()
+                ));
+            }
+            assert_eq!(diagnosis.retry, retry);
+            assert!(error.contains(&retry), "{error}");
+            if interrupt_logs {
+                assert!(error.contains("Could not retrieve stderr"), "{error}");
+                assert!(
+                    error.contains("test disconnect during log fetch"),
+                    "{error}"
+                );
+                assert!(diagnosis.stderr.is_none());
+                assert!(diagnosis
+                    .log_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("test disconnect during log fetch"));
+            } else {
+                assert!(error.contains("synthetic launcher stderr\n"), "{error}");
+                assert_eq!(
+                    diagnosis.stderr.as_ref().unwrap()["text"],
+                    "synthetic launcher stderr\n"
+                );
+                assert!(diagnosis.log_error.is_none());
+            }
+        }
     }
 
     #[test]
@@ -1616,17 +1896,7 @@ mod tests {
     #[test]
     fn real_worker_recovers_in_fresh_submitters() {
         let temp = Temp::new();
-        let binary = env::var_os("VOG_TEST_BINARY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                env::current_exe()
-                    .unwrap()
-                    .ancestors()
-                    .skip(1)
-                    .map(|dir| dir.join("vog-offload"))
-                    .find(|candidate| candidate.is_file())
-                    .expect("build the worker binary alongside the client test")
-            });
+        let binary = fixture_worker_binary();
         let account_query = Command::new("/usr/bin/id").arg("-un").output().unwrap();
         assert!(account_query.status.success());
         let account = std::str::from_utf8(&account_query.stdout).unwrap().trim();

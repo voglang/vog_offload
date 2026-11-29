@@ -38,6 +38,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
+| Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
 
@@ -98,6 +99,20 @@ After an interruption, restart it with the same configuration and add
 state directory and the verified artifacts go in the configured artifact
 directory. If a build exited with an error, fix the worker and start a
 fresh smoke. Resuming the old receipt reports the recorded build result.
+
+When a job fails, the smoke check requests its stderr, prints it with the
+recorded outcome, and saves the diagnostic in the local receipt. If the
+connection drops, you can fetch the output for that same job after
+reconnecting. For example, on the submitter, run:
+
+```sh
+voff logs JOB_ID --host RavenBook
+```
+
+Each stream retains up to 16 KiB. New jobs retain the most recent bytes.
+For jobs captured by an older worker, the available bytes come from the
+beginning of the stream. Reprovision the worker with the updated binary
+to read either format over the existing pairing.
 
 The first build produces known bytes from its staged input. The sibling
 fixture waits for a release marker so the smoke can observe it running

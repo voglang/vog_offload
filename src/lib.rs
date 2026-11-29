@@ -21,6 +21,7 @@ On the submitter
   voff submitter pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
+  voff logs JOB_ID [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
@@ -31,7 +32,8 @@ On the worker as administrator
   sudo voff worker revoke submitter [--name NAME] [--preview]
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
-With one paired worker, status, jobs and smoke use it by default.
+Logs shows retained stdout and stderr for one job.
+With one paired worker, status, jobs, logs and smoke use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
 Use --name NAME for the role being provisioned. Provisioning, sharing keys
@@ -53,6 +55,14 @@ With one paired worker, smoke uses it by default. Select a worker with
 If that file contains multiple workers, use --host NAME to select one.
 To continue an interrupted lifecycle smoke, pass --resume RECEIPT and use
 the same worker and configuration.";
+
+const LOGS_USAGE: &str = "\
+Usage: voff logs JOB_ID [--host NAME] [--config CLIENT.json]
+
+Show retained stdout and stderr for one of your jobs. The heading identifies
+whether a stream is unavailable or contains only part of the original output.
+With one paired worker, logs uses it by default. Select a worker with --host NAME
+or use --config CLIENT.json for an external client configuration.";
 
 const SUBMITTER_USAGE: &str = "\
 Run on the submitter as the regular user.
@@ -195,6 +205,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [] => println!("{USAGE}"),
         [arg] if is_help(arg) => println!("{USAGE}"),
         [arg] if arg == "--version" => println!("{program} {}", env!("CARGO_PKG_VERSION")),
+        [arg] if arg == "__check-job-logs" => return Ok(()),
         [role] if role == "worker" => println!("{WORKER_USAGE}"),
         [role] if role == "submitter" => println!("{SUBMITTER_USAGE}"),
         [role, flag] if role == "worker" && is_help(flag) => println!("{WORKER_USAGE}"),
@@ -284,6 +295,16 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
             let args = options(opts, false)?;
             return client::inspect(args.config, args.host, job);
         }
+        [cmd, args @ ..] if cmd == "logs" => {
+            let (job, opts) = leading_positional(args);
+            if matches!(opts, [flag] if is_help(flag)) {
+                println!("{LOGS_USAGE}");
+            } else {
+                let job = job.ok_or_else(|| format!("missing JOB_ID\n{LOGS_USAGE}"))?;
+                let args = options(opts, false)?;
+                return client::logs::show(args.config, args.host, job);
+            }
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -337,6 +358,33 @@ mod tests {
     fn enrollment_host_key_capability_probe_runs_without_starting_the_listener() {
         let args = ["__enrollment-serve".into(), "--check-host-key".into()];
         assert!(run(&args, "voff").is_ok());
+    }
+
+    #[test]
+    fn job_log_capability_probe_takes_no_arguments() {
+        let args = ["__check-job-logs".into()];
+        assert!(run(&args, "voff").is_ok());
+        assert!(run(&[args[0].clone(), "extra".into()], "voff").is_err());
+    }
+
+    #[test]
+    fn logs_help_needs_no_configuration_and_logs_require_a_valid_job_id() {
+        for args in [
+            vec!["logs", "--help"],
+            vec!["logs", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "-h"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            assert!(run(&args, "voff").is_ok());
+        }
+        let missing = run(&["logs".into(), "--host".into(), "fixture".into()], "voff").unwrap_err();
+        assert!(missing.contains("missing JOB_ID"), "{missing}");
+        let args = vec!["logs", "invalid", "--config", "/unreadable-client-config"];
+        let args: Vec<_> = args.into_iter().map(String::from).collect();
+        let invalid = run(&args, "voff").unwrap_err();
+        assert!(
+            invalid.contains("32 lowercase hexadecimal characters"),
+            "{invalid}"
+        );
     }
 
     #[test]

@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod logs;
 mod status;
 pub(crate) use status::local_status;
 
 const REQUEST_LIMIT: u64 = 8192;
 const ARTIFACT_LIMIT: u64 = 4096;
-const LOG_LIMIT: u64 = 16384;
 const LEASE_ENV: &str = "VOG_OFFLOAD_EXECUTION_LEASE";
 
 struct Config {
@@ -462,30 +462,6 @@ fn output_log(path: &Path) -> Result<File, String> {
         .map_err(err)
 }
 
-fn capture(mut input: impl Read, mut log: File) -> io::Result<u64> {
-    let mut buffer = [0u8; 4096];
-    let mut total: u64 = 0;
-    let mut write_error = None;
-    loop {
-        let length = input.read(&mut buffer)?;
-        if length == 0 {
-            break;
-        }
-        let retain = length.min(LOG_LIMIT.saturating_sub(total) as usize);
-        if retain != 0 && write_error.is_none() {
-            if let Err(error) = log.write_all(&buffer[..retain]) {
-                write_error = Some(error);
-            }
-        }
-        total = total.saturating_add(length as u64);
-    }
-    if let Some(error) = write_error {
-        return Err(error);
-    }
-    log.sync_all()?;
-    Ok(total)
-}
-
 fn mark_invocation(control: &Path) -> Result<usize, String> {
     let path = control.join("invocations.log");
     let file = OpenOptions::new()
@@ -502,7 +478,7 @@ fn mark_invocation(control: &Path) -> Result<usize, String> {
     sync_dir(control)?;
     let mut log = String::new();
     controlled_file(&path, false)?
-        .take(LOG_LIMIT)
+        .take(logs::LIMIT as u64)
         .read_to_string(&mut log)
         .map_err(err)?;
     Ok(log.lines().count())
@@ -536,8 +512,8 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         receipt["claimed_ms"] = json!(millis());
         publish(&control, &receipt)?;
     }
-    let stdout_log = output_log(&control.join("stdout.log"))?;
-    let stderr_log = output_log(&control.join("stderr.log"))?;
+    let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
+    let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
     let launched = Command::new(&config.launcher)
         .arg(&workspace)
         .current_dir(&workspace)
@@ -568,8 +544,8 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         .stderr
         .take()
         .ok_or("missing launcher stderr pipe")?;
-    let stdout = std::thread::spawn(move || capture(stdout, stdout_log));
-    let stderr = std::thread::spawn(move || capture(stderr, stderr_log));
+    let stdout = std::thread::spawn(move || stdout_log.run(stdout));
+    let stderr = std::thread::spawn(move || stderr_log.run(stderr));
     {
         let _registry = registry(&config)?;
         receipt["started_ms"] = json!(started);
@@ -775,6 +751,9 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
         return Ok(
             json!({"worker": config.worker, "submitter": submitter, "account": config.account}),
         );
+    }
+    if op == "logs" {
+        return logs::inspect(config, submitter, job_id(request)?);
     }
     let _registry = registry(config)?;
     if op == "list" {
@@ -1110,23 +1089,176 @@ mod tests {
     }
 
     #[test]
-    fn private_logs_are_bounded_and_invocations_are_counted_from_markers() {
+    fn job_list_keeps_logs_private_and_counts_invocation_markers() {
         let fixture = Fixture::new();
         let config = fixture.stage();
         let control = config.control(ID);
-        let log_path = control.join("stdout.log");
-        let log = output_log(&log_path).unwrap();
-        let size = LOG_LIMIT as usize + 111;
-        assert_eq!(
-            capture(io::Cursor::new(vec![b'x'; size]), log).unwrap(),
-            size as u64
-        );
-        assert_eq!(fs::metadata(&log_path).unwrap().len(), LOG_LIMIT);
+        logs::Capture::init(&control, logs::STDOUT)
+            .unwrap()
+            .run(&b"private output"[..])
+            .unwrap();
         assert_eq!(mark_invocation(&control).unwrap(), 1);
         assert_eq!(mark_invocation(&control).unwrap(), 2);
         let visible = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
         assert!(visible["jobs"][0].get("stdout").is_none());
         assert!(visible["jobs"][0].get("input").is_none());
+    }
+
+    #[test]
+    fn logs_show_a_bounded_tail_during_capture_and_keep_open_snapshots_consistent() {
+        use std::sync::mpsc::{self, Receiver, Sender};
+        use std::time::Duration;
+
+        struct ControlledRead {
+            chunks: Receiver<Vec<u8>>,
+            waiting: Sender<()>,
+        }
+
+        impl Read for ControlledRead {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                self.waiting.send(()).unwrap();
+                let chunk = self.chunks.recv().unwrap_or_default();
+                output[..chunk.len()].copy_from_slice(&chunk);
+                Ok(chunk.len())
+            }
+        }
+
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let control = config.control(ID);
+        let request = json!({"v":1,"op":"logs","id":ID});
+        let absent = dispatch(&config, &request).unwrap();
+        assert_eq!(
+            absent["stdout"],
+            json!({
+                "text": "", "bytes": 0, "total_bytes": null, "retention": "tail", "available": false,
+            })
+        );
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["state"] = json!("running");
+        publish(&control, &receipt).unwrap();
+
+        let capture = logs::Capture::init(&control, logs::STDOUT).unwrap();
+        let log_file = control.join("stdout.tail");
+        let prior = File::open(&log_file).unwrap();
+        let (sender, chunks) = mpsc::channel();
+        let (waiting, ready) = mpsc::channel();
+        let writer = std::thread::spawn(move || capture.run(ControlledRead { chunks, waiting }));
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        for byte in b"abcde" {
+            sender.send(vec![*byte; 4096]).unwrap();
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let final_output = "last line\n";
+        sender.send(final_output.as_bytes().to_vec()).unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let total = 5 * 4096 + final_output.len();
+        let logs = dispatch(&config, &request).unwrap();
+        assert_eq!(logs["id"], ID);
+        assert_eq!(logs["worker"], config.worker);
+        assert_eq!(logs["account"], config.account);
+        assert_eq!(logs["submitter"], "fixture-user");
+        assert_eq!(
+            logs["stdout"]["text"],
+            "b".repeat(4096 - final_output.len())
+                + &"c".repeat(4096)
+                + &"d".repeat(4096)
+                + &"e".repeat(4096)
+                + final_output
+        );
+        assert_eq!(logs["stdout"]["bytes"], logs::LIMIT);
+        assert_eq!(logs["stdout"]["total_bytes"], total);
+        assert_eq!(logs["stdout"]["retention"], "tail");
+        assert_eq!(logs["stdout"]["available"], true);
+        assert_eq!(logs["stderr"], absent["stderr"]);
+        assert_eq!(
+            fs::metadata(&log_file).unwrap().len(),
+            logs::LIMIT as u64 + 8
+        );
+        assert!(!control.join("stdout.tail.new").exists());
+        assert_eq!(prior.metadata().unwrap().nlink(), 0);
+        let mut earlier = Vec::new();
+        (&prior).read_to_end(&mut earlier).unwrap();
+        assert_eq!(earlier, 0u64.to_be_bytes());
+        drop(sender);
+        assert_eq!(writer.join().unwrap().unwrap(), total as u64);
+        assert_eq!(dispatch(&config, &request).unwrap(), logs);
+
+        receipt["state"] = json!("completed");
+        receipt["stdout_bytes"] = Value::Null;
+        publish(&control, &receipt).unwrap();
+        let incomplete = dispatch(&config, &request).unwrap();
+        assert_eq!(incomplete["stdout"]["total_bytes"], Value::Null);
+        assert_eq!(incomplete["stdout"]["text"], logs["stdout"]["text"]);
+
+        receipt["state"] = json!("cleaned");
+        receipt.as_object_mut().unwrap().remove("stdout_bytes");
+        publish(&control, &receipt).unwrap();
+        assert_eq!(dispatch(&config, &request).unwrap(), incomplete);
+    }
+
+    #[test]
+    fn logs_label_legacy_prefixes_and_refuse_unsafe_files() {
+        let fixture = Fixture::new();
+        let config = fixture.completed();
+        let control = config.control(ID);
+        let request = json!({"v":1,"op":"logs","id":ID});
+        let legacy = control.join("stdout.log");
+        let mut bytes = vec![b'o'; logs::LIMIT];
+        bytes[logs::LIMIT - 1] = 0xff;
+        output_log(&legacy).unwrap().write_all(&bytes).unwrap();
+        logs::Capture::init(&control, logs::STDERR)
+            .unwrap()
+            .run(&b""[..])
+            .unwrap();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["stderr_bytes"] = json!(0);
+        publish(&control, &receipt).unwrap();
+        let logs = dispatch(&config, &request).unwrap();
+        assert_eq!(
+            logs["stdout"],
+            json!({
+                "text": "o".repeat(logs::LIMIT - 1) + "\u{fffd}", "bytes": logs::LIMIT,
+                "total_bytes": null, "retention": "prefix", "available": true,
+            })
+        );
+        assert_eq!(
+            logs["stderr"],
+            json!({
+                "text": "", "bytes": 0, "total_bytes": 0, "retention": "tail", "available": true,
+            })
+        );
+        receipt["stdout_bytes"] = json!(logs::LIMIT + 100);
+        publish(&control, &receipt).unwrap();
+        assert_eq!(
+            dispatch(&config, &request).unwrap()["stdout"]["total_bytes"],
+            logs::LIMIT + 100
+        );
+
+        let outside = fixture.directory.join("outside");
+        output_log(&outside)
+            .unwrap()
+            .write_all(b"private sentinel")
+            .unwrap();
+        fs::remove_file(&legacy).unwrap();
+        for linked in [false, true] {
+            if linked {
+                fs::hard_link(&outside, &legacy).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&outside, &legacy).unwrap();
+            }
+            assert!(dispatch(&config, &request).is_err());
+            fs::remove_file(&legacy).unwrap();
+        }
+        let invalid_tail = control.join("stdout.tail");
+        output_log(&invalid_tail)
+            .unwrap()
+            .write_all(&3u64.to_be_bytes())
+            .unwrap();
+        assert!(dispatch(&config, &request)
+            .unwrap_err()
+            .contains("does not match its byte count"));
+        assert_eq!(fs::read(&outside).unwrap(), b"private sentinel");
     }
 
     #[test]
@@ -1158,7 +1290,7 @@ mod tests {
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0]["id"], own_id);
             assert_eq!(jobs[0]["submitter"], own_owner);
-            for op in ["status", "collect", "clean", "launch", "stage"] {
+            for op in ["status", "logs", "collect", "clean", "launch", "stage"] {
                 let response = dispatch(
                     config,
                     &json!({

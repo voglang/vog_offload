@@ -372,7 +372,7 @@ case "$*" in
     'bootout system/org.voglang.voff-enrollment')
         [ -f "$FIXTURE/account/enrollment-loaded" ]
         "$FIXTURE/install/vog-offload" __enrollment-serve --check
-        ! "$FIXTURE/install/vog-offload" __enrollment-serve --check-host-key
+        ! "$FIXTURE/install/vog-offload" __check-job-logs
         if [ "${FAIL_ENROLLMENT_BOOTOUT-}" = yes ]; then exit 99; fi
         rm "$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-stops"
@@ -1066,7 +1066,7 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
     let stops = fixture.root.join("account/enrollment-stops");
     let ledger = fixture.root.join("install/authorized_keys");
     let ledger_before = fs::read(&ledger).unwrap();
-    let old_controller = b"#!/bin/sh\n[ \"$*\" = '__enrollment-serve --check' ]\n";
+    let old_controller = b"#!/bin/sh\ncase \"$*\" in '__enrollment-serve --check'|'__enrollment-serve --check-host-key') exit 0;; *) exit 1;; esac\n";
     fs::write(&controller, old_controller).unwrap();
 
     let preview = fixture
@@ -1076,7 +1076,10 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    assert!(plan.contains("to add tailnet host-key discovery"), "{plan}");
+    assert!(
+        plan.contains("for tailnet pairing and authenticated job logs"),
+        "{plan}"
+    );
     assert!(plan.contains("TCP port 41773 as voffworker"), "{plan}");
     assert!(plan.contains("Restart the enrollment listener"), "{plan}");
     assert_eq!(fs::read(&controller).unwrap(), old_controller);
