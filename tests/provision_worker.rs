@@ -184,6 +184,8 @@ case "$target" in
     "$FIXTURE"*)
         uid=0 gid=0
         case "$target" in
+            "$FIXTURE/library/Application Support") owner=application-support-owner ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff") owner=install-owner ;;
             "$FIXTURE/data/home") owner=home-owner ;;
             "$FIXTURE/data/state") owner=state-owner ;;
             "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
@@ -199,10 +201,23 @@ case "$target" in
             "%u %g %Lp %l") set -- "$1" "$uid $gid %Lp %l" "$3" ;;
             "%u %g %Lp") set -- "$1" "$uid $gid %Lp" "$3" ;;
             %u) set -- "$1" "$uid" "$3" ;;
+            %g) set -- "$1" "$gid" "$3" ;;
         esac
         ;;
 esac
 exec /usr/bin/stat "$@"
+"#,
+        );
+        fixture.tool(
+            "mkdir",
+            r#"
+/bin/mkdir "$@"
+target=${*: -1}
+if [ "$target" = "$FIXTURE/library/Application Support/org.voglang.voff" ] &&
+    [ -f "$FIXTURE/account/application-support-owner" ]; then
+    read -r uid gid <"$FIXTURE/account/application-support-owner"
+    printf '0 %s\n' "$gid" >"$FIXTURE/account/install-owner"
+fi
 "#,
         );
         fixture.tool(
@@ -212,6 +227,11 @@ exec /usr/bin/stat "$@"
 target=$2
 if [ "$target" = . ]; then target=$PWD; fi
 case "$target" in
+    "$FIXTURE/library/Application Support/org.voglang.voff")
+        owner=install-owner
+        [ "${FAIL_INSTALL_GROUP_REPAIR-no}" = no ]
+        printf '%s\n' "$1" >>"$FIXTURE/account/install-owner-edits"
+        ;;
     "$FIXTURE/data/home") owner=home-owner ;;
     "$FIXTURE/data/state") owner=state-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
@@ -248,6 +268,12 @@ if [ "${FIXTURE_REPLACE_REVIEWED_HOME-no}" = yes ]; then
     /bin/mv "$FIXTURE/data/home" "$FIXTURE/data/reviewed-home"
     /bin/mkdir -m 700 "$FIXTURE/data/home"
     printf '%s\n' 'replacement marker' >"$FIXTURE/data/home/replacement"
+fi
+if [ "${FIXTURE_REPLACE_REVIEWED_INSTALL-no}" = yes ]; then
+    [ "$*" = '-s -t 0 8' ]
+    install="$FIXTURE/library/Application Support/org.voglang.voff"
+    /bin/mv "$install" "$FIXTURE/reviewed-install"
+    /bin/mkdir -m 755 "$install"
 fi
 if [ -n "${FIXTURE_REPLACEMENT_RECIPE-}" ]; then
     [ "$*" = '-s -t 0 8' ]
@@ -2125,6 +2151,198 @@ fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() 
         .contains("refusing to use the existing voffworker account"));
     assert!(!members.exists());
     assert_eq!(fixture.ssh_edits(), 0);
+}
+
+#[test]
+fn worker_normalizes_the_inherited_installation_group_on_first_apply() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    let parent_owner = fixture.root.join("account/application-support-owner");
+    fs::write(&parent_owner, "0 80\n").unwrap();
+    let install_owner = fixture.root.join("account/install-owner");
+    let edits = fixture.root.join("account/install-owner-edits");
+    let install = fixture.install();
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(!install.exists());
+    assert!(!install_owner.exists());
+    assert!(!edits.exists());
+    assert!(!fixture.root.join("library/.voff.lock").exists());
+
+    let applied = fixture.run(None);
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(String::from_utf8_lossy(&applied.stdout).contains("Worker installation applied."));
+    assert_eq!(fs::read_to_string(&parent_owner).unwrap(), "0 80\n");
+    assert_eq!(fs::read_to_string(&install_owner).unwrap(), "0 0\n");
+    assert_eq!(fs::metadata(&install).unwrap().mode() & 0o7777, 0o755);
+    assert_eq!(fs::read_to_string(&edits).unwrap(), "0:0\n");
+    assert!(install.join("worker.json").is_file());
+}
+
+#[test]
+fn worker_retries_an_empty_installation_directory_with_the_inherited_group() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    let parent_owner = fixture.root.join("account/application-support-owner");
+    fs::write(&parent_owner, "0 80\n").unwrap();
+    let install_owner = fixture.root.join("account/install-owner");
+    let edits = fixture.root.join("account/install-owner-edits");
+    let install = fixture.install();
+
+    let interrupted = fixture.run(Some("FAIL_INSTALL_GROUP_REPAIR"));
+    assert!(!interrupted.status.success(), "{interrupted:?}");
+    assert_eq!(fs::read_to_string(&install_owner).unwrap(), "0 80\n");
+    assert!(fs::read_dir(&install).unwrap().next().is_none());
+    let metadata = fs::metadata(&install).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o755);
+
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains(&format!(
+            "Repair worker installation {} from UID 0, GID 80, mode 0755 to root:wheel (UID 0, GID 0), mode 0755",
+            install.display()
+        )),
+        "{plan}"
+    );
+    assert!(plan.contains("Preview only"), "{plan}");
+    assert_eq!(fs::read_to_string(&install_owner).unwrap(), "0 80\n");
+    assert_eq!(fs::metadata(&install).unwrap().ino(), metadata.ino());
+    assert!(fs::read_dir(&install).unwrap().next().is_none());
+    assert!(!edits.exists());
+
+    let applied = fixture.run(None);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(fs::read_to_string(&parent_owner).unwrap(), "0 80\n");
+    assert_eq!(fs::read_to_string(&install_owner).unwrap(), "0 0\n");
+    assert_eq!(fs::metadata(&install).unwrap().ino(), metadata.ino());
+    assert_eq!(fs::metadata(&install).unwrap().mode() & 0o7777, 0o755);
+    assert!(install.join("worker.json").is_file());
+
+    let repeated = fixture.run(None);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes applied."));
+    assert_eq!(fs::read_to_string(&edits).unwrap(), "0:0\n");
+}
+
+#[test]
+fn worker_refuses_unsafe_candidates_for_installation_group_repair() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (uid, gid, mode, kind) in [
+        (501, 80, 0o755, "foreign owner"),
+        (0, 20, 0o755, "unrelated group"),
+        (0, 80, 0o775, "group-writable"),
+        (0, 80, 0o757, "world-writable"),
+        (0, 80, 0o750, "unexpected mode"),
+        (0, 80, 0o755, "nonempty"),
+        (0, 80, 0o755, "ACL"),
+        (0, 80, 0o755, "symbolic link"),
+    ] {
+        let fixture = WorkerFixture::new();
+        fs::write(
+            fixture.root.join("account/application-support-owner"),
+            "0 80\n",
+        )
+        .unwrap();
+        let install = fixture.install();
+        let ids = format!("{uid} {gid}\n");
+        let install_owner = fixture.root.join("account/install-owner");
+        fs::write(&install_owner, &ids).unwrap();
+        let directory = if kind == "symbolic link" {
+            let target = fixture.root.join("linked-install");
+            fs::create_dir(&target).unwrap();
+            symlink(&target, &install).unwrap();
+            target
+        } else {
+            fs::create_dir(&install).unwrap();
+            install.clone()
+        };
+        fs::set_permissions(&directory, Permissions::from_mode(mode)).unwrap();
+        if kind == "nonempty" {
+            fs::write(install.join(".unexpected"), b"preserve this file\n").unwrap();
+        }
+        if kind == "ACL" {
+            let output = Command::new("/bin/chmod")
+                .args(["+a", "everyone allow list"])
+                .arg(&install)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+
+        let rejected = fixture.run(None);
+        assert!(!rejected.status.success(), "{kind}: {rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(install.to_str().unwrap()),
+            "{kind}: {rejected:?}"
+        );
+        assert_eq!(fs::read_to_string(&install_owner).unwrap(), ids, "{kind}");
+        assert_eq!(
+            fs::metadata(&install).unwrap().mode() & 0o7777,
+            mode,
+            "{kind}"
+        );
+        assert!(
+            !fixture.root.join("account/install-owner-edits").exists(),
+            "{kind}"
+        );
+        assert!(!fixture.root.join("library/.voff.lock").exists(), "{kind}");
+        assert!(!fixture.root.join("account/user").exists(), "{kind}");
+        if kind == "nonempty" {
+            assert_eq!(
+                fs::read(install.join(".unexpected")).unwrap(),
+                b"preserve this file\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_refuses_when_the_reviewed_installation_directory_is_replaced() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = WorkerFixture::new();
+    fs::write(
+        fixture.root.join("account/application-support-owner"),
+        "0 80\n",
+    )
+    .unwrap();
+    let install = fixture.install();
+    DirBuilder::new().mode(0o755).create(&install).unwrap();
+    let install_owner = fixture.root.join("account/install-owner");
+    fs::write(&install_owner, "0 80\n").unwrap();
+    let inode = fs::metadata(&install).unwrap().ino();
+
+    let raced = fixture.run(Some("FIXTURE_REPLACE_REVIEWED_INSTALL"));
+    assert!(!raced.status.success(), "{raced:?}");
+    assert!(
+        String::from_utf8_lossy(&raced.stderr).contains("changed after preview"),
+        "{raced:?}"
+    );
+    let reviewed = fixture.root.join("reviewed-install");
+    assert_eq!(fs::metadata(&reviewed).unwrap().ino(), inode);
+    assert_ne!(fs::metadata(&install).unwrap().ino(), inode);
+    assert!(fs::read_dir(&reviewed).unwrap().next().is_none());
+    assert!(fs::read_dir(&install).unwrap().next().is_none());
+    assert_eq!(fs::read_to_string(&install_owner).unwrap(), "0 80\n");
+    assert!(!fixture.root.join("account/install-owner-edits").exists());
+    assert!(!fixture.root.join("account/user").exists());
 }
 
 #[test]

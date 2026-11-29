@@ -245,6 +245,25 @@ directory_snapshot() {
     printf '%s\n' "$details"
 }
 
+install_directory_status() {
+    local device inode owner group mode parent_group contents
+    install_metadata= install_repair=no
+    if ! exists "$install_dir"; then return; fi
+    root_path "$install_dir" directory
+    install_metadata=$(directory_snapshot "$install_dir") || exit 1
+    read -r device inode owner group mode <<<"$install_metadata"
+    if [ "$owner $group $mode" = '0 0 755' ]; then return; fi
+
+    # 0.1.13 stopped before writing any files when mkdir inherited the parent group.
+    parent_group=$(stat -f %g "${install_dir%/*}") ||
+        fail "cannot inspect the parent group of $install_dir"
+    [ "$owner" = 0 ] && [ "$group" = "$parent_group" ] && [ "$mode" = 755 ] ||
+        fail "unexpected directory permissions at $install_dir"
+    contents=$(ls -Aq "$install_dir") || fail "cannot inspect contents of $install_dir"
+    [ -z "$contents" ] || fail "refusing to repair a nonempty installation directory at $install_dir"
+    install_repair=yes
+}
+
 managed_directory_status() {
     local path=$1 target=$2 target_mode=$3 device inode owner group mode contents
     observed_metadata= directory_repair=no
@@ -816,7 +835,7 @@ preflight() {
     fi
     root_path "$sshd_main" file
     ssh_include
-    directory_status "$install_dir"
+    install_directory_status
     directory_status "$data_dir"
     read_identity
     account_status
@@ -867,7 +886,7 @@ if [ "$platform" = Darwin ]; then
     root_path "$library" directory
     root_path "${install_dir%/*}" directory
     check_previous_installation
-    directory_status "$install_dir"
+    install_directory_status
     check_retirement
 fi
 choose_worker_name
@@ -882,6 +901,7 @@ fi
 [ "$platform" = Darwin ] || fail 'worker provisioning requires macOS'
 check_inputs
 preflight
+planned_install_metadata=$install_metadata
 planned_home_metadata=$home_metadata
 planned_state_metadata=$state_metadata
 planned_claude_supervisor_metadata=$claude_supervisor_metadata
@@ -937,6 +957,9 @@ elif [ "$claude_setup" = yes ]; then
     printf '  Set up a dedicated Claude token at %s\n' "$installed_claude_token"
 else
     printf '  Claude broker credentials are unconfigured\n'
+fi
+if [ "$install_repair" = yes ]; then
+    print_directory_repair installation "$install_dir" "$install_metadata" root:wheel 0 755
 fi
 if [ "$home_repair" = yes ]; then
     print_directory_repair home "$home" "$home_metadata" root:wheel 0 755
@@ -1007,14 +1030,37 @@ ensure_directory() {
     fi
 }
 
+root_path / directory
+root_path "$library" directory
 if exists "$operation_lock"; then file_permissions "$operation_lock" 600; fi
 exec 8>>"$operation_lock"
 file_permissions "$operation_lock" 600
 lockf -s -t 0 8 || fail 'another worker administration command holds the worker lock'
 check_retirement
 check_previous_installation
-root_path "${install_dir%/*}" directory
-ensure_directory "$install_dir"
+preflight
+check_recipe_plan
+[ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
+    fail 'the installed Claude token changed after preview. Review a new plan'
+[ "$install_metadata" = "$planned_install_metadata" ] &&
+    [ "$home_metadata" = "$planned_home_metadata" ] &&
+    [ "$state_metadata" = "$planned_state_metadata" ] &&
+    [ "$claude_supervisor_metadata" = "$planned_claude_supervisor_metadata" ] &&
+    [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
+    [ "$uid $user_guid $group_guid" = "$planned_identity" ] ||
+    fail 'managed worker directory metadata changed after preview. Review a new plan'
+check_remote_login_plan
+
+if [ -z "$install_metadata" ]; then
+    mkdir -m 755 "$install_dir" || fail "cannot create $install_dir"
+    root_path "$install_dir" directory
+    install_metadata=$(directory_snapshot "$install_dir") || exit 1
+    install_repair=yes
+fi
+if [ "$install_repair" = yes ]; then
+    repair_directory "$install_dir" "$install_metadata" 0 755
+    changed=1
+fi
 directory_status "$install_dir"
 lock=$install_dir/.provision.lock
 if exists "$lock"; then root_path "$lock" file; fi
@@ -1034,17 +1080,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-preflight
-check_recipe_plan
-[ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
-    fail 'the installed Claude token changed after preview. Review a new plan'
-[ "$home_metadata" = "$planned_home_metadata" ] &&
-    [ "$state_metadata" = "$planned_state_metadata" ] &&
-    [ "$claude_supervisor_metadata" = "$planned_claude_supervisor_metadata" ] &&
-    [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
-    [ "$uid $user_guid $group_guid" = "$planned_identity" ] ||
-    fail 'managed worker directory metadata changed after preview. Review a new plan'
-check_remote_login_plan
 stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
 if [ -n "$claude_token_source" ]; then
     claude_source read "$claude_source_metadata" >"$stage/claude-token" ||
