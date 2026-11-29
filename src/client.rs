@@ -13,6 +13,7 @@ use std::{
 };
 
 pub(super) mod logs;
+pub(super) mod snapshot;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
@@ -386,12 +387,12 @@ fn validate_saved(
     Ok(())
 }
 
-fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
+fn ssh_command(route: &Route) -> Command {
     let mut command = Command::new("/usr/bin/ssh");
     if let Some(config) = &route.ssh_config {
         command.arg("-F").arg(config);
     }
-    let mut child = command
+    command
         .args([
             "-T",
             "-a",
@@ -414,7 +415,12 @@ fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
+    let mut child = ssh_command(route)
         .spawn()
         .map_err(|e| io_error("start SSH", e))?;
     let request = format!("{request}\n");
@@ -1210,6 +1216,11 @@ fn public_job(
         "signal",
         "invocations",
         "digest",
+        "kind",
+        "manifest_sha256",
+        "file_count",
+        "snapshot_bytes",
+        "cleaned_ms",
     ] {
         if let Some(value) = value.get(field) {
             view.insert(field.into(), value.clone());
@@ -1449,10 +1460,10 @@ mod tests {
         assert_eq!(error, "synthetic build did not run exactly once");
     }
 
-    struct Temp(PathBuf);
+    pub(super) struct Temp(pub(super) PathBuf);
 
     impl Temp {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = env::temp_dir()
                 .canonicalize()
                 .unwrap()
@@ -1708,7 +1719,7 @@ mod tests {
         Ok(serde_json::from_slice(&output.stdout).unwrap())
     }
 
-    fn fixture_worker_binary() -> PathBuf {
+    pub(super) fn fixture_worker_binary() -> PathBuf {
         env::var_os("VOG_TEST_BINARY")
             .map(PathBuf::from)
             .unwrap_or_else(|| {

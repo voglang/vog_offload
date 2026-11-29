@@ -38,6 +38,8 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
+| Submitter | `voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME` | Upload and verify a snapshot. |
+| Submitter | `voff discard JOB_ID` | Remove a staged snapshot and retain its receipt. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
@@ -46,8 +48,37 @@ With one paired worker, `voff status` and `voff smoke` find its
 configuration automatically. With several, select one with
 `--host NAME`. Use `--config CLIENT.json` for an external configuration.
 The restricted SSH endpoint uses `worker` internally and the controller
-starts `execute` for an accepted job. General workload submission and
-submitter cancellation are planned.
+starts `execute` for an accepted lifecycle job. General command dispatch
+and cancellation of running jobs are planned.
+
+## Stage an eval snapshot
+
+Prepare a directory containing only the regular files intended for the
+worker. The transfer includes relative file paths, executable flags,
+sizes and SHA-256 hashes. Parent directories are implicit. A snapshot
+can contain up to 32,768 files, 32,768 directories and 1 GiB of file
+data, with up to 8 MiB of manifest JSON. Each relative path can use up
+to 4,096 UTF-8 bytes and 128 components. The submitter streams the files
+over the paired SSH connection and the worker verifies them before
+reporting `staged`.
+
+Generate a 32-character lowercase hexadecimal job ID and save it in the
+stage's transport receipt before uploading. For example, with that ID in
+`JOB_ID` and the sealed stage source in `./source`, run:
+
+```sh
+voff stage ./source --id "$JOB_ID" --host FGX --topic GROUND-5 \
+  --reason "Stage checkpoint inputs" --requested-by vog_eval_iter
+voff status "$JOB_ID" --host FGX
+```
+
+If the connection drops, check the job's status. `staging` indicates an
+active upload and `stage_interrupted` means the worker retained the
+reservation for a retry. Retry with the same ID, files and attribution.
+The stage command returns a JSON receipt. To remove this snapshot when
+finished with it, run `voff discard "$JOB_ID" --host FGX`. A later turn
+uses a fresh ID. The current snapshot commands move data only. The
+built-in lifecycle fixture remains the worker's executable workload.
 
 ## Inspect the local worker
 
@@ -326,5 +357,5 @@ check results. Record the installed binary digest, effective worker
 account and policy revision with those results so a later operator can
 identify the installation that passed.
 
-This milestone handles only the built-in synthetic inputs, target and
+The executable lifecycle smoke uses built-in synthetic inputs, target and
 output. Keep access to the endpoint restricted during qualification.

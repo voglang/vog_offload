@@ -178,6 +178,21 @@ route cannot enforce the requested control, report it before dispatch.
 
 ### Job lifecycle
 
+Stage data separately from dispatch. The caller records a job ID before
+upload so a dropped reply can be reconciled with `voff status JOB_ID`.
+Bind the staged job to the authenticated submitter, the snapshot digest
+and its attribution. Publish a staged receipt only after the worker
+has verified every file. Discarding a staged snapshot frees its space
+and leaves a receipt for that ID. Staging alone grants no execution mode.
+
+For the GROUND-5 adapter, use a new job ID for each turn. Its existing
+stage builder already assembles the next input from a Git pack, a sealed
+packet and, when needed, the lead's resume transcript. Carry forward
+verified declared outputs from the preceding job and add the reader's
+advice to the new snapshot. A transport retry within one turn reuses
+that turn's ID. Rehearse checkpoint-to-continue recovery on synthetic
+jobs before using this approach in a paid run.
+
 - In v1, the authenticated submitter can explicitly cancel a job it
   submitted. Other cancellation policy and behavior remain open.
 - Give each request a durable identity before network transmission.

@@ -109,9 +109,25 @@ FGX jobs through a voff backend, and that is the gate before a paid
 GROUND-5 run. It would help to know when items 1–5 are usable, even
 before 6–9 are.
 
+## Adapter integration
+
+The first part of item 1 is snapshot transfer. Persist a 32-character
+lowercase hexadecimal job ID in the local stage receipt before issuing
+`voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME`.
+Select the worker with `--host NAME`. On success, parse the JSON object
+on stdout and record the manifest SHA-256 with the job ID. After a lost
+reply, query `voff status JOB_ID --host NAME`; retry the same upload if
+needed. Use `voff discard JOB_ID --host NAME` to retire staged data.
+General dispatch, declared-output collection and event watch still need
+implementations before the rehearsal can switch backends.
+
+For item 2, allocate a fresh job ID per turn and carry forward the
+verified Git pack, packet and resume transcript required by that turn.
+This matches the current cadence stage builder. The rehearsal must
+exercise the checkpoint-to-continue handoff before a paid replay.
+
 ## Open questions for the voff session
 
-- Item 2: several turns in one job, or one job per turn?
-- Which command and JSON shape should the harness target for submit,
-  status, watch and collect? Is there a target date for the
-  job-submission milestone?
+- Which command and JSON shape should the harness target for dispatch,
+  watch and collect? Is there a target date for the job-submission
+  milestone?

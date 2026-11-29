@@ -1,0 +1,609 @@
+//! Canonical manifests and descriptor-relative reads of sealed source trees.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{hash_map::Entry as MapEntry, HashMap};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::path::{Component, Path};
+
+pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_FILES: usize = 32_768;
+pub(crate) const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_COMPONENTS: usize = 128;
+const MAX_DIRECTORIES: usize = 32_768;
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub(crate) files: Vec<Entry>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Entry {
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+    pub(crate) executable: bool,
+}
+
+fn valid_component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains('\\') && !name.chars().any(char::is_control)
+}
+
+pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    if manifest.files.len() > MAX_FILES {
+        return Err("snapshot contains too many files".into());
+    }
+    let mut previous = None;
+    let mut total = 0;
+    let mut directory_count = 0;
+    // Each node is keyed by its parent and folded component. Keeping original
+    // spellings catches directory aliases even when no file paths match in full.
+    let mut nodes: HashMap<(usize, String), (usize, &str, bool)> = HashMap::new();
+    for file in &manifest.files {
+        if file.path.len() > MAX_PATH_BYTES || file.path.split('/').count() > MAX_COMPONENTS {
+            return Err("snapshot path exceeds the path length or component depth limit".into());
+        }
+        if previous.is_some_and(|path: &str| path >= file.path.as_str()) {
+            return Err("snapshot paths must be sorted and unique".into());
+        }
+        previous = Some(file.path.as_str());
+        if file.sha256.len() != 64
+            || !file
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(format!("invalid SHA-256 for snapshot file {:?}", file.path));
+        }
+        total = add_size(total, file.size)?;
+        let mut parent = 0;
+        let mut parts = file.path.split('/').peekable();
+        while let Some(name) = parts.next() {
+            if !valid_component(name) {
+                return Err(format!("invalid snapshot path {:?}", file.path));
+            }
+            let next_node = nodes.len() + 1;
+            let is_file = parts.peek().is_none();
+            match nodes.entry((parent, name.to_ascii_lowercase())) {
+                MapEntry::Vacant(node) => {
+                    if !is_file {
+                        directory_count += 1;
+                        if directory_count > MAX_DIRECTORIES {
+                            return Err("snapshot contains too many directories".into());
+                        }
+                    }
+                    node.insert((next_node, name, is_file));
+                    parent = next_node;
+                }
+                MapEntry::Occupied(node) => {
+                    let &(id, spelling, existing_file) = node.get();
+                    if existing_file || is_file || spelling != name {
+                        return Err(format!(
+                            "snapshot path conflicts with another entry: {:?}",
+                            file.path
+                        ));
+                    }
+                    parent = id;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_size(current: u64, additional: u64) -> Result<u64, String> {
+    current
+        .checked_add(additional)
+        .filter(|size| *size <= MAX_TOTAL_BYTES)
+        .ok_or_else(|| "snapshot exceeds the total file size limit".into())
+}
+
+fn open_at(parent: RawFd, name: &CStr, kind: libc::c_int) -> io::Result<File> {
+    let flags = libc::O_RDONLY
+        | libc::O_CLOEXEC
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
+        | kind;
+    // parent is an open directory and name is a NUL-terminated single component.
+    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn directory_at(parent: RawFd, name: &OsStr) -> io::Result<File> {
+    open_at(parent, &CString::new(name.as_bytes())?, libc::O_DIRECTORY)
+}
+
+fn open_root(root: &Path) -> Result<File, String> {
+    let open = || -> io::Result<File> {
+        // Resolve caller-selected parent aliases such as macOS /tmp. Every
+        // subsequent open, including the source directory itself, refuses links.
+        let (parent, basename) = if let Some(name) = root.file_name() {
+            let parent = root.parent().filter(|path| !path.as_os_str().is_empty());
+            (
+                fs::canonicalize(parent.unwrap_or(Path::new(".")))?,
+                Some(name),
+            )
+        } else {
+            (fs::canonicalize(root)?, None)
+        };
+        let mut directory = File::open("/")?;
+        for component in parent.components() {
+            if let Component::Normal(name) = component {
+                directory = directory_at(directory.as_raw_fd(), name)?;
+            }
+        }
+        if let Some(name) = basename {
+            directory = directory_at(directory.as_raw_fd(), name)?;
+        }
+        Ok(directory)
+    };
+    open().map_err(|error| format!("cannot open snapshot source {root:?}: {error}"))
+}
+
+struct Directory(*mut libc::DIR);
+
+impl Directory {
+    fn from_file(file: File) -> io::Result<Self> {
+        let fd = file.into_raw_fd();
+        // On success fdopendir takes ownership. On failure the caller closes fd.
+        let directory = unsafe { libc::fdopendir(fd) };
+        if directory.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(error);
+        }
+        Ok(Self(directory))
+    }
+
+    fn fd(&self) -> RawFd {
+        unsafe { libc::dirfd(self.0) }
+    }
+
+    fn next_name(&mut self) -> io::Result<Option<CString>> {
+        loop {
+            // readdir uses a null pointer to signal both end of stream and errors.
+            // Reset this thread's errno before the call and copy the record before advancing.
+            let entry = unsafe {
+                #[cfg(target_os = "linux")]
+                let errno = libc::__errno_location();
+                #[cfg(not(target_os = "linux"))]
+                let errno = libc::__error();
+                *errno = 0;
+                libc::readdir(self.0)
+            };
+            if entry.is_null() {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(0) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                return Ok(Some(name.to_owned()));
+            }
+        }
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn inspect_at(parent: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    let mut metadata = MaybeUninit::uninit();
+    // The descriptor is open, name is NUL-terminated, and the output is valid on success.
+    if unsafe {
+        libc::fstatat(
+            parent,
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { metadata.assume_init() })
+}
+
+fn open_observed(
+    parent: RawFd,
+    name: &CStr,
+    observed: &libc::stat,
+) -> io::Result<(File, Metadata)> {
+    let kind = observed.st_mode & libc::S_IFMT;
+    let open_mode = match kind {
+        libc::S_IFDIR => libc::O_DIRECTORY,
+        libc::S_IFREG => 0,
+        _ => {
+            return Err(io::Error::other(
+                "snapshot source entry is neither a regular file nor a directory",
+            ))
+        }
+    };
+    let file = open_at(parent, name, open_mode)?;
+    let metadata = file.metadata()?;
+    let expected_kind = if kind == libc::S_IFDIR {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    // libc uses platform-specific widths for these fields, while MetadataExt uses u64.
+    #[allow(clippy::unnecessary_cast)]
+    let identity = (observed.st_dev as u64, observed.st_ino as u64);
+    if !expected_kind || (metadata.dev(), metadata.ino()) != identity {
+        return Err(io::Error::other(
+            "snapshot source entry changed before opening",
+        ));
+    }
+    Ok((file, metadata))
+}
+
+fn executable(metadata: &Metadata) -> bool {
+    metadata.mode() & 0o111 != 0
+}
+
+fn read_file(
+    mut file: File,
+    metadata: &Metadata,
+    buffer: &mut [u8],
+    output: &mut impl Write,
+) -> io::Result<String> {
+    let mut remaining = metadata.len();
+    let mut hash = Sha256::new();
+    while remaining > 0 {
+        let count = remaining.min(buffer.len() as u64) as usize;
+        let chunk = &mut buffer[..count];
+        file.read_exact(chunk)?;
+        hash.update(&*chunk);
+        output.write_all(chunk)?;
+        remaining -= count as u64;
+    }
+    let after = file.metadata()?;
+    if after.len() != metadata.len()
+        || after.mode() != metadata.mode()
+        || (after.mtime(), after.mtime_nsec()) != (metadata.mtime(), metadata.mtime_nsec())
+        || (after.ctime(), after.ctime_nsec()) != (metadata.ctime(), metadata.ctime_nsec())
+    {
+        return Err(io::Error::other(
+            "snapshot source file changed while reading",
+        ));
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn prepare(root: &Path) -> Result<(Manifest, Vec<u8>), String> {
+    let directory = Directory::from_file(open_root(root)?)
+        .map_err(|error| format!("cannot list snapshot source {root:?}: {error}"))?;
+    let mut directories = vec![(0, directory)];
+    let mut path = String::new();
+    let mut files = Vec::new();
+    let mut total = 0;
+    let mut directory_count = 0;
+    let mut path_bytes = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    while !directories.is_empty() {
+        let depth = directories.len();
+        let (prefix, directory) = directories.last_mut().expect("source directory");
+        path.truncate(*prefix);
+        let name = directory
+            .next_name()
+            .map_err(|error| format!("cannot list snapshot directory {path:?}: {error}"))?;
+        let Some(name) = name else {
+            directories.pop();
+            continue;
+        };
+        let component = name
+            .to_str()
+            .map_err(|_| format!("snapshot name is not UTF-8 in {path:?}"))?;
+        if !valid_component(component) {
+            return Err(format!(
+                "invalid snapshot path component {component:?} in {path:?}"
+            ));
+        }
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(component);
+        if path.len() > MAX_PATH_BYTES || depth > MAX_COMPONENTS {
+            return Err("snapshot path exceeds the path length or component depth limit".into());
+        }
+        let observed = inspect_at(directory.fd(), &name)
+            .map_err(|error| format!("cannot inspect snapshot path {path:?}: {error}"))?;
+        let (file, metadata) = open_observed(directory.fd(), &name, &observed)
+            .map_err(|error| format!("cannot open snapshot path {path:?}: {error}"))?;
+        if metadata.is_dir() {
+            directory_count += 1;
+            if directory_count > MAX_DIRECTORIES {
+                return Err("snapshot contains too many directories".into());
+            }
+            let child = Directory::from_file(file)
+                .map_err(|error| format!("cannot list snapshot directory {path:?}: {error}"))?;
+            directories.push((path.len(), child));
+        } else {
+            if files.len() == MAX_FILES {
+                return Err("snapshot contains too many files".into());
+            }
+            path_bytes += path.len();
+            if path_bytes > MAX_MANIFEST_BYTES {
+                return Err("snapshot manifest exceeds the byte limit".into());
+            }
+            total = add_size(total, metadata.len())?;
+            let sha256 = read_file(file, &metadata, &mut buffer, &mut io::sink())
+                .map_err(|error| format!("cannot hash snapshot file {path:?}: {error}"))?;
+            files.push(Entry {
+                path: path.clone(),
+                size: metadata.len(),
+                sha256,
+                executable: executable(&metadata),
+            });
+        }
+    }
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let manifest = Manifest { files };
+    validate_manifest(&manifest)?;
+    let bytes = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("snapshot manifest exceeds the byte limit".into());
+    }
+    Ok((manifest, bytes))
+}
+
+fn read_entry(
+    root: &File,
+    entry: &Entry,
+    buffer: &mut [u8],
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let mut directory = None::<File>;
+    let mut components = entry.path.split('/').peekable();
+    let filename = loop {
+        let component = components.next().expect("validated manifest path");
+        if components.peek().is_none() {
+            break CString::new(component)?;
+        }
+        let parent = directory.as_ref().unwrap_or(root).as_raw_fd();
+        directory = Some(directory_at(parent, OsStr::new(component))?);
+    };
+    let parent = directory.as_ref().unwrap_or(root).as_raw_fd();
+    let observed = inspect_at(parent, &filename)?;
+    if observed.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(io::Error::other(
+            "snapshot source entry is not a regular file",
+        ));
+    }
+    let (file, metadata) = open_observed(parent, &filename, &observed)?;
+    if metadata.len() != entry.size || executable(&metadata) != entry.executable {
+        return Err(io::Error::other(
+            "snapshot source size or executable bit no longer matches the manifest",
+        ));
+    }
+    if read_file(file, &metadata, buffer, output)? != entry.sha256 {
+        return Err(io::Error::other(
+            "snapshot source digest no longer matches the manifest",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_files(
+    root: &Path,
+    manifest: &Manifest,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    validate_manifest(manifest)?;
+    let root = open_root(root)?;
+    let mut buffer = vec![0; 64 * 1024];
+    for entry in &manifest.files {
+        read_entry(&root, entry, &mut buffer, output)
+            .map_err(|error| format!("cannot stream snapshot file {:?}: {error}", entry.path))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let pattern = std::env::temp_dir().join("voff-snapshot.XXXXXX");
+            let output = Command::new("/usr/bin/mktemp")
+                .arg("-d")
+                .arg(pattern)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let path = Path::new(std::str::from_utf8(&output.stdout).unwrap().trim());
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn files(paths: &[&str]) -> Manifest {
+        Manifest {
+            files: paths
+                .iter()
+                .map(|path| Entry {
+                    path: (*path).into(),
+                    size: 0,
+                    sha256: format!("{:x}", Sha256::digest([])),
+                    executable: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn preparation_captures_sorted_exact_bytes_flags_and_utf8_paths() {
+        let fixture = Fixture::new();
+        fs::write(fixture.0.join("z.txt"), b"last").unwrap();
+        fs::create_dir(fixture.0.join("empty")).unwrap();
+        fs::create_dir(fixture.0.join("files here")).unwrap();
+        let executable = fixture.0.join("files here/run");
+        fs::write(&executable, b"first").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(fixture.0.join("files here/日本.txt"), [0, 250]).unwrap();
+
+        let (manifest, bytes) = prepare(&fixture.0).unwrap();
+        assert_eq!(prepare(&fixture.0).unwrap().1, bytes);
+        assert_eq!(
+            serde_json::from_slice::<Manifest>(&bytes).unwrap(),
+            manifest
+        );
+        assert_eq!(
+            manifest
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.size, file.executable))
+                .collect::<Vec<_>>(),
+            [
+                ("files here/run", 5, true),
+                ("files here/日本.txt", 2, false),
+                ("z.txt", 4, false)
+            ]
+        );
+        assert_eq!(
+            manifest.files[0].sha256,
+            format!("{:x}", Sha256::digest(b"first"))
+        );
+        let mut payload = Vec::new();
+        write_files(&fixture.0, &manifest, &mut payload).unwrap();
+        assert_eq!(payload, b"first\x00\xfalast");
+    }
+
+    #[test]
+    fn manifest_rejects_bad_paths_and_component_collisions() {
+        for paths in [
+            &["/a"][..],
+            &["a/"],
+            &["a//b"],
+            &["a/./b"],
+            &["a/../b"],
+            &["a\\b"],
+            &["a\0b"],
+            &["a\nb"],
+            &[""],
+            &["b", "a"],
+            &["a", "a"],
+            &["a", "a/b"],
+            &["A/a", "a/B"],
+            &["Foo", "foo/bar"],
+            &["Z", "z"],
+        ] {
+            assert!(validate_manifest(&files(paths)).is_err(), "{paths:?}");
+        }
+        assert!(validate_manifest(&files(&["bin/a", "bin/b", "日本語"])).is_ok());
+        assert!(serde_json::from_str::<Manifest>(r#"{"files":[],"unknown":true}"#).is_err());
+    }
+
+    #[test]
+    fn manifest_bounds_total_size_and_directory_shape() {
+        let mut manifest = files(&["a", "b"]);
+        manifest.files[0].size = MAX_TOTAL_BYTES;
+        assert!(validate_manifest(&manifest).is_ok());
+        manifest.files[1].size = 1;
+        assert!(validate_manifest(&manifest)
+            .unwrap_err()
+            .contains("total file size"));
+        let deep = vec!["d"; MAX_COMPONENTS + 1].join("/");
+        let wide = "d".repeat(MAX_PATH_BYTES + 1);
+        for path in [&deep, &wide] {
+            assert!(validate_manifest(&files(&[path]))
+                .unwrap_err()
+                .contains("path length or component depth"));
+        }
+        let paths = (0..=MAX_DIRECTORIES / 2)
+            .map(|index| format!("{index:05}/nested/file"))
+            .collect::<Vec<_>>();
+        let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        assert!(validate_manifest(&files(&paths))
+            .unwrap_err()
+            .contains("too many directories"));
+    }
+
+    #[test]
+    fn source_parent_aliases_are_allowed_but_root_and_child_links_are_refused() {
+        let fixture = Fixture::new();
+        let real = fixture.0.join("real");
+        let alias = fixture.0.join("parent-alias");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(real.join("source")).unwrap();
+        fs::create_dir(real.join("source/folder")).unwrap();
+        fs::write(real.join("source/folder/file"), b"private fixture").unwrap();
+        symlink(&real, &alias).unwrap();
+        let source = alias.join("source");
+        let (manifest, _) = prepare(&source).unwrap();
+        assert!(prepare(&alias).is_err());
+        fs::rename(source.join("folder"), real.join("original")).unwrap();
+        symlink(real.join("original"), source.join("folder")).unwrap();
+        assert!(prepare(&source).is_err());
+        let mut bytes = Vec::new();
+        assert!(write_files(&source, &manifest, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn opening_a_regular_entry_swapped_for_a_fifo_returns_without_reading() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("entry");
+        fs::write(&path, b"regular").unwrap();
+        let root = open_root(&fixture.0).unwrap();
+        let name = c"entry";
+        let before = inspect_at(root.as_raw_fd(), name).unwrap();
+        fs::remove_file(&path).unwrap();
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(open_observed(root.as_raw_fd(), name, &before).is_err());
+        assert!(prepare(&fixture.0).is_err());
+    }
+
+    #[test]
+    fn streaming_detects_changed_bytes_size_and_executable_bit() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("entry");
+        fs::write(&source, b"original").unwrap();
+        let (manifest, _) = prepare(&fixture.0).unwrap();
+        fs::write(&source, b"modified").unwrap();
+        let mut output = Vec::new();
+        assert!(write_files(&fixture.0, &manifest, &mut output)
+            .unwrap_err()
+            .contains("digest"));
+        assert_eq!(output, b"modified");
+        output.clear();
+        fs::write(&source, b"longer contents").unwrap();
+        assert!(write_files(&fixture.0, &manifest, &mut output)
+            .unwrap_err()
+            .contains("size"));
+        fs::write(&source, b"original").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(write_files(&fixture.0, &manifest, &mut output)
+            .unwrap_err()
+            .contains("executable"));
+        assert!(output.is_empty());
+    }
+}

@@ -1,0 +1,424 @@
+use super::{
+    check_identity, public_job, resolve_config, result, rpc, ssh, ssh_command, valid_id,
+    Configured, Route,
+};
+use crate::{
+    digest,
+    snapshot::{prepare, write_files, Manifest, MAX_FILES, MAX_TOTAL_BYTES},
+};
+use serde_json::{json, Value};
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    process::{ChildStdin, Command},
+    thread,
+};
+
+const REPLY_LIMIT: usize = 16 * 1024;
+const DIAGNOSTIC_LIMIT: usize = 2 * 1024;
+
+pub(crate) struct StageRequest<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) topic: &'a str,
+    pub(crate) reason: &'a str,
+    pub(crate) requested_by: &'a str,
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("job ID must be 32 lowercase hexadecimal characters".into());
+    }
+    Ok(())
+}
+
+fn valid_display(text: &str, limit: usize) -> bool {
+    !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
+}
+
+fn authenticated_route(
+    config: Option<&Path>,
+    host: Option<&str>,
+) -> Result<(Route, String), String> {
+    let (_, Configured { route, .. }) = resolve_config(config, host)?;
+    let identity = result(rpc(&mut ssh, &route, json!({"v":1, "op":"check"}))?)?;
+    check_identity(&identity, &route, None)?;
+    let submitter = identity["submitter"]
+        .as_str()
+        .ok_or("missing authenticated submitter")?
+        .to_owned();
+    Ok((route, submitter))
+}
+
+struct Input {
+    pipe: ChildStdin,
+    broken_pipe: bool,
+}
+
+impl Write for Input {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.pipe.write(bytes);
+        if written
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+        {
+            self.broken_pipe = true;
+        }
+        written
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pipe.flush()
+    }
+}
+
+fn read_output(mut input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input
+        .by_ref()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        // Drain the rest so an early reply cannot block the uploader on either pipe.
+        io::copy(&mut input, &mut io::sink())?;
+    }
+    Ok(bytes)
+}
+
+fn exchange(
+    command: &mut Command,
+    send: impl FnOnce(&mut Input) -> Result<(), String>,
+) -> Result<Value, String> {
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("start SSH: {error}"))?;
+    let mut input = Input {
+        pipe: child.stdin.take().expect("piped stdin"),
+        broken_pipe: false,
+    };
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (sent, status, stdout, stderr) = thread::scope(|scope| {
+        let stdout = scope.spawn(move || read_output(stdout, REPLY_LIMIT));
+        let stderr = scope.spawn(move || read_output(stderr, DIAGNOSTIC_LIMIT));
+        let sent = send(&mut input);
+        let source_failed = sent.is_err() && !input.broken_pipe;
+        if source_failed {
+            // A local read or integrity error must not finish the upload normally.
+            let _ = child.kill();
+        }
+        drop(input);
+        let status = child.wait();
+        let stdout = stdout.join().expect("stdout reader");
+        let stderr = stderr.join().expect("stderr reader");
+        (sent, status, stdout, stderr)
+    });
+    let status = status.map_err(|error| format!("wait for SSH: {error}"))?;
+    let stdout = stdout.map_err(|error| format!("read SSH reply: {error}"))?;
+    let stderr = stderr.map_err(|error| format!("read SSH diagnostics: {error}"))?;
+    let response: Result<Value, _> = serde_json::from_slice(&stdout);
+    if stdout.len() <= REPLY_LIMIT
+        && response.as_ref().is_ok_and(|reply| {
+            reply["v"].as_u64() == Some(1)
+                && reply["ok"].as_bool() == Some(false)
+                && reply["error"].is_string()
+        })
+    {
+        // An older worker can reject the request before consuming the body.
+        return response.map_err(|error| format!("invalid SSH worker reply: {error}"));
+    }
+    sent?;
+    if !status.success() {
+        let diagnostic: String = String::from_utf8_lossy(&stderr).chars().take(500).collect();
+        return Err(format!(
+            "SSH transport failed ({status}): {:?}",
+            diagnostic.trim()
+        ));
+    }
+    if stdout.len() > REPLY_LIMIT {
+        return Err("SSH worker reply exceeds the snapshot acknowledgment limit".into());
+    }
+    response.map_err(|error| format!("invalid SSH worker reply: {error}"))
+}
+
+fn staged_view(
+    value: &Value,
+    route: &Route,
+    submitter: &str,
+    request: &StageRequest<'_>,
+    hash: &str,
+    file_count: usize,
+    total: u64,
+) -> Result<Value, String> {
+    let view = public_job(value, route, submitter, Some(request.id))?;
+    if view["kind"].as_str() != Some("snapshot")
+        || view["state"].as_str() != Some("staged")
+        || view["topic"].as_str() != Some(request.topic)
+        || view["reason"].as_str() != Some(request.reason)
+        || view["requested_by"].as_str() != Some(request.requested_by)
+        || view["manifest_sha256"].as_str() != Some(hash)
+        || view["file_count"].as_u64() != Some(file_count as u64)
+        || view["snapshot_bytes"].as_u64() != Some(total)
+    {
+        return Err("worker acknowledgment does not match the staged snapshot".into());
+    }
+    Ok(view)
+}
+
+fn stage_header(request: &StageRequest<'_>, manifest_bytes: usize, hash: &str) -> Value {
+    json!({
+        "v":1, "op":"stage-snapshot", "id":request.id, "topic":request.topic,
+        "reason":request.reason, "requested_by":request.requested_by,
+        "manifest_bytes":manifest_bytes, "manifest_sha256":hash
+    })
+}
+
+fn upload(
+    command: &mut Command,
+    header: &Value,
+    root: &Path,
+    manifest: &Manifest,
+    manifest_bytes: &[u8],
+) -> Result<Value, String> {
+    exchange(command, |input| {
+        writeln!(input, "{header}")
+            .and_then(|()| input.write_all(manifest_bytes))
+            .map_err(|error| format!("send snapshot header and manifest: {error}"))?;
+        write_files(root, manifest, input)
+    })
+}
+
+pub(crate) fn stage(
+    config: Option<&Path>,
+    host: Option<&str>,
+    root: &Path,
+    request: StageRequest<'_>,
+) -> Result<(), String> {
+    validate_id(request.id)?;
+    for (flag, text, limit) in [
+        ("--topic", request.topic, 120),
+        ("--reason", request.reason, 480),
+        ("--requested-by", request.requested_by, 120),
+    ] {
+        if !valid_display(text, limit) {
+            return Err(format!(
+                "{flag} requires nonblank text of at most {limit} bytes without control characters"
+            ));
+        }
+    }
+    let (manifest, manifest_bytes) = prepare(root)?;
+    let hash = digest(&manifest_bytes)?;
+    let total = manifest.files.iter().map(|entry| entry.size).sum();
+    let (route, submitter) = authenticated_route(config, host)?;
+    let header = stage_header(&request, manifest_bytes.len(), &hash);
+    let mut transport = |route: &Route, header: &Value| {
+        upload(
+            &mut ssh_command(route),
+            header,
+            root,
+            &manifest,
+            &manifest_bytes,
+        )
+    };
+    let response = rpc(&mut transport, &route, header).map_err(|error| {
+        format!("{error}. Check voff status {} on the selected worker or retry with the same ID and unchanged snapshot", request.id)
+    })?;
+    let view = staged_view(
+        &result(response)?,
+        &route,
+        &submitter,
+        &request,
+        &hash,
+        manifest.files.len(),
+        total,
+    )?;
+    println!("{view}");
+    Ok(())
+}
+
+fn discarded_view(
+    value: &Value,
+    route: &Route,
+    submitter: &str,
+    id: &str,
+) -> Result<Value, String> {
+    let view = public_job(value, route, submitter, Some(id))?;
+    let valid_sha256 = |text: &str| {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let valid_size = match (view.get("file_count"), view.get("snapshot_bytes")) {
+        (Some(Value::Null), Some(Value::Null)) => true,
+        (Some(files), Some(bytes)) => {
+            files
+                .as_u64()
+                .is_some_and(|count| count <= MAX_FILES as u64)
+                && bytes.as_u64().is_some_and(|total| total <= MAX_TOTAL_BYTES)
+        }
+        _ => false,
+    };
+    if view["kind"].as_str() != Some("snapshot")
+        || view["state"].as_str() != Some("cleaned")
+        || !view["manifest_sha256"].as_str().is_some_and(valid_sha256)
+        || !valid_size
+        || view["cleaned_ms"].as_u64().is_none()
+        || !view["topic"]
+            .as_str()
+            .is_some_and(|text| valid_display(text, 120))
+        || !view["reason"]
+            .as_str()
+            .is_some_and(|text| valid_display(text, 480))
+        || !view["requested_by"]
+            .as_str()
+            .is_some_and(|text| valid_display(text, 120))
+    {
+        return Err("worker acknowledgment does not describe a discarded snapshot".into());
+    }
+    Ok(view)
+}
+
+pub(crate) fn discard(config: Option<&Path>, host: Option<&str>, id: &str) -> Result<(), String> {
+    validate_id(id)?;
+    let (route, submitter) = authenticated_route(config, host)?;
+    let value = result(rpc(
+        &mut ssh,
+        &route,
+        json!({"v":1, "op":"discard-snapshot", "id":id}),
+    )?)?;
+    let view = discarded_view(&value, &route, &submitter, id)?;
+    println!("{view}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::tests::{fixture_worker_binary, Temp};
+    use std::{fs, os::unix::fs::PermissionsExt, process::Stdio};
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const SUBMITTER: &str = "fixture-identity";
+
+    fn piped(command: &mut Command) -> &mut Command {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+    }
+
+    #[test]
+    fn exchange_drains_both_pipes_and_preserves_an_early_worker_rejection() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "head -c 262144 /dev/zero >&2; printf '%s\\n' '{\"v\":1,\"ok\":false,\"error\":\"request too large\"}'",
+        ]);
+        let reply = exchange(piped(&mut command), |input| {
+            input
+                .write_all(&[0; 262_144])
+                .map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert!(result(reply).unwrap_err().contains("request too large"));
+    }
+
+    #[test]
+    fn exchange_refuses_an_oversized_acknowledgment_and_aborts_on_source_failure() {
+        let mut oversized = Command::new("/bin/sh");
+        oversized.args(["-c", "cat >/dev/null; head -c 262144 /dev/zero"]);
+        let error = exchange(piped(&mut oversized), |_| Ok(())).unwrap_err();
+        assert!(error.contains("acknowledgment limit"), "{error}");
+
+        let mut failed_source = Command::new("/bin/cat");
+        let error = exchange(piped(&mut failed_source), |input| {
+            input.write_all(b"partial snapshot").unwrap();
+            Err("source changed during upload".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "source changed during upload");
+    }
+
+    #[test]
+    fn client_streams_snapshot_to_worker_and_validates_retained_receipts() {
+        let temp = Temp::new();
+        let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+        assert!(account.status.success());
+        let account = std::str::from_utf8(&account.stdout).unwrap().trim();
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker-fixture".into(),
+            account: account.into(),
+        };
+        let config = temp.0.join("worker.json");
+        fs::write(
+            &config,
+            json!({
+                "state_dir":temp.0.join("worker-state"), "worker":route.worker,
+                "submitter":SUBMITTER, "account":account, "launcher":"/usr/bin/true"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let source = temp.0.join("snapshot");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("binary"), vec![0x80; 128 * 1024]).unwrap();
+        fs::write(source.join("nested/run"), b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(source.join("nested/run"), fs::Permissions::from_mode(0o755)).unwrap();
+        let (manifest, encoded) = prepare(&source).unwrap();
+        let hash = digest(&encoded).unwrap();
+        let request = StageRequest {
+            id: ID,
+            topic: "fixture",
+            reason: "verify stream",
+            requested_by: "operator",
+        };
+        let header = stage_header(&request, encoded.len(), &hash);
+        let binary = fixture_worker_binary();
+        let endpoint = || {
+            let mut command = Command::new(&binary);
+            command
+                .arg("worker")
+                .arg(&config)
+                .env_remove("SSH_USER_AUTH");
+            piped(&mut command);
+            command
+        };
+        let send = || upload(&mut endpoint(), &header, &source, &manifest, &encoded).unwrap();
+        let view = |value: &Value| {
+            staged_view(
+                value,
+                &route,
+                SUBMITTER,
+                &request,
+                &hash,
+                manifest.files.len(),
+                manifest.files.iter().map(|file| file.size).sum(),
+            )
+        };
+        let receipt = result(send()).unwrap();
+        assert_eq!(view(&receipt).unwrap()["manifest_sha256"], hash);
+        assert_eq!(result(send()).unwrap(), receipt);
+        let mut mismatched = receipt.clone();
+        mismatched["state"] = json!("cleaned");
+        assert!(view(&mismatched).is_err());
+        mismatched["state"] = json!("staged");
+        mismatched["manifest_sha256"] = json!("00");
+        assert!(view(&mismatched).is_err());
+
+        let request = json!({"v":1,"op":"discard-snapshot","id":ID});
+        let cleaned = result(
+            exchange(&mut endpoint(), |input| {
+                writeln!(input, "{request}").map_err(|error| error.to_string())
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            discarded_view(&cleaned, &route, SUBMITTER, ID).unwrap()["manifest_sha256"],
+            hash
+        );
+        assert!(result(send()).unwrap_err().contains("discarded"));
+    }
+}

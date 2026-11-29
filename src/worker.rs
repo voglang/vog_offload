@@ -1,7 +1,8 @@
 use crate::access;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -10,12 +11,14 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod logs;
+mod snapshot;
 mod status;
 pub(crate) use status::local_status;
 
 const REQUEST_LIMIT: u64 = 8192;
 const ARTIFACT_LIMIT: u64 = 4096;
 const LEASE_ENV: &str = "VOG_OFFLOAD_EXECUTION_LEASE";
+const STAGE_LOCK: &str = "stage.lock";
 
 struct Config {
     path: PathBuf,
@@ -229,7 +232,16 @@ fn sync_dir(path: &Path) -> Result<(), String> {
 }
 
 fn publish(control: &Path, receipt: &Value) -> Result<(), String> {
-    let temporary = control.join("receipt.new");
+    publish_json(control, "receipt.json", "receipt.new", receipt)
+}
+
+fn publish_json(
+    control: &Path,
+    name: &str,
+    staging: &str,
+    value: &impl serde::Serialize,
+) -> Result<(), String> {
+    let temporary = control.join(staging);
     match fs::remove_file(&temporary) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -241,10 +253,25 @@ fn publish(control: &Path, receipt: &Value) -> Result<(), String> {
         .mode(0o600)
         .open(&temporary)
         .map_err(err)?;
-    serde_json::to_writer(&mut out, receipt).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut out, value).map_err(|e| e.to_string())?;
     out.sync_all().map_err(err)?;
-    fs::rename(temporary, control.join("receipt.json")).map_err(err)?;
+    fs::rename(temporary, control.join(name)).map_err(err)?;
     sync_dir(control)
+}
+
+fn stage_lock(control: &Path, create: bool) -> Result<File, String> {
+    private_dir(control, create)?;
+    let file = controlled_file(&control.join(STAGE_LOCK), true)?;
+    if file.metadata().map_err(err)?.nlink() != 1 {
+        return Err("unsafe job staging lock".into());
+    }
+    match lock(&file, true) {
+        Ok(()) => Ok(file),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            Err("conflict: another stage or discard is in progress for this job ID".into())
+        }
+        Err(error) => Err(err(error)),
+    }
 }
 
 fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
@@ -290,7 +317,11 @@ fn uncertain(control: &Path, receipt: &mut Value, why: &str) -> Result<(), Strin
 
 fn observe(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
     let mut value = owned_receipt(config, submitter, id)?;
-    if value["state"] == "running" {
+    if value["kind"] == "snapshot" && value["state"] == "staged" {
+        if snapshot::discard_pending(config, submitter, id)? {
+            value["state"] = json!("cleaning");
+        }
+    } else if value["state"] == "running" {
         let control = config.control(id);
         let lease = controlled_file(&control.join("lease.lock"), false)?;
         if !lease_is_live(&lease).map_err(err)? {
@@ -329,11 +360,14 @@ fn stage(config: &Config, submitter: &str, id: &str, request: &Value) -> Result<
         return Err("input must be an approved synthetic fixture".into());
     }
     let control = config.control(id);
-    private_dir(&control, true)?;
+    let _stage = stage_lock(&control, true)?;
+    let _registry = registry(config)?;
+    snapshot::check_legacy_stage(&control, submitter)?;
     match fs::symlink_metadata(control.join("receipt.json")) {
         Ok(_) => {
             let existing = observe(config, submitter, id)?;
-            if existing["topic"] == topic
+            if existing["kind"] != "snapshot"
+                && existing["topic"] == topic
                 && existing["reason"] == reason
                 && existing["requested_by"] == json!(requested)
                 && existing["input"] == input
@@ -498,7 +532,10 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         let _registry = registry(&config)?;
         // The lease and durable receipt authorize this detached execution.
         receipt = read_receipt(&config, id)?;
-        if receipt["state"] != "running" || receipt["claimed"] == true {
+        if receipt["kind"] == "snapshot"
+            || receipt["state"] != "running"
+            || receipt["claimed"] == true
+        {
             return Err("execution already claimed or unavailable".into());
         }
         if receipt["launcher"] != json!(config.launcher) {
@@ -656,7 +693,7 @@ fn release(
         return Err("release requires distinct alpha and beta jobs".into());
     }
     let alpha = owned_receipt(config, submitter, primary)?;
-    if alpha["input"] != "alpha\n" || alpha["state"] != "cleaned" {
+    if alpha["kind"] == "snapshot" || alpha["input"] != "alpha\n" || alpha["state"] != "cleaned" {
         return Err("release requires a verified, cleaned alpha job".into());
     }
     let state = field(&beta, "state")?;
@@ -721,7 +758,10 @@ fn list(config: &Config, submitter: &str) -> Result<Value, String> {
         let control = config.control(id);
         private_dir(&control, false)?;
         let path = control.join("receipt.json");
-        if !path.exists() {
+        if !snapshot::exists(&path)? {
+            if let Some(reservation) = snapshot::unpublished(config, submitter, id)? {
+                jobs.push(reservation);
+            }
             continue;
         }
         let value: Value = serde_json::from_reader(controlled_file(&path, false)?)
@@ -734,19 +774,25 @@ fn list(config: &Config, submitter: &str) -> Result<Value, String> {
     Ok(json!({"jobs": jobs}))
 }
 
-fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
+fn validate_version(request: &Value) -> Result<(), String> {
     if request["v"].as_u64() != Some(1) {
         return Err("unsupported protocol version".into());
     }
+    Ok(())
+}
+
+fn submitter(config: &Config) -> Result<Cow<'_, str>, String> {
+    match config.configured_submitter.as_deref() {
+        Some(name) => Ok(Cow::Borrowed(name)),
+        None => access::authenticated_submitter().map(Cow::Owned),
+    }
+}
+
+fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
+    validate_version(request)?;
     let op = field(request, "op")?;
-    let authenticated;
-    let submitter = match &config.configured_submitter {
-        Some(configured) => configured,
-        None => {
-            authenticated = access::authenticated_submitter()?;
-            &authenticated
-        }
-    };
+    let authenticated = submitter(config)?;
+    let submitter = authenticated.as_ref();
     if op == "check" {
         return Ok(
             json!({"worker": config.worker, "submitter": submitter, "account": config.account}),
@@ -755,15 +801,25 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     if op == "logs" {
         return logs::inspect(config, submitter, job_id(request)?);
     }
+    if op == "stage" {
+        return stage(config, submitter, job_id(request)?, request);
+    }
+    if op == "discard-snapshot" {
+        return snapshot::discard(config, submitter, job_id(request)?);
+    }
     let _registry = registry(config)?;
     if op == "list" {
         return list(config, submitter);
     }
     let id = job_id(request)?;
-    if op == "stage" {
-        return stage(config, submitter, id, request);
+    if op == "status" && !snapshot::exists(&config.control(id).join("receipt.json"))? {
+        return snapshot::unpublished(config, submitter, id)?
+            .ok_or_else(|| "job is unavailable to this submitter and worker".into());
     }
     let receipt = observe(config, submitter, id)?;
+    if receipt["kind"] == "snapshot" && op != "status" {
+        return Err("operation is unavailable for snapshot jobs".into());
+    }
     match op {
         "launch" => launch(config, id, request, receipt),
         "status" => Ok(result(&receipt)),
@@ -775,9 +831,28 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
 }
 
 fn request(config_path: &Path, input: impl Read) -> Result<Value, String> {
+    let mut input = BufReader::new(input);
     let mut bytes = Vec::new();
-    input
+    (&mut input)
         .take(REQUEST_LIMIT + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > REQUEST_LIMIT {
+        return Err("request exceeds size limit".into());
+    }
+    if let Ok(header) = serde_json::from_slice::<Value>(&bytes) {
+        if header["op"] == "stage-snapshot" {
+            if !bytes.ends_with(b"\n") {
+                return Err("snapshot header must end with a newline".into());
+            }
+            validate_version(&header)?;
+            let config = Config::load(config_path)?;
+            let submitter = submitter(&config)?;
+            return snapshot::stage(&config, &submitter, &header, input);
+        }
+    }
+    input
+        .take(REQUEST_LIMIT + 1 - bytes.len() as u64)
         .read_to_end(&mut bytes)
         .map_err(err)?;
     if bytes.len() as u64 > REQUEST_LIMIT {
@@ -874,6 +949,328 @@ mod tests {
         }
     }
 
+    fn snapshot_payload(files: &[(&str, &[u8], bool)]) -> (Value, Vec<u8>) {
+        let entries: Vec<Value> = files
+            .iter()
+            .map(|(path, bytes, executable)| {
+                json!({
+                    "path": path, "size": bytes.len(), "sha256": crate::digest(bytes).unwrap(),
+                    "executable": executable,
+                })
+            })
+            .collect();
+        let mut body = serde_json::to_vec(&json!({"files": entries})).unwrap();
+        let header = json!({
+            "v": 1, "op": "stage-snapshot", "id": ID, "topic": "sample snapshot", "reason": "fixture",
+            "requested_by": "operator", "manifest_bytes": body.len(),
+            "manifest_sha256": crate::digest(&body).unwrap(), "submitter": "untrusted field",
+        });
+        for (_, bytes, _) in files {
+            body.extend_from_slice(bytes);
+        }
+        (header, body)
+    }
+
+    fn snapshot_frame(header: &Value, body: &[u8]) -> Vec<u8> {
+        let mut wire = serde_json::to_vec(header).unwrap();
+        wire.push(b'\n');
+        wire.extend_from_slice(body);
+        wire
+    }
+
+    #[test]
+    fn snapshot_stream_publishes_a_verified_owner_receipt_and_replays() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[
+            ("artifact.txt", b"not a lifecycle result", false),
+            ("src/run", b"binary\0data", true),
+        ]);
+        let frame = snapshot_frame(&header, &body);
+        let receipt = request(&fixture.policy, frame.as_slice()).unwrap();
+        let workspace = config.workspace(ID);
+        assert_eq!(receipt["kind"], "snapshot");
+        assert_eq!(receipt["state"], "staged");
+        assert_eq!(receipt["submitter"], "fixture-user");
+        assert_eq!(receipt["requested_by"], "operator");
+        assert_eq!(receipt["manifest_sha256"], header["manifest_sha256"]);
+        assert_eq!(receipt["file_count"], 2);
+        assert_eq!(receipt["snapshot_bytes"], 33);
+        assert_eq!(
+            fs::read(workspace.join("src/run")).unwrap(),
+            b"binary\0data"
+        );
+        for (path, mode) in [("src/run", 0o700), ("src", 0o700), ("artifact.txt", 0o600)] {
+            assert_eq!(
+                fs::metadata(workspace.join(path)).unwrap().mode() & 0o777,
+                mode
+            );
+        }
+        assert_eq!(request(&fixture.policy, frame.as_slice()).unwrap(), receipt);
+        let list = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
+        assert_eq!(list["jobs"], json!([receipt]));
+        assert_eq!(
+            dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap(),
+            receipt
+        );
+        for op in ["launch", "collect", "clean", "release", "stage"] {
+            assert!(
+                dispatch(
+                    &config,
+                    &json!({
+                        "v":1,"op":op,"id":ID,"token":TOKEN,"target":"artifact",
+                        "primary":TOKEN,"input":"alpha\n","topic":"fixture","reason":"test",
+                    })
+                )
+                .is_err(),
+                "{op} accepted for a snapshot"
+            );
+        }
+        let mut modified = body.clone();
+        *modified.last_mut().unwrap() = 0;
+        let damaged_frame = snapshot_frame(&header, &modified);
+        assert!(request(&fixture.policy, damaged_frame.as_slice())
+            .unwrap_err()
+            .contains("file SHA-256"));
+        let mut conflict = header.clone();
+        conflict["reason"] = json!("changed");
+        assert!(
+            request(&fixture.policy, snapshot_frame(&conflict, &body).as_slice())
+                .unwrap_err()
+                .starts_with("conflict:")
+        );
+        let discard = json!({"v":1,"op":"discard-snapshot","id":ID});
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned["snapshot_bytes"], receipt["snapshot_bytes"]);
+        assert!(!workspace.exists());
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+        assert!(request(&fixture.policy, frame.as_slice())
+            .unwrap_err()
+            .contains("discarded"));
+    }
+
+    #[test]
+    fn interrupted_snapshot_is_private_and_only_its_owner_can_resume_or_discard() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let id = ID;
+        let (header, body) = snapshot_payload(&[("part/data", b"known content", false)]);
+        let short = &body[..body.len() - 1];
+        assert!(request(&fixture.policy, snapshot_frame(&header, short).as_slice()).is_err());
+        assert!(!config.workspace(id).exists());
+        assert!(!config.control(id).join("receipt.json").exists());
+        let status = json!({"v":1,"op":"status","id":id});
+        let provisional = dispatch(&config, &status).unwrap();
+        assert_eq!(provisional["state"], "stage_interrupted");
+        assert_eq!(provisional["manifest_sha256"], header["manifest_sha256"]);
+        assert!(provisional["file_count"].is_null());
+        assert!(provisional["snapshot_bytes"].is_null());
+        let list = json!({"v":1,"op":"list"});
+        assert_eq!(
+            dispatch(&config, &list).unwrap()["jobs"],
+            json!([provisional])
+        );
+
+        let mut other = fixture.config();
+        other.configured_submitter = Some("other".into());
+        assert!(dispatch(&other, &status).is_err());
+        assert_eq!(dispatch(&other, &list).unwrap()["jobs"], json!([]));
+        assert!(snapshot::stage(&other, "other", &header, body.as_slice()).is_err());
+        let discard = json!({"v":1,"op":"discard-snapshot","id":id});
+        assert!(dispatch(&other, &discard).is_err());
+        assert!(dispatch(
+            &config,
+            &json!({
+                "v":1,"op":"stage","id":id,"topic":"sample","reason":"test","input":"alpha\n",
+            })
+        )
+        .unwrap_err()
+        .starts_with("conflict:"));
+
+        let mut with_trailing = body.clone();
+        with_trailing.push(b'x');
+        assert!(request(
+            &fixture.policy,
+            snapshot_frame(&header, &with_trailing).as_slice()
+        )
+        .unwrap_err()
+        .contains("unexpected bytes"));
+        assert!(!config.workspace(id).exists());
+        let retry = request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        assert_eq!(retry["state"], "staged");
+
+        let mut interrupted = header.clone();
+        interrupted["id"] = json!(TOKEN);
+        assert!(request(
+            &fixture.policy,
+            snapshot_frame(&interrupted, short).as_slice()
+        )
+        .is_err());
+        let partial_control = config.control(TOKEN);
+        let promoted = config.workspace(TOKEN);
+        private_dir(&promoted, true).unwrap();
+        fs::write(
+            promoted.join("verified-before-publication"),
+            "recovery fixture",
+        )
+        .unwrap();
+        let retry = snapshot_frame(&interrupted, &body);
+        assert!(request(&fixture.policy, retry.as_slice())
+            .unwrap_err()
+            .contains("does not belong to the snapshot promotion"));
+        assert!(promoted.join("verified-before-publication").exists());
+        let metadata = fs::metadata(&promoted).unwrap();
+        let reservation_path = partial_control.join("snapshot-reservation.json");
+        let mut reservation: Value =
+            serde_json::from_slice(&fs::read(&reservation_path).unwrap()).unwrap();
+        reservation["promotion"] = json!({ "device": metadata.dev(), "inode": metadata.ino() });
+        fs::write(&reservation_path, serde_json::to_vec(&reservation).unwrap()).unwrap();
+        let incoming = partial_control.join("snapshot-incoming");
+        std::os::unix::fs::symlink(&fixture.directory, &incoming).unwrap();
+        let discard = json!({"v":1,"op":"discard-snapshot","id":TOKEN});
+        assert!(dispatch(&config, &discard).is_err());
+        let status = json!({"v":1,"op":"status","id":TOKEN});
+        assert_eq!(dispatch(&config, &status).unwrap()["state"], "cleaning");
+        assert!(
+            snapshot::stage(&config, "fixture-user", &interrupted, body.as_slice())
+                .unwrap_err()
+                .contains("discarded")
+        );
+        fs::remove_file(&incoming).unwrap();
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert!(cleaned["file_count"].is_null());
+        assert!(cleaned["snapshot_bytes"].is_null());
+        assert!(!promoted.exists());
+        assert!(!partial_control.join("snapshot-incoming").exists());
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+    }
+
+    #[test]
+    fn snapshot_rejects_manifest_hash_paths_and_preexisting_workspace() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("ok", b"contents", false)]);
+        let outside = fixture.directory.join("outside");
+        private_dir(&outside, true).unwrap();
+        fs::write(outside.join("sentinel"), "private").unwrap();
+        std::os::unix::fs::symlink(&outside, config.workspace(ID)).unwrap();
+        let attempt = request(&fixture.policy, snapshot_frame(&header, &body).as_slice());
+        assert!(attempt.unwrap_err().contains("unverified state"));
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel")).unwrap(),
+            "private"
+        );
+        fs::remove_file(config.workspace(ID)).unwrap();
+
+        let mut damaged = body.clone();
+        damaged[0] = b'!';
+        assert!(request(
+            &fixture.policy,
+            snapshot_frame(&header, &damaged).as_slice()
+        )
+        .unwrap_err()
+        .contains("manifest SHA-256"));
+        let (mut bad_path, bad_body) = snapshot_payload(&[("../escape", b"contents", false)]);
+        bad_path["id"] = json!(TOKEN);
+        assert!(request(
+            &fixture.policy,
+            snapshot_frame(&bad_path, &bad_body).as_slice()
+        )
+        .is_err());
+        assert!(!config.workspace(TOKEN).exists());
+        assert!(!fixture.directory.join("escape").exists());
+    }
+
+    #[test]
+    fn snapshot_rejects_distinct_directory_spellings_that_alias_on_the_volume() {
+        let fixture = Fixture::new();
+        let decomposed = "e\u{301}";
+        let composed = "é";
+        fs::create_dir(fixture.directory.join(decomposed)).unwrap();
+        if !fixture.directory.join(composed).exists() {
+            return;
+        }
+        let (header, body) = snapshot_payload(&[
+            (&format!("{decomposed}/first"), b"one", false),
+            (&format!("{composed}/second"), b"two", false),
+        ]);
+        let config = fixture.config();
+        assert!(
+            request(&fixture.policy, snapshot_frame(&header, &body).as_slice())
+                .unwrap_err()
+                .contains("cannot create snapshot parent")
+        );
+        assert!(!config.workspace(ID).exists());
+        assert!(!config.control(ID).join("receipt.json").exists());
+    }
+
+    #[test]
+    fn snapshot_transfer_serializes_its_id_without_locking_other_jobs() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct PausedRead {
+            header: io::Cursor<Vec<u8>>,
+            body: io::Cursor<Vec<u8>>,
+            pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        }
+
+        impl Read for PausedRead {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                let from_header = self.header.read(output)?;
+                if from_header != 0 {
+                    return Ok(from_header);
+                }
+                if let Some((ready, continue_with_body)) = self.pause.take() {
+                    ready.send(()).unwrap();
+                    continue_with_body.recv().unwrap();
+                }
+                self.body.read(output)
+            }
+        }
+
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("fixture", b"bytes", false)]);
+        let (ready, paused) = mpsc::channel();
+        let (resume, continue_with_body) = mpsc::channel();
+        let policy = fixture.policy.clone();
+        let uploader = std::thread::spawn(move || {
+            request(
+                &policy,
+                PausedRead {
+                    header: io::Cursor::new(snapshot_frame(&header, &[])),
+                    body: io::Cursor::new(body),
+                    pause: Some((ready, continue_with_body)),
+                },
+            )
+        });
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let global = controlled_file(&config.root.join("registry.lock"), true).unwrap();
+        lock(&global, true).unwrap();
+        drop(global);
+        let mut legacy = json!({
+            "v":1,"op":"stage","id":ID,"topic":"other","reason":"test","input":"alpha\n",
+        });
+        assert!(dispatch(&config, &legacy)
+            .unwrap_err()
+            .starts_with("conflict:"));
+        let discard = json!({"v":1,"op":"discard-snapshot","id":ID});
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .starts_with("conflict:"));
+        let staging = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        assert_eq!(staging["state"], "staging");
+        assert!(staging["snapshot_bytes"].is_null());
+        legacy["id"] = json!(TOKEN);
+        assert_eq!(dispatch(&config, &legacy).unwrap()["state"], "staged");
+        assert!(!config.control(ID).join("receipt.json").exists());
+        resume.send(()).unwrap();
+        assert_eq!(uploader.join().unwrap().unwrap()["state"], "staged");
+    }
+
     #[test]
     fn local_status_reports_fresh_state_without_creating_layout() {
         let fixture = Fixture::new();
@@ -893,7 +1290,6 @@ mod tests {
     fn local_status_lists_all_submitters_and_checks_leases_without_publishing() {
         let fixture = Fixture::new();
         let config = fixture.stage();
-        fs::remove_file(config.root.join("registry.lock")).unwrap();
         let running = ID;
         let stale = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let cleaned = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -902,6 +1298,7 @@ mod tests {
                 "topic":"another \"sample\"", "reason":"synthetic job", "requested_by":"operator", "input":"alpha\n"
             })).unwrap();
         }
+        fs::remove_file(config.root.join("registry.lock")).unwrap();
         let mut active = read_receipt(&config, running).unwrap();
         active["state"] = json!("running");
         publish(&config.control(running), &active).unwrap();

@@ -6,6 +6,7 @@ mod enrollment_network;
 mod enrollment_server;
 mod local_address;
 mod provision;
+mod snapshot;
 mod worker;
 
 use sha2::{Digest, Sha256};
@@ -22,6 +23,8 @@ On the submitter
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
   voff logs JOB_ID [--host NAME] [--config CLIENT.json]
+  voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
+  voff discard JOB_ID [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
@@ -33,7 +36,8 @@ On the worker as administrator
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 Logs shows retained stdout and stderr for one job.
-With one paired worker, status, jobs, logs and smoke use it by default.
+Stage saves a directory snapshot. Discard removes a staged snapshot and keeps its receipt.
+With one paired worker, job commands use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
 Use --name NAME for the role being provisioned. Provisioning, sharing keys
@@ -63,6 +67,25 @@ Show retained stdout and stderr for one of your jobs. The heading identifies
 whether a stream is unavailable or contains only part of the original output.
 With one paired worker, logs uses it by default. Select a worker with --host NAME
 or use --config CLIENT.json for an external client configuration.";
+
+const STAGE_USAGE: &str = "\
+Usage: voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME
+                  [--host NAME] [--config CLIENT.json]
+
+Stage a directory snapshot on the selected worker and print its receipt as JSON.
+Save a new 32-character lowercase hexadecimal job ID before sending. If the reply
+is lost, check voff status JOB_ID on that worker or retry the same request with
+the same ID, directory contents and metadata.
+
+  voff stage ./input --id 0123456789abcdef0123456789abcdef --topic build --reason 'Stage release inputs' --requested-by release-team";
+
+const DISCARD_USAGE: &str = "\
+Usage: voff discard JOB_ID [--host NAME] [--config CLIENT.json]
+
+Remove the staged snapshot files for one of your jobs and print its retained
+receipt as JSON. Use a new job ID to stage another snapshot.
+
+  voff discard 0123456789abcdef0123456789abcdef --host lab";
 
 const SUBMITTER_USAGE: &str = "\
 Run on the submitter as the regular user.
@@ -200,12 +223,46 @@ fn is_help(arg: &str) -> bool {
     matches!(arg, "--help" | "-h")
 }
 
+fn stage_directory(directory: &str, args: &[String]) -> Result<(), String> {
+    let (mut id, mut topic, mut reason, mut requested_by, mut config, mut host) =
+        (None, None, None, None, None, None);
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if let [flag] = remainder {
+        return Err(format!("{flag} needs a value\n{STAGE_USAGE}"));
+    }
+    for [flag, value] in pairs {
+        let slot = match flag.as_str() {
+            "--id" => &mut id,
+            "--topic" => &mut topic,
+            "--reason" => &mut reason,
+            "--requested-by" => &mut requested_by,
+            "--config" => &mut config,
+            "--host" => &mut host,
+            _ => return Err(format!("unknown option {flag}\n{STAGE_USAGE}")),
+        };
+        once(slot, value, flag)?;
+    }
+    client::snapshot::stage(
+        config.map(Path::new),
+        host,
+        Path::new(directory),
+        client::snapshot::StageRequest {
+            id: id.ok_or("missing --id JOB_ID")?,
+            topic: topic.ok_or("missing --topic TEXT")?,
+            reason: reason.ok_or("missing --reason TEXT")?,
+            requested_by: requested_by.ok_or("missing --requested-by NAME")?,
+        },
+    )
+}
+
 fn run(args: &[String], program: &str) -> Result<(), String> {
     match args {
         [] => println!("{USAGE}"),
         [arg] if is_help(arg) => println!("{USAGE}"),
         [arg] if arg == "--version" => println!("{program} {}", env!("CARGO_PKG_VERSION")),
-        [arg] if arg == "__check-job-logs" => return Ok(()),
+        [arg] if matches!(arg.as_str(), "__check-job-logs" | "__check-snapshot-stage") => {
+            return Ok(())
+        }
         [role] if role == "worker" => println!("{WORKER_USAGE}"),
         [role] if role == "submitter" => println!("{SUBMITTER_USAGE}"),
         [role, flag] if role == "worker" && is_help(flag) => println!("{WORKER_USAGE}"),
@@ -305,6 +362,26 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 return client::logs::show(args.config, args.host, job);
             }
         }
+        [cmd, args @ ..] if cmd == "stage" => {
+            let (directory, opts) = leading_positional(args);
+            if matches!(opts, [flag] if is_help(flag)) {
+                println!("{STAGE_USAGE}");
+            } else {
+                let directory =
+                    directory.ok_or_else(|| format!("missing DIRECTORY\n{STAGE_USAGE}"))?;
+                return stage_directory(directory, opts);
+            }
+        }
+        [cmd, args @ ..] if cmd == "discard" => {
+            let (id, opts) = leading_positional(args);
+            if matches!(opts, [flag] if is_help(flag)) {
+                println!("{DISCARD_USAGE}");
+            } else {
+                let id = id.ok_or_else(|| format!("missing JOB_ID\n{DISCARD_USAGE}"))?;
+                let args = options(opts, false)?;
+                return client::snapshot::discard(args.config, args.host, id);
+            }
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -365,6 +442,46 @@ mod tests {
         let args = ["__check-job-logs".into()];
         assert!(run(&args, "voff").is_ok());
         assert!(run(&[args[0].clone(), "extra".into()], "voff").is_err());
+    }
+
+    #[test]
+    fn snapshot_commands_require_a_caller_generated_id() {
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args, "voff")
+        };
+        for args in [
+            ["stage", "--help"].as_slice(),
+            ["discard", "--help"].as_slice(),
+            ["__check-snapshot-stage"].as_slice(),
+        ] {
+            assert!(run_args(args).is_ok(), "{args:?}");
+        }
+        let missing = run_args(&["stage", "./fixture"]).unwrap_err();
+        assert!(missing.contains("missing --id JOB_ID"), "{missing}");
+        let missing = run_args(&["discard"]).unwrap_err();
+        assert!(missing.contains("missing JOB_ID"), "{missing}");
+        let invalid = run_args(&[
+            "stage",
+            "./fixture",
+            "--id",
+            "invalid",
+            "--topic",
+            "build",
+            "--reason",
+            "verify",
+            "--requested-by",
+            "operator",
+        ])
+        .unwrap_err();
+        assert!(
+            invalid.contains("32 lowercase hexadecimal characters"),
+            "{invalid}"
+        );
+        assert!(run_args(&["discard", "invalid"])
+            .unwrap_err()
+            .contains("32 lowercase"));
+        assert!(run_args(&["__check-snapshot-stage", "extra"]).is_err());
     }
 
     #[test]
