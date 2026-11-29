@@ -137,18 +137,18 @@ xdg_base() {
 
 supported_directory "$home" && [[ "$home" != / ]] || fail 'the local account needs an absolute home directory with a supported path'
 config_parent=$(xdg_base XDG_CONFIG_HOME .config)
-offload_parent=$config_parent/vog-offload
+offload_parent=$config_parent/voff
 binding_dir=$offload_parent/.submitter
 submitter_binding=$binding_dir/submitter
 ssh_parent=$home/.ssh
-identity_dir=$ssh_parent/vog-offload
+identity_dir=$ssh_parent/voff
 identity=$identity_dir/id_ed25519
 public_key=$identity.pub
 if "$route_only"; then
     state_parent=$(xdg_base XDG_STATE_HOME .local/state)
     data_parent=$(xdg_base XDG_DATA_HOME .local/share)
-    state_root=$state_parent/vog-offload
-    artifact_root=$data_parent/vog-offload
+    state_root=$state_parent/voff
+    artifact_root=$data_parent/voff
 fi
 
 present() {
@@ -424,7 +424,7 @@ setup_identity() {
         begin_stage "$identity_dir"
         if ! present "$identity"; then
             check_missing_key
-            ssh-keygen -q -t ed25519 -N '' -C "vog-offload-$submitter" -f "$stage/key"
+            ssh-keygen -q -t ed25519 -N '' -C "voff-$submitter" -f "$stage/key"
             publish_file "$stage/key" "$identity"
         fi
         check_private_key
@@ -519,7 +519,7 @@ read_host_key() {
 }
 
 discover_worker() (
-    local alias=vog-offload-discovery known_hosts ssh_config address=${discovery_address:-$address}
+    local alias=voff-discovery known_hosts ssh_config address=${discovery_address:-$address}
     begin_stage "$binding_dir"
     known_hosts=$stage/known_hosts
     ssh_config=$stage/ssh_config
@@ -559,7 +559,7 @@ add_route() {
         fail "expected worker $worker from --worker NAME, but the authenticated worker reported $reported_worker"
     fi
     worker=$reported_worker
-    alias=vog-offload-$worker
+    alias=voff-$worker
     setup=$offload_parent/$worker
     state=$state_root/$worker
     artifacts=$artifact_root/$worker

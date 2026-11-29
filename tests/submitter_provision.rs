@@ -73,18 +73,18 @@ printf '%s\n' "${config%/*}" > "$fixture_root/probe-path"
 [[ $(ls -ld "${config%/*}") == drwx------* ]]
 [[ $(ls -ld "$config") == -rw-------* ]]
 [[ $(ls -ld "${config%/*}/known_hosts") == -rw-------* ]]
-grep -Fqx 'Host vog-offload-discovery' "$config"
+grep -Fqx 'Host voff-discovery' "$config"
 grep -Fqx "    HostName $fixture_discovery_address" "$config"
-grep -Fqx '    HostKeyAlias vog-offload-discovery' "$config"
+grep -Fqx '    HostKeyAlias voff-discovery' "$config"
 grep -Fqx '    BatchMode yes' "$config"
 grep -Fqx '    IdentityAgent none' "$config"
 grep -Fqx '    HostKeyAlgorithms ssh-ed25519' "$config"
 grep -Fqx '    StrictHostKeyChecking yes' "$config"
 grep -Fqx '    GlobalKnownHostsFile /dev/null' "$config"
 grep -Fqx "    UserKnownHostsFile \"${config%/*}/known_hosts\"" "$config"
-grep -Fqx "    IdentityFile \"$fixture_home/.ssh/vog-offload/id_ed25519\"" "$config"
+grep -Fqx "    IdentityFile \"$fixture_home/.ssh/voff/id_ed25519\"" "$config"
 expected_key=$(awk '{print $1, $2}' "${fixture_discovery_host_key:-$fixture_host_key}")
-grep -Fqx "vog-offload-discovery $expected_key" "${config%/*}/known_hosts"
+grep -Fqx "voff-discovery $expected_key" "${config%/*}/known_hosts"
 if [[ "${fixture_discovery_failure:-}" == yes ]]; then
     printf '%s\n' 'synthetic SSH failure' >&2
     exit 1
@@ -187,11 +187,11 @@ hostname() {
     }
 
     fn identity_dir(&self) -> PathBuf {
-        self.home.join(".ssh/vog-offload")
+        self.home.join(".ssh/voff")
     }
 
     fn binding_dir(&self) -> PathBuf {
-        self.home.join(".config/vog-offload/.submitter")
+        self.home.join(".config/voff/.submitter")
     }
 
     fn assert_probe_cleaned(&self) {
@@ -238,8 +238,8 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
         fs::read_to_string(fixture.root.join("tailnet-key-probe")).unwrap(),
         "worker.example\n"
     );
-    assert!(!fixture.home.join(".config/vog-offload/local").exists());
-    assert!(!fixture.home.join(".config/vog-offload/remote").exists());
+    assert!(!fixture.home.join(".config/voff/local").exists());
+    assert!(!fixture.home.join(".config/voff/remote").exists());
     assert!(!fixture.home.join(".local").exists());
 }
 
@@ -255,7 +255,7 @@ fn tailnet_pairing_uses_the_vetted_ip_for_discovery_and_preserves_the_saved_pin(
             .env("fixture_discovery_address", peer);
         command
     };
-    let route = fixture.home.join(".config/vog-offload/remote");
+    let route = fixture.home.join(".config/voff/remote");
     for ip in ["100.64.0.9", "fd7a:115c:a1e0::9"] {
         let preview = pairing(ip).arg("--preview").output().unwrap();
         assert!(preview.status.success(), "{preview:?}");
@@ -352,7 +352,7 @@ fn confirmed_self_addresses_use_the_local_host_key_without_rewriting_the_route()
     );
     assert!(applied.status.success(), "{applied:?}");
     fixture.assert_probe_cleaned();
-    let worker = fixture.home.join(".config/vog-offload/self-worker");
+    let worker = fixture.home.join(".config/voff/self-worker");
     let ssh_config = fs::read_to_string(worker.join("ssh_config")).unwrap();
     assert!(
         ssh_config.contains(&format!("HostName {address}\n")),
@@ -531,8 +531,8 @@ fn pairing_prompts_for_missing_worker_inputs_and_stops_before_writing() {
         .unwrap();
     assert!(!missing.status.success(), "{missing:?}");
     assert!(String::from_utf8_lossy(&missing.stderr).contains("missing --address HOST"));
-    assert!(!fixture.home.join(".config/vog-offload/local").exists());
-    assert!(!fixture.home.join(".config/vog-offload/remote").exists());
+    assert!(!fixture.home.join(".config/voff/local").exists());
+    assert!(!fixture.home.join(".config/voff/remote").exists());
 }
 
 #[test]
@@ -580,10 +580,7 @@ fn pairing_requires_authentication_in_preview_and_apply_even_with_an_explicit_na
         assert!(offline.stdout.is_empty(), "{offline:?}");
         assert!(String::from_utf8_lossy(&offline.stderr).contains("synthetic SSH failure"));
         fixture.assert_probe_cleaned();
-        assert!(!fixture
-            .home
-            .join(".config/vog-offload/offline-name")
-            .exists());
+        assert!(!fixture.home.join(".config/voff/offline-name").exists());
     }
     assert!(!fixture.home.join(".local").exists());
 }
@@ -607,7 +604,7 @@ fn discovered_worker_is_saved_under_its_reported_name_after_confirmation() {
     );
     fixture.assert_probe_cleaned();
 
-    let worker = fixture.home.join(".config/vog-offload/reported-worker");
+    let worker = fixture.home.join(".config/voff/reported-worker");
     let client = read_client_config(&worker);
     assert_eq!(
         client["hosts"]["reported-worker"]["worker"],
@@ -615,11 +612,11 @@ fn discovered_worker_is_saved_under_its_reported_name_after_confirmation() {
     );
     let pinned = fs::read_to_string(worker.join("known_hosts")).unwrap();
     assert!(
-        pinned.starts_with("vog-offload-reported-worker ssh-ed25519 "),
+        pinned.starts_with("voff-reported-worker ssh-ed25519 "),
         "{pinned}"
     );
     let config = fs::read_to_string(worker.join("ssh_config")).unwrap();
-    assert!(!config.contains("vog-offload-discovery"), "{config}");
+    assert!(!config.contains("voff-discovery"), "{config}");
 
     let pairing_files = ["client.json", "known_hosts", "ssh_config"]
         .map(|file| (file, fs::read(worker.join(file)).unwrap()));
@@ -641,10 +638,7 @@ fn discovered_worker_is_saved_under_its_reported_name_after_confirmation() {
         "{error}"
     );
     fixture.assert_probe_cleaned();
-    assert!(!fixture
-        .home
-        .join(".config/vog-offload/unexpected-worker")
-        .exists());
+    assert!(!fixture.home.join(".config/voff/unexpected-worker").exists());
     for (file, contents) in pairing_files {
         assert_eq!(fs::read(worker.join(file)).unwrap(), contents);
     }
@@ -753,7 +747,7 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
     let declined = run_in_terminal(&mut command("worker.example"), b"n\n");
     assert!(declined.status.success(), "{declined:?}");
     assert!(declined.stderr.is_empty(), "{declined:?}");
-    let path = fixture.home.join(".config/vog-offload/remote");
+    let path = fixture.home.join(".config/voff/remote");
     assert!(!path.exists());
 
     let applied = run_in_terminal(&mut command("worker.example"), b"Y\n");
@@ -804,16 +798,16 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
             other_host_key.with_extension("pub"),
         ),
     ] {
-        let dir = fixture.home.join(".config/vog-offload").join(worker);
+        let dir = fixture.home.join(".config/voff").join(worker);
         assert!(!dir.join("id_ed25519").exists());
         let client = read_client_config(&dir);
         assert_deferred_directory(
             &client["state_dir"],
-            &fixture.home.join(".local/state/vog-offload").join(worker),
+            &fixture.home.join(".local/state/voff").join(worker),
         );
         assert_deferred_directory(
             &client["artifact_dir"],
-            &fixture.home.join(".local/share/vog-offload").join(worker),
+            &fixture.home.join(".local/share/voff").join(worker),
         );
         let route = &client["hosts"][worker];
         let effective = Command::new("/usr/bin/ssh")
@@ -839,7 +833,7 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
         let key = source.split_whitespace().nth(1).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("known_hosts")).unwrap(),
-            format!("vog-offload-{worker} ssh-ed25519 {key}\n")
+            format!("voff-{worker} ssh-ed25519 {key}\n")
         );
     }
     let repeat = command("worker.example").output().unwrap();
@@ -917,7 +911,7 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
 
     let applied = run_in_terminal(&mut provision(), b"y\n");
     assert!(applied.status.success(), "{applied:?}");
-    let binding_dir = config_home.join("vog-offload/.submitter");
+    let binding_dir = config_home.join("voff/.submitter");
     let binding = binding_dir.join("submitter");
     let identity = fixture.identity_dir().join("id_ed25519");
     let initial_key = fs::read(&identity).unwrap();
@@ -926,7 +920,7 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
     assert!(!binding_dir.join("id_ed25519").exists());
     assert!(!binding_dir.join("id_ed25519.pub").exists());
 
-    let route_dir = config_home.join("vog-offload/remote");
+    let route_dir = config_home.join("voff/remote");
     let preview = route().arg("--preview").output().unwrap();
     assert!(preview.status.success(), "{preview:?}");
     assert!(!route_dir.exists());
@@ -939,11 +933,8 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
     let applied = run_in_terminal(&mut route(), b"y\n");
     assert!(applied.status.success(), "{applied:?}");
     let client = read_client_config(&route_dir);
-    assert_deferred_directory(&client["state_dir"], &state_home.join("vog-offload/remote"));
-    assert_deferred_directory(
-        &client["artifact_dir"],
-        &data_home.join("vog-offload/remote"),
-    );
+    assert_deferred_directory(&client["state_dir"], &state_home.join("voff/remote"));
+    assert_deferred_directory(&client["artifact_dir"], &data_home.join("voff/remote"));
     assert!(!route_dir.join("id_ed25519").exists());
     assert!(!route_dir.join("id_ed25519.pub").exists());
     assert!(!fixture.home.join(".config").exists());
@@ -990,16 +981,13 @@ fn pairing_only_writes_connection_files_when_an_xdg_storage_base_overlaps_config
             b"y\n",
         );
         assert!(applied.status.success(), "{applied:?}");
-        let route = config.join("vog-offload/loopback");
+        let route = config.join("voff/loopback");
         let client = read_client_config(&route);
         assert_eq!(
             client[shared_field].as_str().map(Path::new),
             Some(route.as_path())
         );
-        assert_deferred_directory(
-            &client[separate_field],
-            &separate.join("vog-offload/loopback"),
-        );
+        assert_deferred_directory(&client[separate_field], &separate.join("voff/loopback"));
         assert_eq!(fs::read_dir(&separate).unwrap().count(), 0);
         let mut files: Vec<_> = fs::read_dir(&route)
             .unwrap()
@@ -1025,8 +1013,8 @@ fn pairing_still_rejects_an_existing_symlink_storage_base() {
         .unwrap();
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("symbolic link"));
-    assert!(!fixture.home.join(".config/vog-offload/loopback").exists());
-    assert!(!fixture.home.join("vog-offload").exists());
+    assert!(!fixture.home.join(".config/voff/loopback").exists());
+    assert!(!fixture.home.join("voff").exists());
 }
 
 #[test]
@@ -1050,14 +1038,14 @@ fn empty_and_relative_xdg_roots_fall_back_to_the_login_home() {
         configure_xdg(&mut route);
         let applied = run_in_terminal(&mut route, b"y\n");
         assert!(applied.status.success(), "{applied:?}");
-        let client = read_client_config(&fixture.home.join(".config/vog-offload/loopback"));
+        let client = read_client_config(&fixture.home.join(".config/voff/loopback"));
         assert_deferred_directory(
             &client["state_dir"],
-            &fixture.home.join(".local/state/vog-offload/loopback"),
+            &fixture.home.join(".local/state/voff/loopback"),
         );
         assert_deferred_directory(
             &client["artifact_dir"],
-            &fixture.home.join(".local/share/vog-offload/loopback"),
+            &fixture.home.join(".local/share/voff/loopback"),
         );
         assert!(!fixture.root.join("relative base").exists());
         assert!(!fixture.home.join(".local").exists());
@@ -1068,7 +1056,7 @@ fn empty_and_relative_xdg_roots_fall_back_to_the_login_home() {
 fn refuses_to_replace_a_route_with_a_separate_identity() {
     let fixture = Fixture::new();
     fixture.install_identity();
-    let existing = fixture.home.join(".config/vog-offload/existing");
+    let existing = fixture.home.join(".config/voff/existing");
     DirBuilder::new().mode(0o700).create(&existing).unwrap();
     let originals: [(&str, &[u8]); 4] = [
         ("submitter", b"other-operator\n"),

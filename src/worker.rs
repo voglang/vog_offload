@@ -19,7 +19,7 @@ pub(crate) use status::local_status;
 
 const REQUEST_LIMIT: u64 = 8192;
 const ARTIFACT_LIMIT: u64 = 4096;
-const LEASE_ENV: &str = "VOG_OFFLOAD_EXECUTION_LEASE";
+const LEASE_ENV: &str = "VOFF_EXECUTION_LEASE";
 const STAGE_LOCK: &str = "stage.lock";
 
 struct Config {
@@ -986,7 +986,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
-                "vog-offload-worker-{}-{}-{}",
+                "voff-worker-{}-{}-{}",
                 std::process::id(),
                 millis(),
                 NEXT.fetch_add(1, Ordering::Relaxed),

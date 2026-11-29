@@ -1,4 +1,4 @@
-# vog_offload
+# voff
 
 Remote execution for Vog development. A submitter sends a snapshot to a
 worker, tracks the job across disconnects, and retrieves verified results.
@@ -20,7 +20,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Use `voff` in the terminal. The existing `vog-offload` name also works.
+The package builds a single command, `voff`.
 The client uses OpenSSH. A worker running the supplied smoke recipe
 needs nono and the macOS system text utilities. Cargo is a build-time dependency.
 
@@ -120,7 +120,7 @@ On first setup, review the plan and confirm. Provisioning runs
 `claude setup-token` as your login user. Sign in with the subscription
 you want jobs to use, then paste the setup token at voff’s hidden prompt
 and press Return on an empty line.
-Voff installs it under `/Library/VogOffload`. Running the command again
+Voff installs it under `/Library/Application Support/org.voglang.voff/`. Running the command again
 reuses the installed token.
 
 For scripted import or rotation, use `--claude-token-file FILE` with the
@@ -204,10 +204,10 @@ An empty or relative value uses the default.
 
 | Files | Default location | Base override |
 | --- | --- | --- |
-| Submitter name, worker routes, SSH settings and pinned host public keys | `~/.config/vog-offload/` | `XDG_CONFIG_HOME` |
-| Job receipts and resume state | `~/.local/state/vog-offload/<worker>/` | `XDG_STATE_HOME` |
-| Collected artifacts | `~/.local/share/vog-offload/<worker>/` | `XDG_DATA_HOME` |
-| Submitter’s SSH key pair | `~/.ssh/vog-offload/id_ed25519` and `id_ed25519.pub` | Fixed under the user’s home |
+| Submitter name, worker routes, SSH settings and pinned host public keys | `~/.config/voff/` | `XDG_CONFIG_HOME` |
+| Job receipts and resume state | `~/.local/state/voff/<worker>/` | `XDG_STATE_HOME` |
+| Collected artifacts | `~/.local/share/voff/<worker>/` | `XDG_DATA_HOME` |
+| Submitter’s SSH key pair | `~/.ssh/voff/id_ed25519` and `id_ed25519.pub` | Fixed under the user’s home |
 
 Pairing writes the connection files in the worker’s configuration directory.
 Starting a job creates its local receipt directory. Collecting the first
@@ -375,9 +375,9 @@ copy on your path.
 
 Repeat steps 3–5 for each new submitter–worker pair, including self-offload.
 
-### Uninstall a worker or switch from `vogworker` to `voffworker`
+### Uninstall a worker
 
-On the worker Mac, use the current CLI to inspect what will be removed:
+On the worker Mac, use the CLI for the installed layout to preview retirement.
 
 ```sh
 ./target/release/voff worker uninstall --preview
@@ -403,8 +403,7 @@ Cancel or leave the final confirmation blank to exit.
 Uninstall also retires the worker account, SSH access and installed
 tools. A Mac that also submits jobs keeps its submitter identity,
 pairings and collected artifacts. If an uninstall was interrupted,
-rerun the command to review the work still pending. A retirement begun
-by an older version offers the same archive-or-delete choice.
+rerun the same uninstaller to review the work still pending.
 
 Before retirement, check jobs with `sudo voff worker status` on a current
 worker or `voff status --host NAME` from each paired submitter of a legacy
@@ -416,20 +415,28 @@ belongs to the dedicated worker account and that no jobs are active, then run
 `sudo launchctl bootout user/UID` with that UID. This stops services for that
 account.
 
-For a worker previously provisioned as `vogworker`, including the
-single-submitter prototype, use the uninstall plan above to retire it. Then
-run `sudo ./target/release/voff worker provision` to create `voffworker`
-and authorize the submitter keys for the new installation.
-Pairing now uses SSH account `voffworker`.
+### Clean reinstall from 0.1.12 on Mac4 and Mac2
 
-If a submitter saved a pairing whose `ssh_config` contains `User vogworker`,
-find it at `~/.config/vog-offload/<worker>/` or
-`$XDG_CONFIG_HOME/vog-offload/<worker>/`. Move only `client.json`,
-`ssh_config`, and `known_hosts` into a new private backup directory. Keep
-the worker directory and its other contents in place, since overlapping XDG
-bases can put receipts and artifacts there too. Once the worker authorizes
-the submitter key, run `voff submitter pair worker`. If you never saved a
-pairing, no backup is needed.
+Keep a separately named 0.1.12 binary on each Mac. Use the worker's
+installed layout to choose the uninstaller. A worker under
+`/Library/VogOffload/` uses the old binary throughout retirement.
+Version 0.1.13 provisions a fresh installation under
+`/Library/Application Support/org.voglang.voff/` and worker data under
+`/private/var/db/voff/`.
+
+1. On Mac4, use 0.1.12 to check worker status, preview uninstall and
+   uninstall with **Archive**. Record the archive location. Provision
+   Mac4 with 0.1.13 and enroll a new Claude credential if it needs one.
+2. On Mac2, preserve the old submitter's SSH identity, pairings, receipts
+   and artifacts, including custom paths named in its client configuration.
+   The old default directories are named `vog-offload`. Provision the
+   new submitter, share its public key with Mac4, authorize it on Mac4
+   and pair Mac4 from Mac2.
+3. Require a passing remote smoke before retiring Mac2's worker. Use
+   0.1.12 to preview and archive that installation. Provision the new
+   worker, authorize the same new Mac2 submitter, pair locally, and run
+   its smoke. Grant LLM access and qualify Claude on each worker that
+   will run model jobs.
 
 ### Revoke a lost or retired submitter
 

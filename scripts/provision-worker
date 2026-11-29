@@ -89,31 +89,32 @@ fi
 platform=$(uname -s)
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
 account=voffworker
-install_dir=/Library/VogOffload
-operation_lock=${install_dir%/*}/.vog-offload.lock
-retiring=${install_dir%/*}/.vog-offload-retiring
+library=/Library
+install_dir="$library/Application Support/org.voglang.voff"
+operation_lock=$library/.voff.lock
+retiring=$library/.voff-retiring
 worker_config=$install_dir/worker.json
-data_dir=/private/var/db/vog-offload
+data_dir=/private/var/db/voff
 home=$data_dir/home
 state=$data_dir/state
 claude_supervisor=$data_dir/claude-supervisor
 sshd_main=/private/etc/ssh/sshd_config
 sshd_dir=/private/etc/ssh/sshd_config.d
-sshd_rule=$sshd_dir/000-vog-offload.conf
+sshd_rule=$sshd_dir/000-voff.conf
 entry=$install_dir/ssh-entry
 key_file=$install_dir/authorized_keys
 access_lock=$install_dir/.access.lock
 access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
-installed_binary=$install_dir/vog-offload
+installed_binary=$install_dir/voff
 installed_recipe=$install_dir/lifecycle-nono
 installed_claude_token=$install_dir/claude-token
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
 recipe_0_1_4_hash=36f04dc60363cd1d444143603daaa70faff65e6e7de894aa7d5cc5b3c34bcad3
 enrollment_dir=$install_dir/enrollment
-enrollment_label=org.voglang.voff-enrollment
-enrollment_plist=${install_dir%/*}/LaunchDaemons/$enrollment_label.plist
+enrollment_label=org.voglang.voff.enrollment
+enrollment_plist=$library/LaunchDaemons/$enrollment_label.plist
 enrollment_service=system/$enrollment_label
 binary_action=
 ssh_access_group=com.apple.access_ssh
@@ -320,10 +321,10 @@ render_entry() {
     cat <<ENTRY
 #!/bin/sh
 set -eu
-case "\${SSH_ORIGINAL_COMMAND-}" in vog-offload-worker) ;; *) exit 126 ;; esac
-exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=$home \\
+case "\${SSH_ORIGINAL_COMMAND-}" in voff-worker) ;; *) exit 126 ;; esac
+exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="$home" \\
     SSH_USER_AUTH="\${SSH_USER_AUTH-}" \\
-    $install_dir/vog-offload worker $install_dir/worker.json
+    "$installed_binary" worker "$worker_config"
 ENTRY
 }
 
@@ -332,8 +333,8 @@ render_launcher() {
 #!/bin/sh
 set -eu
 [ "\$#" -eq 1 ] || exit 2
-export HOME=$home
-exec $install_dir/lifecycle-nono $install_dir/nono $install_dir/lifecycle-profile.json "\$1"
+export HOME="$home"
+exec "$installed_recipe" "$install_dir/nono" "$install_dir/lifecycle-profile.json" "\$1"
 LAUNCHER
 }
 
@@ -436,9 +437,9 @@ verify_enrollment_listener() {
 
 render_ssh_rule() {
     cat <<RULE
-# Managed by vog-offload worker provisioning.
+# Managed by voff worker provisioning.
 Match User $account
-    AuthorizedKeysFile $key_file
+    AuthorizedKeysFile "$key_file"
     AuthorizedKeysCommand none
     TrustedUserCAKeys none
     AuthenticationMethods publickey
@@ -450,7 +451,7 @@ Match User $account
     ExposeAuthInfo yes
     # sshd overwrites these defaults with authenticated session values.
     SetEnv SSH_USER_AUTH= SSH_ORIGINAL_COMMAND= ENV= BASH_ENV=
-    ForceCommand $entry
+    ForceCommand "$entry"
     DisableForwarding yes
     PermitTTY no
     PermitUserRC no
@@ -492,7 +493,7 @@ legacy_installation() {
     fi
     if exists "$sshd_rule"; then
         file_permissions "$sshd_rule" 644
-        grep -Fqx "    ForceCommand $entry" "$sshd_rule" &&
+        grep -Fqx "    ForceCommand \"$entry\"" "$sshd_rule" &&
             ! grep -Fqx '    ExposeAuthInfo yes' "$sshd_rule"
     else
         return 1
@@ -807,7 +808,7 @@ check_recipe_plan() {
 
 preflight() {
     local path
-    for path in / /Library /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
+    for path in / "$library" "${install_dir%/*}" /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
         root_path "$path" directory
     done
     if exists "${enrollment_plist%/*}"; then
@@ -841,6 +842,20 @@ preflight() {
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
 
+check_previous_installation() {
+    local path
+    for path in "$library/VogOffload" "$library/.vog-offload-retiring" \
+        "$library/LaunchDaemons/org.voglang.voff-enrollment.plist" \
+        "$sshd_dir/000-vog-offload.conf"; do
+        if exists "$path"; then
+            fail "previous worker installation detected at $path. Use the previously installed binary to finish uninstalling it before provisioning this release"
+        fi
+    done
+    if launchctl print system/org.voglang.voff-enrollment >/dev/null 2>&1; then
+        fail 'previous enrollment service is still loaded. Use the previously installed binary to finish uninstalling the worker before provisioning this release'
+    fi
+}
+
 check_retirement() {
     if exists "$retiring"; then
         fail 'worker uninstall is pending. Run sudo voff worker uninstall to finish before provisioning again'
@@ -849,7 +864,9 @@ check_retirement() {
 
 if [ "$platform" = Darwin ]; then
     root_path / directory
-    root_path /Library directory
+    root_path "$library" directory
+    root_path "${install_dir%/*}" directory
+    check_previous_installation
     directory_status "$install_dir"
     check_retirement
 fi
@@ -892,7 +909,7 @@ Worker provisioning plan
   Administrator-managed submitter access at $key_file
   Dedicated local non-admin account and group $account
   Admin-owned home $home and account-private state $state
-  Worker controller at $install_dir
+  Worker controller at $installed_binary
   Authorized submitters can stage up to 1 GiB per snapshot
   Existing and new authorized submitters can run standard commands inside nono
   Standard jobs have a private workspace and blocked network access
@@ -995,6 +1012,8 @@ exec 8>>"$operation_lock"
 file_permissions "$operation_lock" 600
 lockf -s -t 0 8 || fail 'another worker administration command holds the worker lock'
 check_retirement
+check_previous_installation
+root_path "${install_dir%/*}" directory
 ensure_directory "$install_dir"
 directory_status "$install_dir"
 lock=$install_dir/.provision.lock
@@ -1052,19 +1071,19 @@ stage_input() {
 }
 
 if [ "$binary_action" != retain ]; then
-    stage_input "$binary" "$binary_hash" "$stage/vog-offload"
-    chmod 755 "$stage/vog-offload"
-    "$stage/vog-offload" __enrollment-serve --check-host-key >/dev/null 2>&1 ||
+    stage_input "$binary" "$binary_hash" "$stage/voff"
+    chmod 755 "$stage/voff"
+    "$stage/voff" __enrollment-serve --check-host-key >/dev/null 2>&1 ||
         fail 'the supplied controller does not support tailnet host-key discovery'
-    "$stage/vog-offload" __check-job-logs >/dev/null 2>&1 ||
+    "$stage/voff" __check-job-logs >/dev/null 2>&1 ||
         fail 'the supplied controller does not support authenticated job logs'
-    "$stage/vog-offload" __check-snapshot-stage >/dev/null 2>&1 ||
+    "$stage/voff" __check-snapshot-stage >/dev/null 2>&1 ||
         fail 'the supplied controller does not support verified snapshot staging'
-    "$stage/vog-offload" __check-standard-exec >/dev/null 2>&1 ||
+    "$stage/voff" __check-standard-exec >/dev/null 2>&1 ||
         fail 'the supplied controller does not support standard command execution'
-    "$stage/vog-offload" __check-event-watch >/dev/null 2>&1 ||
+    "$stage/voff" __check-event-watch >/dev/null 2>&1 ||
         fail 'the supplied controller does not support resumable job events'
-    "$stage/vog-offload" __check-claude-broker >/dev/null 2>&1 ||
+    "$stage/voff" __check-claude-broker >/dev/null 2>&1 ||
         fail 'the supplied controller does not support the Claude broker'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
@@ -1108,7 +1127,7 @@ verify_sshd() {
         fail "sshd rejected $config"
     effective=$(sshd -T -f "$config" -h "$stage/test_host_key" \
         -C "user=$account,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22" |
-        awk '{$1 = tolower($1); print}') ||
+        awk '{sub(/^[^[:blank:]]+/, tolower($1)); print}') ||
         fail 'cannot establish effective sshd settings for the worker'
     for expected in \
         "authorizedkeysfile $key_file" 'authorizedkeyscommand none' 'trustedusercakeys none' \
@@ -1116,7 +1135,7 @@ verify_sshd() {
         'kbdinteractiveauthentication no' 'hostbasedauthentication no' 'gssapiauthentication no' \
         'exposeauthinfo yes' 'setenv SSH_USER_AUTH=' 'setenv SSH_ORIGINAL_COMMAND=' \
         'setenv ENV=' 'setenv BASH_ENV=' \
-        "forcecommand $entry" 'disableforwarding yes' 'permittty no' 'permituserrc no' \
+        "forcecommand \"$entry\"" 'disableforwarding yes' 'permittty no' 'permituserrc no' \
         'permituserenvironment no' 'permittunnel no' 'strictmodes yes' 'usepam yes'; do
         printf '%s\n' "$effective" | grep -Fqx "$expected" ||
             fail "sshd must report '$expected' for $account"
@@ -1126,9 +1145,9 @@ verify_sshd() {
 if ! exists "$sshd_rule"; then
     # Include the staged rule first while keeping all of the host's actual
     # configuration, including the absolute references to its other drop-ins.
-    printf 'Include %s\nInclude %s\n' "$stage/sshd.conf" "$sshd_main" >"$stage/sshd-check"
+    printf 'Include "%s"\nInclude "%s"\n' "$stage/sshd.conf" "$sshd_main" >"$stage/sshd-check"
     verify_sshd "$stage/sshd-check"
-    ssh_stage=$(mktemp "$sshd_dir/.vog-offload.XXXXXXXX")
+    ssh_stage=$(mktemp "$sshd_dir/.voff.XXXXXXXX")
     cat "$stage/sshd.conf" >"$ssh_stage"
     publish "$sshd_rule" 644 "$ssh_stage"
     remove_rule=yes
@@ -1213,7 +1232,7 @@ fi
 enrollment_status
 
 if [ "$binary_action" = install ]; then
-    publish "$installed_binary" 755 "$stage/vog-offload"
+    publish "$installed_binary" 755 "$stage/voff"
 elif [ "$binary_action" = upgrade ]; then
     controller_status
     if [ "$enrollment_loaded" = yes ]; then
@@ -1222,7 +1241,7 @@ elif [ "$binary_action" = upgrade ]; then
         [ "$enrollment_loaded" = no ] || fail 'the enrollment listener is still loaded'
     fi
     controller_status
-    mv -f "$stage/vog-offload" "$installed_binary" || fail 'cannot replace the installed controller'
+    mv -f "$stage/voff" "$installed_binary" || fail 'cannot replace the installed controller'
     binary_action=retain
     changed=1
 fi
@@ -1260,7 +1279,7 @@ access_status
 if ! exists "$enrollment_plist"; then
     ensure_directory "${enrollment_plist%/*}"
     root_path "${enrollment_plist%/*}" directory
-    enrollment_stage=$(mktemp "${enrollment_plist%/*}/.vog-offload.XXXXXXXX")
+    enrollment_stage=$(mktemp "${enrollment_plist%/*}/.voff.XXXXXXXX")
     render_enrollment_plist >"$enrollment_stage"
     plutil -lint "$enrollment_stage" >/dev/null || fail 'invalid enrollment launchd configuration'
     publish "$enrollment_plist" 644 "$enrollment_stage"

@@ -36,7 +36,8 @@ impl Drop for Fixture {
 #[test]
 fn launcher_builds_artifacts_with_the_network_block_flag() {
     let fixture = Fixture::new();
-    let root = &fixture.0;
+    let root = fixture.0.join("Application Support/org.voglang.voff");
+    fs::create_dir_all(&root).unwrap();
     let profile = root.join("profile.json");
     let recipe = root.join("lifecycle-nono");
     let nono = root.join("nono");

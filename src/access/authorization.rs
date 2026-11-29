@@ -69,8 +69,8 @@ impl LocalSubmitter {
             Some(path) => absolute_directory(path, self.uid)?,
             None => child_directory(&home, ".config", self.uid, Directory::UserOwned)?,
         };
-        let offload = child_directory(&config, "vog-offload", self.uid, Directory::UserOwned)?;
-        let binding = child_directory(&offload, ".submitter", self.uid, Directory::Private)?;
+        let namespace = child_directory(&config, "voff", self.uid, Directory::UserOwned)?;
+        let binding = child_directory(&namespace, ".submitter", self.uid, Directory::Private)?;
         let file = private_file(&binding, "submitter", self.uid)?;
         let raw = limited_read(file, NAME_LIMIT).ok()?;
         let name = raw.strip_suffix('\n').filter(|name| valid_name(name))?;
@@ -80,7 +80,7 @@ impl LocalSubmitter {
     fn public_key(&self) -> Option<String> {
         let home = absolute_directory(&self.home, self.uid)?;
         let ssh = child_directory(&home, ".ssh", self.uid, Directory::UserOwned)?;
-        let identity = child_directory(&ssh, "vog-offload", self.uid, Directory::Private)?;
+        let identity = child_directory(&ssh, "voff", self.uid, Directory::Private)?;
         let file = private_file(&identity, "id_ed25519.pub", self.uid)?;
         normalize_key(&limited_read(file, KEY_LIMIT).ok()?).ok()
     }

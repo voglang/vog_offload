@@ -23,7 +23,7 @@ fn binary() -> PathBuf {
     // A relocatable test binary can run alongside the prebuilt controller on a worker without Cargo.
     std::env::var_os("VOG_TEST_BINARY")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_vog-offload")))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_voff")))
 }
 
 struct Fixture(PathBuf);
@@ -35,7 +35,7 @@ impl Fixture {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "vog-lifecycle-{}-{stamp}-{}",
+            "voff lifecycle-{}-{stamp}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -604,7 +604,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
         })
     };
     let pair = |name: &str| {
-        let route = config_home.join("vog-offload").join(name);
+        let route = config_home.join("voff").join(name);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -752,7 +752,7 @@ fn an_accepted_execution_uses_its_lease_without_an_authenticated_session() {
         .arg(&config)
         .arg(FIRST)
         .env_clear()
-        .env("VOG_OFFLOAD_EXECUTION_LEASE", fd.to_string());
+        .env("VOFF_EXECUTION_LEASE", fd.to_string());
     // Use the inherited open-file description that normally comes from launch.
     unsafe {
         assert_eq!(libc::flock(fd, libc::LOCK_EX), 0);

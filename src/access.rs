@@ -16,11 +16,10 @@ pub(crate) use authorization::authorization_input;
 pub(crate) use enrollment::record_enrollment_request;
 use enrollment::{choose_request, valid_fingerprint, PendingRequest, Queue};
 
-const INSTALL_DIR: &str = "/Library/VogOffload";
 const LEDGER: &str = "authorized_keys";
 const ACCESS_LOCK: &str = ".access.lock";
-const OPERATION_LOCK: &str = ".vog-offload.lock";
-const RETIRING: &str = ".vog-offload-retiring";
+const OPERATION_LOCK: &str = "/Library/.voff.lock";
+const RETIRING: &str = "/Library/.voff-retiring";
 const LEDGER_LIMIT: u64 = 1024 * 1024;
 const KEY_LIMIT: u64 = 8192;
 const KEY_TYPE: &str = "ssh-ed25519";
@@ -370,7 +369,7 @@ struct Ledger<'a> {
 impl Ledger<'_> {
     fn installed() -> Ledger<'static> {
         Ledger {
-            directory: Path::new(INSTALL_DIR),
+            directory: Path::new(crate::WORKER_INSTALL_DIR),
             uid: 0,
             gid: 0,
         }
@@ -430,17 +429,13 @@ impl Ledger<'_> {
 
     fn lock_administration(&self) -> Result<File, String> {
         self.check_directory()?;
-        let parent = self
-            .directory
-            .parent()
-            .ok_or("missing worker directory parent")?;
-        let path = parent.join(OPERATION_LOCK);
+        let path = Path::new(OPERATION_LOCK);
         let lock = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
+            .open(path)
             .map_err(io_error)?;
         let info = lock.metadata().map_err(io_error)?;
         if !info.is_file()
@@ -454,7 +449,7 @@ impl Ledger<'_> {
                 path.display()
             ));
         }
-        no_acl(&path)?;
+        no_acl(path)?;
         loop {
             // This lock is shared with the worker provisioning and uninstall scripts.
             if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -476,11 +471,7 @@ impl Ledger<'_> {
     }
 
     fn check_retirement(&self) -> Result<(), String> {
-        let parent = self
-            .directory
-            .parent()
-            .ok_or("missing worker directory parent")?;
-        match fs::symlink_metadata(parent.join(RETIRING)) {
+        match fs::symlink_metadata(RETIRING) {
             Ok(_) => {
                 Err("worker uninstall is pending. Run sudo voff worker uninstall to finish".into())
             }

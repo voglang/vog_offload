@@ -18,7 +18,7 @@ impl Fixture {
             .unwrap()
             .as_nanos();
         let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "vog-provision-{}-{timestamp}-{}",
+            "voff-provision-{}-{timestamp}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -331,76 +331,66 @@ fn worker_status_requires_sudo_for_an_ordinary_user() {
 }
 
 #[test]
-fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
+fn voff_offers_worker_provisioning_help_without_shell_startup_files() {
     let fixture = Fixture::new();
     let startup = fixture.0.join("startup");
     fs::write(&startup, "exit 97\n").unwrap();
 
-    for binary in [
-        env!("CARGO_BIN_EXE_voff"),
-        env!("CARGO_BIN_EXE_vog-offload"),
-    ] {
-        let output = Command::new(binary)
-            .args(["worker", "provision", "--help"])
+    let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+        .args(["worker", "provision", "--help"])
+        .env("BASH_ENV", &startup)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--name NAME"), "{help}");
+    assert!(
+        help.contains("sudo voff worker provision --claude"),
+        "{help}"
+    );
+    assert!(help.contains("--claude-token-file FILE"), "{help}");
+    assert!(!help.contains("--submitter"), "{help}");
+    assert!(!help.contains("--worker"), "{help}");
+    assert!(!help.contains("--public-key"), "{help}");
+    assert!(!help.contains("--profile"), "{help}");
+    assert!(help.contains("voff worker authorize submitter"), "{help}");
+    assert!(help.contains("--preview"), "{help}");
+    assert!(help.contains("standard macOS Homebrew locations"), "{help}");
+    assert!(help.contains("brew install nono"), "{help}");
+    assert!(
+        help.contains("https://nono.sh/docs/cli/getting_started/installation"),
+        "{help}"
+    );
+    assert!(help.contains("sudo voff worker provision"), "{help}");
+}
+
+#[test]
+fn voff_offers_worker_uninstall_help_without_shell_startup_files() {
+    let fixture = Fixture::new();
+    let startup = fixture.0.join("startup");
+    fs::write(&startup, "exit 97\n").unwrap();
+
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(["worker", "uninstall", flag])
             .env("BASH_ENV", &startup)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains("--name NAME"), "{help}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let help = String::from_utf8_lossy(&output.stdout);
         assert!(
-            help.contains("sudo voff worker provision --claude"),
+            help.contains(
+                "Usage: voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]"
+            ),
             "{help}"
         );
-        assert!(help.contains("--claude-token-file FILE"), "{help}");
-        assert!(!help.contains("--submitter"), "{help}");
-        assert!(!help.contains("--worker"), "{help}");
-        assert!(!help.contains("--public-key"), "{help}");
-        assert!(!help.contains("--profile"), "{help}");
-        assert!(help.contains("voff worker authorize submitter"), "{help}");
-        assert!(help.contains("--preview"), "{help}");
-        assert!(help.contains("standard macOS Homebrew locations"), "{help}");
-        assert!(help.contains("brew install nono"), "{help}");
-        assert!(
-            help.contains("https://nono.sh/docs/cli/getting_started/installation"),
-            "{help}"
-        );
-        assert!(help.contains("sudo voff worker provision"), "{help}");
-    }
-}
-
-#[test]
-fn both_binaries_offer_worker_uninstall_help_without_shell_startup_files() {
-    let fixture = Fixture::new();
-    let startup = fixture.0.join("startup");
-    fs::write(&startup, "exit 97\n").unwrap();
-
-    for binary in [
-        env!("CARGO_BIN_EXE_voff"),
-        env!("CARGO_BIN_EXE_vog-offload"),
-    ] {
-        for flag in ["--help", "-h"] {
-            let output = Command::new(binary)
-                .args(["worker", "uninstall", flag])
-                .env("BASH_ENV", &startup)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert!(output.stderr.is_empty(), "{output:?}");
-            let help = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                help.contains(
-                    "Usage: voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]"
-                ),
-                "{help}"
-            );
-            for expected in [
-                "Archive, Delete, or Cancel",
-                "~/voff-archive",
-                "typing DELETE",
-            ] {
-                assert!(help.contains(expected), "{help}");
-            }
+        for expected in [
+            "Archive, Delete, or Cancel",
+            "~/voff-archive",
+            "typing DELETE",
+        ] {
+            assert!(help.contains(expected), "{help}");
         }
     }
 }
@@ -565,23 +555,21 @@ fn provisioning_a_submitter_rejects_pairing_flags() {
 
 #[test]
 fn rejects_previous_provisioning_and_pairing_spellings() {
-    for binary in [
-        env!("CARGO_BIN_EXE_voff"),
-        env!("CARGO_BIN_EXE_vog-offload"),
+    for (old, current) in [
+        (["provision", "worker", "--help"], "voff worker provision"),
+        (
+            ["provision", "submitter", "--help"],
+            "voff submitter provision",
+        ),
+        (["pair", "worker", "--help"], "voff submitter pair worker"),
+        (["route", "add", "--help"], "voff submitter pair worker"),
     ] {
-        for (old, current) in [
-            (["provision", "worker", "--help"], "voff worker provision"),
-            (
-                ["provision", "submitter", "--help"],
-                "voff submitter provision",
-            ),
-            (["pair", "worker", "--help"], "voff submitter pair worker"),
-            (["route", "add", "--help"], "voff submitter pair worker"),
-        ] {
-            let output = Command::new(binary).args(old).output().unwrap();
-            assert!(!output.status.success(), "{old:?}: {output:?}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains(current));
-        }
+        let output = Command::new(env!("CARGO_BIN_EXE_voff"))
+            .args(old)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{old:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(current));
     }
 }
 

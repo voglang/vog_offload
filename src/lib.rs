@@ -13,6 +13,8 @@ mod worker;
 use sha2::{Digest, Sha256};
 use std::{env, ffi::OsString, io, mem::MaybeUninit, path::Path, process::ExitCode, ptr};
 
+const WORKER_INSTALL_DIR: &str = "/Library/Application Support/org.voglang.voff";
+
 const USAGE: &str = "\
 Run and inspect Vog development jobs on configured workers.
 Provision this machine as a submitter or worker. Pair a worker from the submitter.
@@ -395,11 +397,11 @@ fn collect_or_clean(command: &str, id: &str, args: &[String]) -> Result<(), Stri
     }
 }
 
-fn run(args: &[String], program: &str) -> Result<(), String> {
+fn run(args: &[String]) -> Result<(), String> {
     match args {
         [] => println!("{USAGE}"),
         [arg] if is_help(arg) => println!("{USAGE}"),
-        [arg] if arg == "--version" => println!("{program} {}", env!("CARGO_PKG_VERSION")),
+        [arg] if arg == "--version" => println!("voff {}", env!("CARGO_PKG_VERSION")),
         [arg]
             if matches!(
                 arg.as_str(),
@@ -566,7 +568,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn dispatch(args: Vec<OsString>, program: &str) -> Result<(), String> {
+fn dispatch(args: Vec<OsString>) -> Result<(), String> {
     match args.as_slice() {
         [role, action, opts @ ..] if role == "worker" && action == "provision" => {
             return provision::worker(opts);
@@ -593,14 +595,14 @@ fn dispatch(args: Vec<OsString>, program: &str) -> Result<(), String> {
         .into_iter()
         .map(|arg| arg.into_string().map_err(|_| "argument must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
-    run(&args, program)
+    run(&args)
 }
 
-pub fn run_cli(program: &str) -> ExitCode {
-    match dispatch(env::args_os().skip(1).collect(), program) {
+pub fn run_cli() -> ExitCode {
+    match dispatch(env::args_os().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            eprintln!("voff: {error}");
             ExitCode::FAILURE
         }
     }
@@ -613,21 +615,21 @@ mod tests {
     #[test]
     fn enrollment_host_key_capability_probe_runs_without_starting_the_listener() {
         let args = ["__enrollment-serve".into(), "--check-host-key".into()];
-        assert!(run(&args, "voff").is_ok());
+        assert!(run(&args).is_ok());
     }
 
     #[test]
     fn job_log_capability_probe_takes_no_arguments() {
         let args = ["__check-job-logs".into()];
-        assert!(run(&args, "voff").is_ok());
-        assert!(run(&[args[0].clone(), "extra".into()], "voff").is_err());
+        assert!(run(&args).is_ok());
+        assert!(run(&[args[0].clone(), "extra".into()]).is_err());
     }
 
     #[test]
     fn snapshot_commands_require_a_caller_generated_id() {
         let run_args = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
-            run(&args, "voff")
+            run(&args)
         };
         for args in [
             ["stage", "--help"].as_slice(),
@@ -668,7 +670,7 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef";
         let run_args = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
-            run(&args, "voff")
+            run(&args)
         };
         for cmd in ["exec", "collect", "clean"] {
             assert!(run_args(&[cmd, "--help"]).is_ok());
@@ -731,13 +733,13 @@ mod tests {
             vec!["logs", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "-h"],
         ] {
             let args: Vec<_> = args.into_iter().map(String::from).collect();
-            assert!(run(&args, "voff").is_ok());
+            assert!(run(&args).is_ok());
         }
-        let missing = run(&["logs".into(), "--host".into(), "fixture".into()], "voff").unwrap_err();
+        let missing = run(&["logs".into(), "--host".into(), "fixture".into()]).unwrap_err();
         assert!(missing.contains("missing JOB_ID"), "{missing}");
         let args = vec!["logs", "invalid", "--config", "/unreadable-client-config"];
         let args: Vec<_> = args.into_iter().map(String::from).collect();
-        let invalid = run(&args, "voff").unwrap_err();
+        let invalid = run(&args).unwrap_err();
         assert!(
             invalid.contains("32 lowercase hexadecimal characters"),
             "{invalid}"
@@ -748,7 +750,7 @@ mod tests {
     fn watch_help_and_capability_probe_need_no_configuration() {
         let run_args = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
-            run(&args, "voff")
+            run(&args)
         };
         for args in [
             ["watch", "--help"].as_slice(),

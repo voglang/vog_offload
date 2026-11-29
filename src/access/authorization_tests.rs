@@ -38,8 +38,8 @@ impl Fixture {
         } else {
             home.join(".config")
         };
-        let binding = config.join("vog-offload/.submitter/submitter");
-        let key = home.join(".ssh/vog-offload/id_ed25519.pub");
+        let binding = config.join("voff/.submitter/submitter");
+        let key = home.join(".ssh/voff/id_ed25519.pub");
         for path in [&binding, &key] {
             DirBuilder::new()
                 .mode(0o700)
@@ -242,9 +242,7 @@ fn explicit_keys_take_priority_and_require_a_name() {
 fn xdg_changes_the_binding_location_and_keeps_the_dedicated_key_in_the_home() {
     let fixture = Fixture::new(true);
     let mut local = fixture.local();
-    let fallback = fixture
-        .home
-        .join(".config/vog-offload/.submitter/submitter");
+    let fallback = fixture.home.join(".config/voff/.submitter/submitter");
     DirBuilder::new()
         .mode(0o700)
         .recursive(true)

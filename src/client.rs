@@ -22,7 +22,7 @@ mod watch_smoke;
 
 const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
-const DISCOVERY_ALIAS: &str = "vog-offload-discovery";
+const DISCOVERY_ALIAS: &str = "voff-discovery";
 const WORKER_ACCOUNT: &str = "voffworker";
 
 struct Fixture {
@@ -212,7 +212,7 @@ impl StorageAccess {
 
 fn paired_storage_parent(base: &Path) -> Option<&Path> {
     base.parent()
-        .filter(|path| path.file_name().is_some_and(|name| name == "vog-offload"))
+        .filter(|path| path.file_name().is_some_and(|name| name == "voff"))
 }
 
 fn private_storage_access(base: &Path) -> StorageAccess {
@@ -417,7 +417,7 @@ fn ssh_command(route: &Route) -> Command {
             "ServerAliveCountMax=2",
             "--",
             &route.ssh_alias,
-            "vog-offload-worker",
+            "voff-worker",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1353,7 +1353,7 @@ fn provisioned_config(config_dir: &Path, host: Option<&str>) -> Result<(String, 
             return Err("invalid worker name. Use --config for a custom client file".into());
         }
     }
-    let root = config_dir.join("vog-offload");
+    let root = config_dir.join("voff");
     let missing = || {
         match host {
         Some(name) => format!(
@@ -1565,7 +1565,7 @@ mod tests {
         let mut calls = 0;
         let name = discover_worker_with(&config, "local-submit", |route, request| {
             calls += 1;
-            assert_eq!(route.ssh_alias, "vog-offload-discovery");
+            assert_eq!(route.ssh_alias, "voff-discovery");
             assert_eq!(route.ssh_config.as_deref(), Some(config.as_path()));
             assert_eq!(request, &json!({"v":1, "op":"check"}));
             Ok(json!({"v":1, "ok":true, "result": {
@@ -1652,7 +1652,7 @@ mod tests {
     fn status_requires_an_unambiguous_worker_pairing() {
         let temp = Temp::new();
         let base = temp.0.join("nested/config");
-        let root = base.join("vog-offload");
+        let root = base.join("voff");
         assert!(provisioned_config(&base, None)
             .unwrap_err()
             .contains("voff submitter pair worker"));
@@ -1783,7 +1783,7 @@ mod tests {
                     .unwrap()
                     .ancestors()
                     .skip(1)
-                    .map(|dir| dir.join("vog-offload"))
+                    .map(|dir| dir.join("voff"))
                     .find(|candidate| candidate.is_file())
                     .expect("build the worker binary alongside the client test")
             })
@@ -1967,8 +1967,8 @@ mod tests {
         let account_query = Command::new("/usr/bin/id").arg("-un").output().unwrap();
         assert!(account_query.status.success());
         let account = std::str::from_utf8(&account_query.stdout).unwrap().trim();
-        let state_base = temp.0.join("client-state/vog-offload/synthetic");
-        let artifact_base = temp.0.join("data/vog-offload/synthetic");
+        let state_base = temp.0.join("client-state/voff/synthetic");
+        let artifact_base = temp.0.join("data/voff/synthetic");
         let config = client_config_for_storage(&temp.0, account, &state_base, &artifact_base);
         let launcher = temp.0.join("fixture");
         fs::write(&launcher, b"#!/bin/sh\nset -eu\nif [ \"$(/bin/cat input.txt)\" = beta ]; then\n    n=0; while [ ! -f release-beta ]; do\n        n=$((n+1)); [ \"$n\" -lt 300 ] || exit 9; /bin/sleep 0.1\n    done\nfi\nprintf 'called\\n' >> invocation.log\n/usr/bin/tr '[:lower:]' '[:upper:]' < input.txt > artifact.txt\n").unwrap();
@@ -2026,7 +2026,7 @@ mod tests {
         run_child(&temp.0, &binary, "clean");
         for path in [
             temp.0.join("data"),
-            temp.0.join("data/vog-offload"),
+            temp.0.join("data/voff"),
             artifact_base,
             artifacts.parent().unwrap().to_owned(),
             artifacts.clone(),
@@ -2161,7 +2161,7 @@ mod tests {
         let home_alias = temp.0.join("home-alias");
         symlink(&actual_home, &home_alias).unwrap();
         let xdg_base = home_alias.join("local/state");
-        let worker_dir = xdg_base.join("vog-offload/synthetic");
+        let worker_dir = xdg_base.join("voff/synthetic");
         let config = client_config_for_storage(&temp.0, "account", &worker_dir, &worker_dir);
         let offline = |_: &Route, _: &Value| Err("offline".into());
         let error = smoke_fixture_with(&config, "synthetic", None, false, offline).unwrap_err();
@@ -2192,7 +2192,7 @@ mod tests {
         ] {
             let temp = Temp::new();
             let xdg_base = temp.0.join("xdg-data");
-            let namespace = xdg_base.join("vog-offload");
+            let namespace = xdg_base.join("voff");
             let worker_dir = namespace.join("synthetic");
             let directories = [&xdg_base, &namespace, &worker_dir];
             for directory in &directories[..component] {

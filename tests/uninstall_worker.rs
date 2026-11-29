@@ -49,12 +49,9 @@ impl Worker {
                 "export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C",
                 format!("export PATH='{root_str}/commands':/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C"),
             ),
+            ("library=/Library", format!("library={root_str}/library")),
             (
-                "install=/Library/VogOffload",
-                format!("install={root_str}/library/install"),
-            ),
-            (
-                "data=/private/var/db/vog-offload",
+                "data=/private/var/db/voff",
                 format!("data={root_str}/db/data"),
             ),
             (
@@ -74,7 +71,8 @@ impl Worker {
             ("operator", 0o700),
             ("operator/.config", 0o700),
             ("library", 0o755),
-            ("library/install", 0o755),
+            ("library/Application Support", 0o755),
+            ("library/Application Support/org.voglang.voff", 0o755),
             ("library/LaunchDaemons", 0o755),
             ("db", 0o755),
             ("db/data", 0o755),
@@ -104,11 +102,23 @@ impl Worker {
         DirBuilder::new().mode(0o700).create(&workspace).unwrap();
         fixture.file(workspace.join("artifact"), b"fixture artifact\n", 0o600);
         fixture.file(workspace.join("lease.lock"), b"workspace file\n", 0o600);
-        fixture.file("library/install/.access.lock", b"", 0o600);
-        fixture.file("library/install/vog-offload", b"#!/bin/sh\nexit 0\n", 0o755);
-        fixture.file("library/install/authorized_keys", AUTHORIZATIONS, 0o644);
         fixture.file(
-            "library/install/account-identity",
+            "library/Application Support/org.voglang.voff/.access.lock",
+            b"",
+            0o600,
+        );
+        fixture.file(
+            "library/Application Support/org.voglang.voff/voff",
+            b"#!/bin/sh\nexit 0\n",
+            0o755,
+        );
+        fixture.file(
+            "library/Application Support/org.voglang.voff/authorized_keys",
+            AUTHORIZATIONS,
+            0o644,
+        );
+        fixture.file(
+            "library/Application Support/org.voglang.voff/account-identity",
             format!("601 {USER_GUID} {GROUP_GUID}\n"),
             0o644,
         );
@@ -126,13 +136,13 @@ impl Worker {
         );
         let home = fixture.root.join("db/data/home");
         let state = fixture.root.join("db/data/state");
-        let install = fixture.root.join("library/install");
+        let install = fixture.install();
         let entry = install.join("ssh-entry");
         let keys = install.join("authorized_keys");
         let legacy = submitter.map_or(String::new(), |owner| {
             format!("  \"submitter\": \"{owner}\",\n")
         });
-        fixture.file("library/install/worker.json", format!(
+        fixture.file("library/Application Support/org.voglang.voff/worker.json", format!(
             "{{\n  \"state_dir\": \"{}\",\n  \"worker\": \"fixture-worker\",\n  \"account\": \"{account}\",\n{legacy}  \"launcher\": \"{}/launch-lifecycle\"\n}}\n", state.display(), install.display()
         ), 0o644);
         fixture.file("directory/user", format!(
@@ -142,9 +152,9 @@ impl Worker {
             "AppleMetaNodeLocation: /Local/Default\nRecordName: {account}\nGeneratedUID: {GROUP_GUID}\nPrimaryGroupID: 601\n",
         ), 0o600);
         let assert_command = if submitter.is_some() {
-            "[ \"${SSH_ORIGINAL_COMMAND-}\" = vog-offload-worker ] || exit 126"
+            "[ \"${SSH_ORIGINAL_COMMAND-}\" = voff-worker ] || exit 126"
         } else {
-            "case \"${SSH_ORIGINAL_COMMAND-}\" in vog-offload-worker) ;; *) exit 126 ;; esac"
+            "case \"${SSH_ORIGINAL_COMMAND-}\" in voff-worker) ;; *) exit 126 ;; esac"
         };
         let auth_env = if submitter.is_some() {
             ""
@@ -152,7 +162,7 @@ impl Worker {
             "    SSH_USER_AUTH=\"${SSH_USER_AUTH-}\" \\\n"
         };
         fixture.file(&entry, format!(
-            "#!/bin/sh\nset -eu\n{assert_command}\nexec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME={} \\\n{auth_env}    {}/vog-offload worker {}/worker.json\n",
+            "#!/bin/sh\nset -eu\n{assert_command}\nexec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=\"{}\" \\\n{auth_env}    \"{}/voff\" worker \"{}/worker.json\"\n",
             home.display(), install.display(), install.display(),
         ), 0o755);
         let expose_auth = if submitter.is_some() {
@@ -160,8 +170,8 @@ impl Worker {
         } else {
             "    ExposeAuthInfo yes\n    # sshd overwrites these defaults with authenticated session values.\n    SetEnv SSH_USER_AUTH= SSH_ORIGINAL_COMMAND= ENV= BASH_ENV=\n"
         };
-        fixture.file("ssh/sshd_config.d/000-vog-offload.conf", format!(
-            "# Managed by vog-offload worker provisioning.\nMatch User {account}\n    AuthorizedKeysFile {}\n    AuthorizedKeysCommand none\n    TrustedUserCAKeys none\n    AuthenticationMethods publickey\n    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    HostbasedAuthentication no\n    GSSAPIAuthentication no\n{expose_auth}    ForceCommand {}\n    DisableForwarding yes\n    PermitTTY no\n    PermitUserRC no\n    PermitTunnel no\nMatch all\n", keys.display(), entry.display()
+        fixture.file("ssh/sshd_config.d/000-voff.conf", format!(
+            "# Managed by voff worker provisioning.\nMatch User {account}\n    AuthorizedKeysFile \"{}\"\n    AuthorizedKeysCommand none\n    TrustedUserCAKeys none\n    AuthenticationMethods publickey\n    PubkeyAuthentication yes\n    PasswordAuthentication no\n    KbdInteractiveAuthentication no\n    HostbasedAuthentication no\n    GSSAPIAuthentication no\n{expose_auth}    ForceCommand \"{}\"\n    DisableForwarding yes\n    PermitTTY no\n    PermitUserRC no\n    PermitTunnel no\nMatch all\n", keys.display(), entry.display()
         ), 0o644);
         fixture.file(
             "ssh/sshd_config.d/200-other.conf",
@@ -187,9 +197,9 @@ case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
             "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|"$FIXTURE/db/data/claude-supervisor"|\
-            "$FIXTURE/db/vog-offload-archive/"*/data/state|"$FIXTURE/db/vog-offload-archive/"*/data/state/*|\
-            "$FIXTURE/library/install/enrollment"|"$FIXTURE/db/vog-offload-archive/"*/install/enrollment) ids='601 601' ;;
-            "$FIXTURE/library/install/claude-token") ids='0 601' ;;
+            "$FIXTURE/db/voff-archive/"*/data/state|"$FIXTURE/db/voff-archive/"*/data/state/*|\
+            "$FIXTURE/library/Application Support/org.voglang.voff/enrollment"|"$FIXTURE/db/voff-archive/"*/install/enrollment) ids='601 601' ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/claude-token") ids='0 601' ;;
             *) ids='0 0' ;;
         esac
         case "$3" in
@@ -217,12 +227,12 @@ exec /bin/ls "$@"
                 "pgrep",
                 r#"
 [[ "$*" = '-l -u 601' || "$*" = '-l -U 601' ]] || exit 96
-if [ "${FAIL_QUIESCED_PROCESS_CHECK-no}" = yes ] && [ ! -f "$FIXTURE/library/install/ssh-entry" ]; then
+if [ "${FAIL_QUIESCED_PROCESS_CHECK-no}" = yes ] && [ ! -f "$FIXTURE/library/Application Support/org.voglang.voff/ssh-entry" ]; then
     exit 2
 fi
 found=no
 if [ -f "$FIXTURE/directory/enrollment-loaded" ]; then
-    printf '%s\n' '4321 vog-offload' '4322 tailscale' '4323 fixture-grandchild'
+    printf '%s\n' '4321 voff' '4322 tailscale' '4323 fixture-grandchild'
     found=yes
 fi
 if [ "${ACTIVE_PROCESS-no}" = yes ]; then
@@ -342,7 +352,7 @@ for path in "$@"; do
         printf '%s\n' 'mv: Operation not permitted' >&2
         exit 1
         ;;
-    "$FIXTURE/db/data/state"|"$FIXTURE/library/install")
+    "$FIXTURE/db/data/state"|"$FIXTURE/library/Application Support/org.voglang.voff")
         if [ "${REFUSE_DIRECTORY_RENAMES-no}" = yes ]; then
             printf '%s\n' 'mv: Operation not permitted' >&2
             exit 1
@@ -376,7 +386,7 @@ exec /bin/rmdir "$@"
             (
                 "rm",
                 r#"
-if [ "${INTERRUPT_CLEAR_JOURNAL-no}" = yes ] && [ "${2-}" = "$FIXTURE/library/.vog-offload-retiring" ]; then
+if [ "${INTERRUPT_CLEAR_JOURNAL-no}" = yes ] && [ "${2-}" = "$FIXTURE/library/.voff-retiring" ]; then
     kill -TERM "$PPID"
     exit 143
 fi
@@ -390,7 +400,7 @@ for path in "$@"; do
         printf '%s\n' 'fixture home must be removed with rmdir' >&2
         exit 1
     fi
-    if [ "${INTERRUPT_INSTALL_DELETE-no}" = yes ] && [ "$path" = "$FIXTURE/library/install/vog-offload" ]; then
+    if [ "${INTERRUPT_INSTALL_DELETE-no}" = yes ] && [ "$path" = "$FIXTURE/library/Application Support/org.voglang.voff/voff" ]; then
         /bin/rm "$path"
         kill -TERM "$PPID"
         exit 143
@@ -414,15 +424,15 @@ exec /usr/bin/shlock "$@"
                 "launchctl",
                 r#"
 case "$*" in
-    'print system/org.voglang.voff-enrollment')
+    'print system/org.voglang.voff.enrollment')
         [ -f "$FIXTURE/directory/enrollment-loaded" ] || exit 1
-        printf '\tpath = %s\n\tpid = 4321\n' "$FIXTURE/library/LaunchDaemons/org.voglang.voff-enrollment.plist"
+        printf '\tpath = %s\n\tpid = 4321\n' "$FIXTURE/library/LaunchDaemons/org.voglang.voff.enrollment.plist"
         ;;
-    'bootout system/org.voglang.voff-enrollment')
+    'bootout system/org.voglang.voff.enrollment')
         [ -f "$FIXTURE/directory/enrollment-loaded" ]
         [ -f "$FIXTURE/directory/user" ]
-        [ -f "$FIXTURE/library/install/enrollment/pending_enrollments" ]
-        [ -f "$FIXTURE/library/.vog-offload-retiring" ]
+        [ -f "$FIXTURE/library/Application Support/org.voglang.voff/enrollment/pending_enrollments" ]
+        [ -f "$FIXTURE/library/.voff-retiring" ]
         if [ "${FAIL_ENROLLMENT_BOOTOUT-no}" = yes ]; then exit 95; fi
         rm "$FIXTURE/directory/enrollment-loaded"
         ;;
@@ -439,12 +449,17 @@ esac
         }
     }
 
+    fn install(&self) -> PathBuf {
+        self.root
+            .join("library/Application Support/org.voglang.voff")
+    }
+
     fn job(&self) -> PathBuf {
         self.root.join("db/data/state/control").join(JOB)
     }
 
     fn stage(&self) -> PathBuf {
-        self.root.join("db/vog-offload-archive").join(USER_GUID)
+        self.root.join("db/voff-archive").join(USER_GUID)
     }
 
     fn archive_dir(&self) -> PathBuf {
@@ -452,11 +467,11 @@ esac
     }
 
     fn pending(&self) -> PathBuf {
-        self.root.join("library/.vog-offload-retiring")
+        self.root.join("library/.voff-retiring")
     }
 
     fn seed_enrollment(&self) -> PathBuf {
-        let inbox = self.root.join("library/install/enrollment");
+        let inbox = self.install().join("enrollment");
         DirBuilder::new().mode(0o700).create(&inbox).unwrap();
         self.file(
             inbox.join("pending_enrollments"),
@@ -466,14 +481,14 @@ esac
         self.file("directory/enrollment-loaded", b"", 0o600);
         let plist = self
             .root
-            .join("library/LaunchDaemons/org.voglang.voff-enrollment.plist");
-        let binary = self.root.join("library/install/vog-offload");
+            .join("library/LaunchDaemons/org.voglang.voff.enrollment.plist");
+        let binary = self.install().join("voff");
         self.file(
             &plist,
             format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>Label</key><string>org.voglang.voff-enrollment</string>
+<key>Label</key><string>org.voglang.voff.enrollment</string>
 <key>UserName</key><string>voffworker</string>
 <key>GroupName</key><string>voffworker</string>
 <key>ProgramArguments</key><array><string>{}</string><string>__enrollment-serve</string></array>
@@ -493,17 +508,17 @@ esac
             DirBuilder::new().mode(0o700).create(path).unwrap();
         }
         self.file(
-            "library/.vog-offload-retiring",
+            "library/.voff-retiring",
             format!("{account} 601 {USER_GUID} {GROUP_GUID} fixture-worker\n"),
             0o644,
         );
-        self.file("library/install/.provision.lock", b"1\n", 0o600);
+        self.file(
+            "library/Application Support/org.voglang.voff/.provision.lock",
+            b"1\n",
+            0o600,
+        );
         for name in ["ssh-entry", "authorized_keys"] {
-            fs::rename(
-                self.root.join("library/install").join(name),
-                archive.join(name),
-            )
-            .unwrap();
+            fs::rename(self.install().join(name), archive.join(name)).unwrap();
         }
         self.file("directory/ssh-names", b"operator\n", 0o600);
         self.file("directory/ssh-guids", format!("{PEER_GUID}\n"), 0o600);
@@ -573,9 +588,9 @@ impl Drop for Worker {
 
 fn assert_active(worker: &Worker) {
     for path in [
-        "library/install/ssh-entry",
-        "library/install/authorized_keys",
-        "ssh/sshd_config.d/000-vog-offload.conf",
+        "library/Application Support/org.voglang.voff/ssh-entry",
+        "library/Application Support/org.voglang.voff/authorized_keys",
+        "ssh/sshd_config.d/000-voff.conf",
         "directory/user",
         "directory/group",
     ] {
@@ -590,14 +605,14 @@ fn assert_active(worker: &Worker) {
 
 fn assert_retired(worker: &Worker) {
     for path in [
-        "library/install",
-        "library/.vog-offload-retiring",
-        "ssh/sshd_config.d/000-vog-offload.conf",
+        "library/Application Support/org.voglang.voff",
+        "library/.voff-retiring",
+        "ssh/sshd_config.d/000-voff.conf",
         "directory/user",
         "directory/group",
         "directory/launchctl",
         "directory/enrollment-loaded",
-        "library/LaunchDaemons/org.voglang.voff-enrollment.plist",
+        "library/LaunchDaemons/org.voglang.voff.enrollment.plist",
     ] {
         assert!(!worker.root.join(path).exists(), "unexpected {path}");
     }
@@ -709,7 +724,7 @@ fn planned_archive(output: &Output) -> PathBuf {
 fn uninstalls_enrollment_only_after_confirmation_and_can_retry_a_failed_stop() {
     let worker = Worker::new("voffworker", None);
     let plist = worker.seed_enrollment();
-    let inbox = worker.root.join("library/install/enrollment");
+    let inbox = worker.install().join("enrollment");
     let loaded = worker.root.join("directory/enrollment-loaded");
 
     let preview = worker.run(&["--preview", "--delete-data"], b"", None);
@@ -821,13 +836,21 @@ fn claude_token_and_supervisor_state_are_deleted_when_jobs_are_archived() {
     let supervisor = worker.root.join("db/data/claude-supervisor");
     DirBuilder::new().mode(0o700).create(&supervisor).unwrap();
     worker.file(supervisor.join("state"), b"private broker state", 0o600);
-    worker.file("library/install/claude-token", token, 0o640);
     worker.file(
-        "library/install/launch-claude",
+        "library/Application Support/org.voglang.voff/claude-token",
+        token,
+        0o640,
+    );
+    worker.file(
+        "library/Application Support/org.voglang.voff/launch-claude",
         b"#!/bin/sh\nexit 0\n",
         0o755,
     );
-    worker.file("library/install/claude-profile.json", b"{}\n", 0o644);
+    worker.file(
+        "library/Application Support/org.voglang.voff/claude-profile.json",
+        b"{}\n",
+        0o644,
+    );
 
     let preview = worker.run(&["--preview"], b"", None);
     assert!(preview.status.success(), "{preview:?}");
@@ -841,7 +864,7 @@ fn claude_token_and_supervisor_state_are_deleted_when_jobs_are_archived() {
         "{plan}"
     );
     assert!(!plan.contains(token.trim()), "{plan}");
-    assert!(worker.root.join("library/install/claude-token").exists());
+    assert!(worker.install().join("claude-token").exists());
 
     let destination = worker.archive_dir();
     let applied = worker.run(
@@ -852,7 +875,7 @@ fn claude_token_and_supervisor_state_are_deleted_when_jobs_are_archived() {
     assert!(applied.status.success(), "{applied:?}");
     assert!(!String::from_utf8_lossy(&applied.stdout).contains(token.trim()));
     assert!(!String::from_utf8_lossy(&applied.stderr).contains(token.trim()));
-    assert!(!worker.root.join("library/install/claude-token").exists());
+    assert!(!worker.install().join("claude-token").exists());
     assert!(!supervisor.exists());
     let archive = assert_default_archive(&worker);
     let listing = Command::new("/usr/bin/tar")
@@ -994,7 +1017,7 @@ fn preserves_state_when_the_reviewed_plan_changes_or_activity_cannot_be_checked(
         fs::read(state.join("unreviewed")).unwrap(),
         b"replacement\n"
     );
-    assert!(worker.root.join("library/install/ssh-entry").is_file());
+    assert!(worker.install().join("ssh-entry").is_file());
     assert!(!worker.pending().exists());
 
     fs::remove_dir_all(&state).unwrap();
@@ -1107,8 +1130,8 @@ fn resumes_interrupted_install_cleanup_only_after_unmanaged_files_are_removed() 
     assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
     let pending = fs::read(worker.pending()).unwrap();
     assert!(!worker.root.join("db/data/state").exists());
-    let install = worker.root.join("library/install");
-    assert!(!install.join("vog-offload").exists());
+    let install = worker.install();
+    assert!(!install.join("voff").exists());
     assert_eq!(fs::read(install.join(".provision.lock")).unwrap(), b"1\n");
 
     let note = install.join("operator-note");
@@ -1244,12 +1267,12 @@ fn refuses_live_processes_live_leases_and_mismatched_account_identity() {
 #[test]
 fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
     let worker = Worker::new("voffworker", None);
-    worker.file("library/.vog-offload.lock", b"", 0o600);
+    worker.file("library/.voff.lock", b"", 0o600);
     let original = [
-        worker.root.join("library/install/ssh-entry"),
-        worker.root.join("library/install/authorized_keys"),
-        worker.root.join("library/install/worker.json"),
-        worker.root.join("ssh/sshd_config.d/000-vog-offload.conf"),
+        worker.install().join("ssh-entry"),
+        worker.install().join("authorized_keys"),
+        worker.install().join("worker.json"),
+        worker.root.join("ssh/sshd_config.d/000-voff.conf"),
         worker.root.join("directory/user"),
         worker.root.join("directory/group"),
         worker.root.join("directory/ssh-names"),
@@ -1262,7 +1285,7 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
     });
     let assert_unchanged = || {
         assert_active(&worker);
-        assert!(!worker.root.join("library/install/.provision.lock").exists());
+        assert!(!worker.install().join(".provision.lock").exists());
         for (path, bytes) in &original {
             assert_eq!(fs::read(path).unwrap(), *bytes, "{}", path.display());
         }
@@ -1270,11 +1293,11 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
 
     for (lock_path, diagnostic) in [
         (
-            "library/.vog-offload.lock",
+            "library/.voff.lock",
             "another worker administration command holds the worker lock",
         ),
         (
-            "library/install/.access.lock",
+            "library/Application Support/org.voglang.voff/.access.lock",
             "another authorization or revocation command holds the worker access lock",
         ),
     ] {
@@ -1291,7 +1314,7 @@ fn refuses_held_admin_locks_and_unmanaged_files_then_allows_retry() {
         assert_unchanged();
     }
 
-    let unmanaged = "library/install/operator-note";
+    let unmanaged = "library/Application Support/org.voglang.voff/operator-note";
     worker.file(unmanaged, b"leave this in place\n", 0o600);
     let refused = worker.run(&[], b"\n\nyes\n", None);
     assert!(!refused.status.success(), "{refused:?}");
@@ -1337,12 +1360,9 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
     let interrupted = worker.run(&[], b"\n\nyes\n", Some("INTERRUPT_ARCHIVE_STATE"));
     assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
     assert!(pending.is_file());
-    assert!(!worker.root.join("library/install/ssh-entry").exists());
-    assert!(!worker.root.join("library/install/authorized_keys").exists());
-    assert!(worker
-        .root
-        .join("ssh/sshd_config.d/000-vog-offload.conf")
-        .exists());
+    assert!(!worker.install().join("ssh-entry").exists());
+    assert!(!worker.install().join("authorized_keys").exists());
+    assert!(worker.root.join("ssh/sshd_config.d/000-voff.conf").exists());
     assert!(worker.root.join("directory/user").is_file());
     assert!(worker.job().join("receipt.json").exists());
     assert!(worker.root.join("db/data/home").is_dir());
@@ -1373,7 +1393,7 @@ fn resumes_a_previous_release_then_after_each_archive_interruption() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("fixture tar failure"));
     assert!(pending.is_file());
     assert!(!archive.exists());
-    assert!(!worker.root.join("library/install").exists());
+    assert!(!worker.install().exists());
     assert!(worker.stage().join("install/worker.json").is_file());
     let staged_job = worker.stage().join("data/state/control").join(JOB);
     assert_eq!(

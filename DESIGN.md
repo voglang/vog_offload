@@ -29,6 +29,28 @@ and operator alerts. It uses the same job lifecycle as an ordinary build.
 
 ## Configuration and ownership
 
+### Product name and installation paths
+
+Use `voff` for the product, command, package, and tool-specific directory
+names. The macOS identifier is `org.voglang.voff`. Its machine-wide
+support directory is `/Library/Application Support/org.voglang.voff/`,
+and its enrollment daemon label is `org.voglang.voff.enrollment`. The
+daemon plist lives in `/Library/LaunchDaemons/`. The worker SSH rule is
+`/private/etc/ssh/sshd_config.d/000-voff.conf`. Worker administration uses
+`/Library/.voff.lock` and records pending uninstall in `/Library/.voff-retiring`.
+The worker data directory is `/private/var/db/voff/`. The service
+account is `voffworker`. Submitter XDG directories use
+`voff/` and the dedicated SSH identity lives under `~/.ssh/voff/`.
+
+Version 0.1.12 used `/Library/VogOffload/` and
+`/private/var/db/vog-offload/`. Mac4 and Mac2 use a clean reinstall.
+Retire each old worker with its matching uninstaller and archive job
+records before provisioning the replacement. Preserve the old submitter
+files separately, enroll fresh worker credentials where needed and verify
+remote execution on Mac4 before replacing the worker on Mac2.
+
+### Configuration boundaries
+
 Version the wire protocol, field definitions, validation and synthetic
 fixtures with the implementation. Put each deployment's inventory, SSH
 aliases, allowed modes, worker permission limits, toolchain
@@ -40,7 +62,7 @@ Submitters use the XDG configuration base for route settings, the state
 base for job history and resume records, and the data base for collected
 artifacts. Pairing records these locations. The client creates the state
 directory when it needs a receipt and the data directory on collection.
-The submitter SSH key pair lives under `~/.ssh/vog-offload/`.
+The submitter SSH key pair lives under `~/.ssh/voff/`.
 Before the 0.2.x line, layout changes may require provisioning a fresh
 identity and routes. A deployment may manage its configuration in a separate
 private repository. A checkout must work in tests with temporary fixtures.

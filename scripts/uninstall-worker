@@ -53,23 +53,24 @@ if [ "$preview" = no ] && [ "$EUID" -ne 0 ]; then
     fail 'apply requires administrator privileges. Rerun sudo voff worker uninstall to review and confirm'
 fi
 
-install=/Library/VogOffload
-data=/private/var/db/vog-offload
+library=/Library
+install="$library/Application Support/org.voglang.voff"
+data=/private/var/db/voff
 ssh_dir=/private/etc/ssh/sshd_config.d
 install_parent=${install%/*}
 data_parent=${data%/*}
 ssh_parent=${ssh_dir%/*}
-archive_root=$data_parent/vog-offload-archive
-pending=$install_parent/.vog-offload-retiring
-operation_lock=$install_parent/.vog-offload.lock
-rule=$ssh_dir/000-vog-offload.conf
+archive_root=$data_parent/voff-archive
+pending=$library/.voff-retiring
+operation_lock=$library/.voff.lock
+rule=$ssh_dir/000-voff.conf
 entry=$install/ssh-entry
 keys=$install/authorized_keys
 access_lock=$install/.access.lock
 provision_lock=$install/.provision.lock
 enrollment_dir=$install/enrollment
-enrollment_label=org.voglang.voff-enrollment
-enrollment_plist=$install_parent/LaunchDaemons/$enrollment_label.plist
+enrollment_label=org.voglang.voff.enrollment
+enrollment_plist=$library/LaunchDaemons/$enrollment_label.plist
 enrollment_service=system/$enrollment_label
 ssh_group=com.apple.access_ssh
 home=$data/home
@@ -173,22 +174,22 @@ read_config() {
 render_entry() {
     printf '%s\n' '#!/bin/sh' 'set -eu'
     if [ -n "$submitter" ]; then
-        printf '%s\n' '[ "${SSH_ORIGINAL_COMMAND-}" = vog-offload-worker ] || exit 126'
+        printf '%s\n' '[ "${SSH_ORIGINAL_COMMAND-}" = voff-worker ] || exit 126'
     else
-        printf '%s\n' 'case "${SSH_ORIGINAL_COMMAND-}" in vog-offload-worker) ;; *) exit 126 ;; esac'
+        printf '%s\n' 'case "${SSH_ORIGINAL_COMMAND-}" in voff-worker) ;; *) exit 126 ;; esac'
     fi
-    printf 'exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME=%s \\\n' "$home"
+    printf 'exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C HOME="%s" \\\n' "$home"
     if [ -z "$submitter" ]; then
         printf '%s\n' '    SSH_USER_AUTH="${SSH_USER_AUTH-}" \'
     fi
-    printf '    %s/vog-offload worker %s/worker.json\n' "$install" "$install"
+    printf '    "%s/voff" worker "%s/worker.json"\n' "$install" "$install"
 }
 
 render_rule() {
     cat <<RULE
-# Managed by vog-offload worker provisioning.
+# Managed by voff worker provisioning.
 Match User $account
-    AuthorizedKeysFile $keys
+    AuthorizedKeysFile "$keys"
     AuthorizedKeysCommand none
     TrustedUserCAKeys none
     AuthenticationMethods publickey
@@ -206,7 +207,7 @@ RULE
 RULE
     fi
     cat <<RULE
-    ForceCommand $entry
+    ForceCommand "$entry"
     DisableForwarding yes
     PermitTTY no
     PermitUserRC no
@@ -314,7 +315,7 @@ check_install_contents() {
         exists "$path" || continue
         case "${path##*/}" in
             account-identity|worker.json|authorized_keys|lifecycle-profile.json|claude-profile.json) root_path "$path" file 644 ;;
-            vog-offload|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|ssh-entry) root_path "$path" file 755 ;;
+            voff|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|ssh-entry) root_path "$path" file 755 ;;
             claude-token)
                 [ "$directory" = "$install" ] || fail 'unexpected Claude token in retirement staging'
                 root_path "$path" file
@@ -356,7 +357,7 @@ enrollment_details() {
     [ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "$enrollment_plist")" = "$enrollment_label" ] &&
         [ "$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$enrollment_plist")" = voffworker ] &&
         [ "$(/usr/libexec/PlistBuddy -c 'Print :GroupName' "$enrollment_plist")" = voffworker ] &&
-        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$enrollment_plist")" = "$install/vog-offload" ] &&
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$enrollment_plist")" = "$install/voff" ] &&
         [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$enrollment_plist")" = __enrollment-serve ] &&
         ! /usr/libexec/PlistBuddy -c 'Print :Program' "$enrollment_plist" >/dev/null 2>&1 &&
         ! /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "$enrollment_plist" >/dev/null 2>&1 ||
@@ -489,7 +490,7 @@ check_stage_contents() {
                 check_enrollment_inbox "$path/enrollment"
                 ;;
             ssh-entry) root_path "$path" file 755 ;;
-            authorized_keys|000-vog-offload.conf) root_path "$path" file 644 ;;
+            authorized_keys|000-voff.conf) root_path "$path" file 644 ;;
             .jobs.tar.gz) root_path "$path" file 600 ;;
             *)
                 [[ "$name" =~ ^(provision-guard|[.]jobs[.]tar[.]gz|[.]job-files)[.][A-Za-z0-9]{8}$ ]] ||
@@ -681,7 +682,7 @@ inspect() {
     fi
     check_move "$entry" "$archive/ssh-entry" file 755
     check_move "$keys" "$archive/authorized_keys" file 644
-    check_move "$rule" "$archive/000-vog-offload.conf" file 644
+    check_move "$rule" "$archive/000-voff.conf" file 644
     check_move "$install" "$archive/install" directory 755
 }
 
@@ -1088,7 +1089,7 @@ busy=$(activity allow-enrollment) || exit 1
 
 write_pending() {
     local next_phase=$1
-    journal_stage=$(mktemp "$install_parent/.vog-offload-retiring.XXXXXXXX")
+    journal_stage=$(mktemp "$library/.voff-retiring.XXXXXXXX")
     printf 'voff-uninstall-v2\n%s %s %s %s %s\n%s %s %s %s\n%s\n' \
         "$account" "$uid" "$user_guid" "$group_guid" "$worker" \
         "$disposition" "$next_phase" "$operator_uid" "$archive_digest" "$destination_file" >"$journal_stage"
@@ -1200,7 +1201,7 @@ retire_worker() {
         [ "$group_present" = no ] || fail "could not verify deletion of local group $account"
     fi
     remove_worker_home "$home"
-    stage_move "$rule" "$archive/000-vog-offload.conf"
+    stage_move "$rule" "$archive/000-voff.conf"
     if [ "$disposition" = archive ]; then stage_move "$install" "$archive/install"; fi
     busy=$(activity) || exit 1
     [ -z "$busy" ] || refuse_busy quiesced
@@ -1214,7 +1215,7 @@ remove_live_install() {
             rm -rf -x "$enrollment_dir" || fail "cannot remove the enrollment inbox at $enrollment_dir"
             ! exists "$enrollment_dir" || fail "the enrollment inbox remains at $enrollment_dir"
         fi
-        rm -f "$install/vog-offload" "$install/nono" "$install/lifecycle-nono" \
+        rm -f "$install/voff" "$install/nono" "$install/lifecycle-nono" \
             "$install/launch-lifecycle" "$install/launch-standard" "$install/lifecycle-profile.json" \
             "$install/launch-claude" "$install/claude-profile.json" \
             "$install/.access.lock" "$install/.access-initializing" \

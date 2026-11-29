@@ -1,9 +1,8 @@
 [package]
-name = "vog-offload"
-version = "0.1.12"
+name = "voff"
+version = "0.1.13"
 edition = "2021"
 publish = false
-default-run = "vog-offload"
 
 [dependencies]
 libc = "0.2"

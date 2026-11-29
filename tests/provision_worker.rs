@@ -80,8 +80,8 @@ impl WorkerFixture {
         DirBuilder::new().mode(0o700).create(&root).unwrap();
         let path = root.to_str().unwrap().to_owned();
         let path_setup = "export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C";
-        let install_dir = "install_dir=/Library/VogOffload";
-        let data_dir = "data_dir=/private/var/db/vog-offload";
+        let library = "library=/Library";
+        let data_dir = "data_dir=/private/var/db/voff";
         let ssh_prefix = "/private/etc/ssh/";
         let root_check = "\"$EUID\" -eq 0";
         let arm_homebrew = "/opt/homebrew/bin/nono";
@@ -93,7 +93,7 @@ impl WorkerFixture {
         // variables can select alternate system paths or skip the root check.
         for (literal, count) in [
             (path_setup, 1),
-            (install_dir, 1),
+            (library, 1),
             (data_dir, 1),
             (ssh_prefix, 4),
             (root_check, 3),
@@ -109,7 +109,7 @@ impl WorkerFixture {
                 path_setup,
                 &format!("export PATH='{path}/commands':/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C"),
             )
-            .replace(install_dir, &format!("install_dir={path}/install"))
+            .replace(library, &format!("library={path}/library"))
             .replace(data_dir, &format!("data_dir={path}/data"))
             .replace(ssh_prefix, &format!("{path}/ssh/"))
             .replace(arm_homebrew, &format!("{path}/arm-homebrew-nono"))
@@ -123,7 +123,9 @@ impl WorkerFixture {
             "ssh",
             "ssh/sshd_config.d",
             "account",
-            "LaunchDaemons",
+            "library",
+            "library/Application Support",
+            "library/LaunchDaemons",
         ] {
             fs::create_dir(fixture.root.join(name)).unwrap();
         }
@@ -185,8 +187,8 @@ case "$target" in
             "$FIXTURE/data/home") owner=home-owner ;;
             "$FIXTURE/data/state") owner=state-owner ;;
             "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
-            "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
-            "$FIXTURE/install/claude-token") owner=claude-token-owner ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/claude-token") owner=claude-token-owner ;;
             *) owner= ;;
         esac
         if [ -n "$owner" ] && [ -f "$FIXTURE/account/$owner" ]; then
@@ -212,9 +214,9 @@ if [ "$target" = . ]; then target=$PWD; fi
 case "$target" in
     "$FIXTURE/data/home") owner=home-owner ;;
     "$FIXTURE/data/state") owner=state-owner ;;
-    "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
+    "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
     "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
-    "$FIXTURE/install/".provision.*/claude-token) owner=claude-token-owner ;;
+    "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/claude-token) owner=claude-token-owner ;;
     *) exit 98 ;;
 esac
 case "$owner" in
@@ -230,7 +232,7 @@ printf '%s\n' "${1/:/ }" >"$FIXTURE/account/$owner"
 target=${*: -1}
 if [ "$target" = . ]; then target=$PWD; fi
 case "$target" in
-    "$FIXTURE/data/home"|"$FIXTURE/data/state"|"$FIXTURE/install/enrollment")
+    "$FIXTURE/data/home"|"$FIXTURE/data/state"|"$FIXTURE/library/Application Support/org.voglang.voff/enrollment")
         [ "$#" -eq 2 ]
         printf '%s %s %s\n' chmod "$1" "${target#"$FIXTURE/"}" >>"$FIXTURE/account/directory-edits"
         ;;
@@ -249,7 +251,7 @@ if [ "${FIXTURE_REPLACE_REVIEWED_HOME-no}" = yes ]; then
 fi
 if [ -n "${FIXTURE_REPLACEMENT_RECIPE-}" ]; then
     [ "$*" = '-s -t 0 8' ]
-    /bin/cat "$FIXTURE_REPLACEMENT_RECIPE" >"$FIXTURE/install/lifecycle-nono"
+    /bin/cat "$FIXTURE_REPLACEMENT_RECIPE" >"$FIXTURE/library/Application Support/org.voglang.voff/lifecycle-nono"
 fi
 exec /usr/bin/lockf "$@"
 "#,
@@ -359,7 +361,7 @@ esac
             r#"
 [ "$*" = '-o edit -n /Local/Default -a voffworker -t user com.apple.access_ssh' ]
 [ -f "$FIXTURE/account/ssh-members" ] && [ -f "$FIXTURE/account/user" ]
-[ -f "$FIXTURE/install/.access.lock" ] && [ -f "$FIXTURE/install/worker.json" ]
+[ -f "$FIXTURE/library/Application Support/org.voglang.voff/.access.lock" ] && [ -f "$FIXTURE/library/Application Support/org.voglang.voff/worker.json" ]
 printf '%s\n' "$*" >>"$FIXTURE/account/ssh-edits"
 if [ "${FAIL_SSH_MEMBERSHIP_EDIT-}" = yes ]; then exit 96; fi
 if [ "${IGNORE_SSH_MEMBERSHIP_EDIT-}" = yes ]; then exit 0; fi
@@ -374,24 +376,27 @@ case "$*" in
     'print-disabled system') printf '%s\n' '"com.openssh.sshd" => disabled' ;;
     'print system/com.openssh.sshd') exit 1 ;;
     'print system/org.voglang.voff-enrollment')
-        [ -f "$FIXTURE/account/enrollment-loaded" ] || exit 1
-        printf '\tpath = %s\n\tpid = 2610\n' "$FIXTURE/LaunchDaemons/org.voglang.voff-enrollment.plist"
+        [ -f "$FIXTURE/account/previous-enrollment-loaded" ]
         ;;
-    "bootstrap system $FIXTURE/LaunchDaemons/org.voglang.voff-enrollment.plist")
-        [ -f "$FIXTURE/install/.access.lock" ] && [ -f "$FIXTURE/account/user" ]
+    'print system/org.voglang.voff.enrollment')
+        [ -f "$FIXTURE/account/enrollment-loaded" ] || exit 1
+        printf '\tpath = %s\n\tpid = 2610\n' "$FIXTURE/library/LaunchDaemons/org.voglang.voff.enrollment.plist"
+        ;;
+    "bootstrap system $FIXTURE/library/LaunchDaemons/org.voglang.voff.enrollment.plist")
+        [ -f "$FIXTURE/library/Application Support/org.voglang.voff/.access.lock" ] && [ -f "$FIXTURE/account/user" ]
         [ "$(cat "$FIXTURE/account/enrollment-owner")" = '601 601' ]
         [ "$(/usr/libexec/PlistBuddy -c 'Print :UserName' "$3")" = voffworker ]
         [ "$(/usr/libexec/PlistBuddy -c 'Print :GroupName' "$3")" = voffworker ]
-        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$3")" = "$FIXTURE/install/vog-offload" ]
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$3")" = "$FIXTURE/library/Application Support/org.voglang.voff/voff" ]
         [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$3")" = __enrollment-serve ]
         if [ "${FAIL_ENROLLMENT_BOOTSTRAP-}" = yes ]; then exit 99; fi
         : >"$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-starts"
         ;;
-    'bootout system/org.voglang.voff-enrollment')
+    'bootout system/org.voglang.voff.enrollment')
         [ -f "$FIXTURE/account/enrollment-loaded" ]
-        "$FIXTURE/install/vog-offload" __enrollment-serve --check
-        ! ("$FIXTURE/install/vog-offload" __check-event-watch && "$FIXTURE/install/vog-offload" __check-claude-broker)
+        "$FIXTURE/library/Application Support/org.voglang.voff/voff" __enrollment-serve --check
+        ! ("$FIXTURE/library/Application Support/org.voglang.voff/voff" __check-event-watch && "$FIXTURE/library/Application Support/org.voglang.voff/voff" __check-claude-broker)
         if [ "${FAIL_ENROLLMENT_BOOTOUT-}" = yes ]; then exit 99; fi
         rm "$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-stops"
@@ -431,12 +436,12 @@ exec /usr/sbin/sshd "$@"
         fixture.tool(
             "mv",
             r#"
-if [ "${INTERRUPT_BEFORE_ACCESS-}" = yes ] && [ "${*: -1}" = "$FIXTURE/install/.access.lock" ]; then
+if [ "${INTERRUPT_BEFORE_ACCESS-}" = yes ] && [ "${*: -1}" = "$FIXTURE/library/Application Support/org.voglang.voff/.access.lock" ]; then
     kill -TERM "$PPID"
     exit 143
 fi
 if [ "${FAIL_RECIPE_RENAME-no}" = yes ] && [ "$1" = -f ] &&
-    [ "${*: -1}" = "$FIXTURE/install/lifecycle-nono" ]; then
+    [ "${*: -1}" = "$FIXTURE/library/Application Support/org.voglang.voff/lifecycle-nono" ]; then
     exit 96
 fi
 exec /bin/mv "$@"
@@ -496,11 +501,11 @@ printf '%s\n' 'fixture Claude setup finished'
         );
         let claude_profile = CLAUDE_PROFILE
             .replace(
-                "/Library/VogOffload",
-                self.root.join("install").to_str().unwrap(),
+                "/Library/Application Support/org.voglang.voff",
+                self.install().to_str().unwrap(),
             )
             .replace(
-                "/private/var/db/vog-offload",
+                "/private/var/db/voff",
                 self.root.join("data").to_str().unwrap(),
             );
         command
@@ -556,6 +561,11 @@ printf '%s\n' 'fixture Claude setup finished'
         let mut child = command.spawn().unwrap();
         child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
         child.wait_with_output().unwrap()
+    }
+
+    fn install(&self) -> PathBuf {
+        self.root
+            .join("library/Application Support/org.voglang.voff")
     }
 
     fn ssh_members(&self) -> String {
@@ -695,7 +705,7 @@ fn provisioned_standard_launcher_passes_literal_arguments_through_nono() {
     let fixture = WorkerFixture::new();
     let result = fixture.run(None);
     assert!(result.status.success(), "{result:?}");
-    let install = fixture.root.join("install");
+    let install = fixture.install();
     let workspace = fixture.root.join("job with spaces");
     fs::create_dir(&workspace).unwrap();
     // Stand in for the installed nono only inside this disposable fixture.
@@ -735,7 +745,7 @@ exec "$@"
 fn claude_token_import_retention_and_rotation_are_private() {
     let fixture = WorkerFixture::new();
     let source = fixture.root.join("private setup token");
-    let installed = fixture.root.join("install/claude-token");
+    let installed = fixture.install().join("claude-token");
     let first = "sk-ant-oat01-INERT_test_first\n";
     let second = "sk-ant-oat01-INERT_test_second\n";
     let invalid = "INERT_invalid_input_keep_private\n";
@@ -823,7 +833,7 @@ fn interactive_claude_preview_and_decline_do_not_run_setup() {
     assert!(declined.status.success(), "{declined:?}");
     assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
     assert!(!fixture.root.join("account/claude-calls").exists());
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
 }
 
 #[test]
@@ -835,7 +845,7 @@ fn interactive_claude_installs_a_hidden_paste_and_retains_it_on_rerun() {
         "export CLAUDE_CODE_OAUTH_TOKEN='{}\n{}'\n\n",
         token_parts[0], token_parts[1]
     );
-    let installed = fixture.root.join("install/claude-token");
+    let installed = fixture.install().join("claude-token");
     let applied = provision_in_terminal(
         &mut fixture.interactive_claude(),
         &[
@@ -890,7 +900,7 @@ fn first_interactive_claude_setup_requires_a_terminal() {
     assert!(diagnostic.contains("terminal"), "{diagnostic}");
     assert!(diagnostic.contains("--claude-token-file"), "{diagnostic}");
     assert!(!fixture.root.join("account/claude-calls").exists());
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
 }
 
 #[test]
@@ -922,7 +932,7 @@ fn cancelled_and_invalid_claude_pastes_do_not_publish_or_echo() {
         fs::read_to_string(fixture.root.join("account/claude-calls")).unwrap(),
         "setup-token\n"
     );
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
     assert!(!fixture.root.join("account/user").exists());
 }
 
@@ -942,7 +952,7 @@ fn interactive_claude_conflicts_with_token_file() {
         "{diagnostic}"
     );
     assert!(!fixture.root.join("account/claude-calls").exists());
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
 }
 
 #[test]
@@ -971,7 +981,7 @@ fn claude_token_source_rejects_shared_and_linked_files() {
     fs::hard_link(&source, &alias).unwrap();
     let linked = preview(&source);
     assert!(!linked.status.success(), "{linked:?}");
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
 }
 
 #[test]
@@ -980,7 +990,13 @@ fn provisioned_claude_launcher_validates_handoff_and_scrubs_environment() {
     let result = fixture.run(None);
     assert!(result.status.success(), "{result:?}");
     fixture.tool("claude", "exit 0");
-    let install = fixture.root.join("install");
+    let install = fixture.install();
+    let profile: serde_json::Value =
+        serde_json::from_slice(&fs::read(install.join("claude-profile.json")).unwrap()).unwrap();
+    assert_eq!(
+        profile["network"]["custom_credentials"]["voff_claude"]["credential_key"],
+        format!("file://{}", install.join("claude-token").display()),
+    );
     let workspace = fixture
         .root
         .join("data/state/workspaces/00000000000000000000000000000001");
@@ -989,7 +1005,7 @@ fn provisioned_claude_launcher_validates_handoff_and_scrubs_environment() {
     let nono = install.join("nono");
     let fake_nono = r#"#!/bin/bash
 set -eu
-[ "$PWD" = "$(cd "${0%/*}/../data/home" && pwd -P)" ]
+[ "$PWD" = "$(cd "${0%/*}/../../../data/home" && pwd -P)" ]
 [[ -z "${BASH_ENV+x}${ANTHROPIC_API_KEY+x}${ANTHROPIC_BASE_URL+x}${SSH_AUTH_SOCK+x}${NONO_ALLOW_DOMAIN+x}" ]]
 if [ "$1" = profile ]; then
     [[ "$2" = validate && "$3" = "${0%/*}/claude-profile.json" ]]
@@ -1079,11 +1095,11 @@ fn worker_upgrades_only_the_exact_reviewed_lifecycle_recipe() {
     };
     let old_install = WorkerFixture::confirm(&mut command(PREVIOUS_RECIPE));
     assert!(old_install.status.success(), "{old_install:?}");
-    let installed = fixture.root.join("install/lifecycle-nono");
+    let installed = fixture.install().join("lifecycle-nono");
     assert_eq!(fs::read(&installed).unwrap(), PREVIOUS_RECIPE.as_bytes());
     let receipt = fixture.root.join("data/state/existing-job");
     fs::write(&receipt, b"retain job evidence\n").unwrap();
-    let ledger = fixture.root.join("install/authorized_keys");
+    let ledger = fixture.install().join("authorized_keys");
     let key = fs::read_to_string(fixture.root.join("submitter.pub")).unwrap();
     let fields = key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
     let grant = format!("restrict {fields} existing-submitter\n");
@@ -1176,7 +1192,7 @@ fn worker_reprovisions_the_shipped_0_1_4_lifecycle_recipe() {
     };
     let installation = WorkerFixture::confirm(&mut command(SHIPPED_RECIPE));
     assert!(installation.status.success(), "{installation:?}");
-    let installed = fixture.root.join("install/lifecycle-nono");
+    let installed = fixture.install().join("lifecycle-nono");
     assert_eq!(fs::read_to_string(&installed).unwrap(), SHIPPED_RECIPE);
 
     let preview = command(RECIPE).arg("--preview").output().unwrap();
@@ -1198,7 +1214,7 @@ fn worker_reprovisions_the_shipped_0_1_4_lifecycle_recipe() {
     assert!(applied.status.success(), "{applied:?}");
     assert_eq!(fs::read_to_string(&installed).unwrap(), RECIPE);
     assert_eq!(
-        fs::read_to_string(fixture.root.join("install/lifecycle-profile.json")).unwrap(),
+        fs::read_to_string(fixture.install().join("lifecycle-profile.json")).unwrap(),
         PROFILE
     );
 }
@@ -1220,6 +1236,25 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(plan.contains("Worker FGX-test\n"), "{plan}");
     assert!(plan.contains("voffworker"), "{plan}");
+    for (description, path) in [
+        ("Worker controller at", fixture.install().join("voff")),
+        ("account-private state", fixture.root.join("data/state")),
+        (
+            "Account-only SSH rule",
+            fixture.root.join("ssh/sshd_config.d/000-voff.conf"),
+        ),
+        (
+            "via",
+            fixture
+                .root
+                .join("library/LaunchDaemons/org.voglang.voff.enrollment.plist"),
+        ),
+    ] {
+        assert!(
+            plan.contains(&format!("{description} {}\n", path.display())),
+            "{plan}"
+        );
+    }
     let profile_hash = Sha256::digest(PROFILE);
     assert!(
         plan.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
@@ -1238,7 +1273,7 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     let output = String::from_utf8_lossy(&apply.stdout);
     assert!(output.contains("Apply this plan?"), "{output}");
     assert!(output.contains("No changes applied."), "{output}");
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
     assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
     assert_eq!(fixture.ssh_edits(), 0);
 }
@@ -1318,11 +1353,11 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     assert!(error.contains("provisioning cancelled"), "{error}");
     assert!(cancelled.stdout.is_empty(), "{cancelled:?}");
     for path in [
-        "install",
+        "library/Application Support/org.voglang.voff",
         "data",
         "account/user",
         "account/group",
-        "ssh/sshd_config.d/000-vog-offload.conf",
+        "ssh/sshd_config.d/000-voff.conf",
     ] {
         assert!(!fixture.root.join(path).exists(), "{path}");
     }
@@ -1372,7 +1407,7 @@ fn worker_discovers_nono_without_skipping_the_first_name_prompt() {
         .unwrap();
     assert!(explicit.status.success(), "{explicit:?}");
     assert!(String::from_utf8_lossy(&explicit.stdout).contains("from /usr/bin/true\n"));
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
 }
 
 #[test]
@@ -1421,7 +1456,7 @@ fn first_worker_name_defaults_to_the_local_hostname() {
     assert!(explicit.status.success(), "{explicit:?}");
     assert!(explicit.stderr.is_empty(), "{explicit:?}");
     assert!(String::from_utf8_lossy(&explicit.stdout).contains("Worker Explicit-Name\n"));
-    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.install().exists());
 }
 
 #[test]
@@ -1432,10 +1467,10 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
         return;
     }
     let fixture = WorkerFixture::new();
-    let identity = fixture.root.join("install/account-identity");
-    let authorized_keys = fixture.root.join("install/authorized_keys");
-    let access_lock = fixture.root.join("install/.access.lock");
-    let ssh_rule = fixture.root.join("ssh/sshd_config.d/000-vog-offload.conf");
+    let identity = fixture.install().join("account-identity");
+    let authorized_keys = fixture.install().join("authorized_keys");
+    let access_lock = fixture.install().join(".access.lock");
+    let ssh_rule = fixture.root.join("ssh/sshd_config.d/000-voff.conf");
 
     let interrupted = fixture.run(Some("INTERRUPT_BEFORE_USER"));
     assert_eq!(interrupted.status.code(), Some(143), "{interrupted:?}");
@@ -1464,7 +1499,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert_eq!(pending.status.code(), Some(143), "{pending:?}");
     assert!(!access_lock.exists());
     assert!(fs::read(&authorized_keys).unwrap().is_empty());
-    assert!(fixture.root.join("install/.access-initializing").is_file());
+    assert!(fixture.install().join(".access-initializing").is_file());
     assert_eq!(fixture.ssh_edits(), 0);
 
     let completed = fixture.run(None);
@@ -1476,7 +1511,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
         format!("{INITIAL_SSH_MEMBERS}voffworker\n")
     );
     assert_eq!(fixture.ssh_edits(), 1);
-    let installed_profile = fixture.root.join("install/lifecycle-profile.json");
+    let installed_profile = fixture.install().join("lifecycle-profile.json");
     assert_eq!(fs::read(&installed_profile).unwrap(), PROFILE.as_bytes());
     assert_eq!(
         fs::metadata(&installed_profile)
@@ -1486,9 +1521,9 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
             & 0o777,
         0o644
     );
-    let launcher = fs::read_to_string(fixture.root.join("install/launch-lifecycle")).unwrap();
+    let launcher = fs::read_to_string(fixture.install().join("launch-lifecycle")).unwrap();
     assert!(launcher.contains(&format!(
-        "export HOME={}/data/home\n",
+        "export HOME=\"{}/data/home\"\n",
         fixture.root.display()
     )));
     assert_eq!(fs::read(identity).unwrap(), reserved_identity);
@@ -1518,7 +1553,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(repeat.status.success(), "{repeat:?}");
     assert!(String::from_utf8_lossy(&repeat.stdout).contains("No changes applied."));
     assert_eq!(fs::read_to_string(&authorized_keys).unwrap(), ledger);
-    assert!(!fixture.root.join("install/.access-initializing").exists());
+    assert!(!fixture.install().join(".access-initializing").exists());
     assert_eq!(fixture.ssh_edits(), 1);
 
     fs::write(&installed_profile, "{}\n").unwrap();
@@ -1546,9 +1581,9 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
     assert!(!authorized_keys.exists());
     fs::rename(&backup, &authorized_keys).unwrap();
 
-    let config = fixture.root.join("install/worker.json");
+    let config = fixture.install().join("worker.json");
     let installed = fs::read(&config).unwrap();
-    let installed_nono = fixture.root.join("install/nono");
+    let installed_nono = fixture.install().join("nono");
     let homebrew_nono = fixture.root.join("arm-homebrew-nono");
     fs::write(&homebrew_nono, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&homebrew_nono, Permissions::from_mode(0o755)).unwrap();
@@ -1604,13 +1639,13 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
     let initial = fixture.run(None);
     assert!(initial.status.success(), "{initial:?}");
 
-    let controller = fixture.root.join("install/vog-offload");
+    let controller = fixture.install().join("voff");
     let plist = fixture
         .root
-        .join("LaunchDaemons/org.voglang.voff-enrollment.plist");
+        .join("library/LaunchDaemons/org.voglang.voff.enrollment.plist");
     let loaded = fixture.root.join("account/enrollment-loaded");
     let stops = fixture.root.join("account/enrollment-stops");
-    let ledger = fixture.root.join("install/authorized_keys");
+    let ledger = fixture.install().join("authorized_keys");
     let ledger_before = fs::read(&ledger).unwrap();
     let old_controller = b"#!/bin/sh\ncase \"$*\" in '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec') exit 0;; *) exit 1;; esac\n";
     fs::write(&controller, old_controller).unwrap();
@@ -1717,9 +1752,9 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
     );
     assert_eq!(fixture.ssh_edits(), 1);
 
-    let installed = fixture.root.join("install/vog-offload");
+    let installed = fixture.install().join("voff");
     let installed_bytes = fs::read(&installed).unwrap();
-    let authorized = fixture.root.join("install/authorized_keys");
+    let authorized = fixture.install().join("authorized_keys");
     let pubkey = fs::read_to_string(fixture.root.join("submitter.pub")).unwrap();
     let fields = pubkey
         .split_whitespace()
@@ -1821,8 +1856,12 @@ fn worker_repairs_reviewed_directory_permissions_without_touching_contents() {
     // Model the affected installation with a populated, worker-owned home.
     let home = fixture.set_managed_directory("data/home", "home-owner", "601 601", 0o755);
     let state = fixture.set_managed_directory("data/state", "state-owner", "601 20", 0o750);
-    let enrollment =
-        fixture.set_managed_directory("install/enrollment", "enrollment-owner", "601 20", 0o750);
+    let enrollment = fixture.set_managed_directory(
+        "library/Application Support/org.voglang.voff/enrollment",
+        "enrollment-owner",
+        "601 20",
+        0o750,
+    );
     let directories = [&home, &state, &enrollment];
     let mut markers = Vec::new();
     for directory in directories {
@@ -1892,10 +1931,10 @@ fn worker_repairs_reviewed_directory_permissions_without_touching_contents() {
         actual_edits,
         [
             "chmod 700 data/state",
-            "chmod 700 install/enrollment",
+            "chmod 700 library/Application Support/org.voglang.voff/enrollment",
             "chown 0:0 data/home",
             "chown 601:601 data/state",
-            "chown 601:601 install/enrollment",
+            "chown 601:601 library/Application Support/org.voglang.voff/enrollment",
         ]
     );
     for ((directory, mode), (owner_file, owner)) in directories
@@ -1995,7 +2034,12 @@ fn worker_refuses_unmanaged_owner_and_symbolic_links_at_repair_paths() {
     for (index, (directory, owner_file, ids, mode)) in [
         ("data/home", "home-owner", "0 0", 0o755),
         ("data/state", "state-owner", "601 601", 0o700),
-        ("install/enrollment", "enrollment-owner", "601 601", 0o700),
+        (
+            "library/Application Support/org.voglang.voff/enrollment",
+            "enrollment-owner",
+            "601 601",
+            0o700,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -2086,7 +2130,7 @@ fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() 
 #[test]
 fn worker_refuses_unmanaged_access_files_and_legacy_installations() {
     let fixture = WorkerFixture::new();
-    let install = fixture.root.join("install");
+    let install = fixture.install();
     DirBuilder::new().mode(0o755).create(&install).unwrap();
     let key = install.join("authorized_keys");
     fs::write(&key, "# externally managed\n").unwrap();
@@ -2113,4 +2157,109 @@ fn worker_refuses_unmanaged_access_files_and_legacy_installations() {
         String::from_utf8_lossy(&preview.stderr).contains("legacy single-submitter installation")
     );
     assert_eq!(fs::read_to_string(&key).unwrap(), "# externally managed\n");
+}
+
+#[test]
+fn worker_provision_refuses_previous_active_installation_before_mutating() {
+    let fixture = WorkerFixture::new();
+    for (path, diagnostic) in [
+        (
+            "library/VogOffload",
+            "previous worker installation detected",
+        ),
+        (
+            "library/.vog-offload-retiring",
+            "previous worker installation detected",
+        ),
+        (
+            "ssh/sshd_config.d/000-vog-offload.conf",
+            "previous worker installation detected",
+        ),
+        (
+            "library/LaunchDaemons/org.voglang.voff-enrollment.plist",
+            "previous worker installation detected",
+        ),
+        (
+            "account/previous-enrollment-loaded",
+            "previous enrollment service is still loaded",
+        ),
+    ] {
+        let marker = fixture.root.join(path);
+        fs::write(&marker, b"previous installation fixture").unwrap();
+        let refused = fixture
+            .configured_command()
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(
+            error.contains("Use the previously installed binary"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"previous installation fixture");
+        assert!(!fixture.install().exists());
+        assert!(!fixture.root.join("library/.voff.lock").exists());
+        assert!(!fixture
+            .root
+            .join("ssh/sshd_config.d/000-voff.conf")
+            .exists());
+        assert!(!fixture.root.join("account/user").exists());
+        fs::remove_file(marker).unwrap();
+    }
+}
+
+#[test]
+fn provisioned_ssh_entry_runs_the_controller_with_a_spaced_path() {
+    let fixture = WorkerFixture::new();
+    let controller = fixture.root.join("source-voff");
+    fs::write(
+        &controller,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = worker ]; then
+    [ "$#" -eq 2 ]
+    [ -z "${SSH_ORIGINAL_COMMAND+x}" ]
+    printf '%s\n' "$HOME" "$SSH_USER_AUTH" "$2"
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&controller, Permissions::from_mode(0o755)).unwrap();
+    let applied = WorkerFixture::confirm(fixture.command_for(&controller).args([
+        "--name",
+        "FGX-test",
+        "--nono",
+        "/usr/bin/true",
+    ]));
+    assert!(applied.status.success(), "{applied:?}");
+
+    let rule = fs::read_to_string(fixture.root.join("ssh/sshd_config.d/000-voff.conf")).unwrap();
+    let force_command = rule
+        .lines()
+        .find_map(|line| line.strip_prefix("    ForceCommand "))
+        .unwrap();
+    let dispatch = |verb| {
+        Command::new("/bin/sh")
+            .args(["-c", force_command])
+            .env_clear()
+            .env("SSH_ORIGINAL_COMMAND", verb)
+            .env("SSH_USER_AUTH", "fixture auth")
+            .output()
+            .unwrap()
+    };
+    let accepted = dispatch("voff-worker");
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert_eq!(
+        String::from_utf8(accepted.stdout).unwrap(),
+        format!(
+            "{}\nfixture auth\n{}\n",
+            fixture.root.join("data/home").display(),
+            fixture.install().join("worker.json").display(),
+        )
+    );
+    let rejected = dispatch("vog-offload-worker");
+    assert_eq!(rejected.status.code(), Some(126), "{rejected:?}");
+    assert!(rejected.stdout.is_empty());
 }

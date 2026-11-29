@@ -1,6 +1,6 @@
 {
   "meta": {
-    "name": "vog-offload-lifecycle",
+    "name": "voff-lifecycle",
     "description": "System reads for the fixed macOS lifecycle smoke"
   },
   "groups": {

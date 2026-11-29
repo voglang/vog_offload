@@ -18,7 +18,7 @@ use std::{
 
 const OUTPUT: &str = "result.json";
 const OUTPUT_LIMIT: usize = 128;
-const CREDENTIAL: &str = "/Library/VogOffload/claude-token";
+const CREDENTIAL: &str = "/Library/Application Support/org.voglang.voff/claude-token";
 
 const SCRIPT: &str = r#"#!/bin/sh
 exec 2>/dev/null
@@ -673,7 +673,7 @@ exit "$MOCK_EXIT"
                             }
                         } elsif ($request->{op} eq "exec-snapshot") {
                             die unless $request->{provider} eq "claude" && $request->{mode} eq "llm"
-                                && join("\0", @{$request->{argv}}) eq "/bin/sh\0job.sh\0/Library/VogOffload/claude-token"
+                                && join("\0", @{$request->{argv}}) eq "/bin/sh\0job.sh\0/Library/Application Support/org.voglang.voff/claude-token"
                                 && join("\0", @{$request->{outputs}}) eq "result.json";
                             for my $field (qw(argv provider mode outputs)) {
                                 $reply->{$field} = $request->{$field};

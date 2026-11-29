@@ -1,6 +1,6 @@
 {
   "meta": {
-    "name": "vog-offload-claude",
+    "name": "voff-claude",
     "description": "Job workspace and brokered Claude messages on macOS"
   },
   "groups": {
@@ -43,11 +43,11 @@
     "allow_file": ["/dev/null"],
     "read_file": ["/dev/urandom"],
     "deny": [
-      "/Library/VogOffload",
-      "/Library/VogOffload/claude-token",
-      "/private/var/db/vog-offload/home",
-      "/private/var/db/vog-offload/state/control",
-      "/private/var/db/vog-offload/claude-supervisor",
+      "/Library/Application Support/org.voglang.voff",
+      "/Library/Application Support/org.voglang.voff/claude-token",
+      "/private/var/db/voff/home",
+      "/private/var/db/voff/state/control",
+      "/private/var/db/voff/claude-supervisor",
       "/Users"
     ]
   },
@@ -63,7 +63,7 @@
     "custom_credentials": {
       "voff_claude": {
         "upstream": "https://api.anthropic.com",
-        "credential_key": "file:///Library/VogOffload/claude-token",
+        "credential_key": "file:///Library/Application Support/org.voglang.voff/claude-token",
         "env_var": "CLAUDE_CODE_OAUTH_TOKEN",
         "phantom_format": "sk-ant-oat01-{}",
         "inject_header": "Authorization",

@@ -10,21 +10,20 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const INSTALL_DIR: &str = "/Library/VogOffload";
-
 pub(crate) fn local_status() -> Result<(), String> {
-    let install = Path::new(INSTALL_DIR);
+    let install = Path::new(crate::WORKER_INSTALL_DIR);
     let policy = install.join("worker.json");
-    for path in [install, &policy] {
+    for path in policy.ancestors() {
         let metadata = fs::symlink_metadata(path).map_err(err)?;
         if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
             return Err(format!("unsafe worker installation path: {path:?}"));
         }
-        if (path == install && !metadata.is_dir()) || (path == policy && !metadata.is_file()) {
+        if (path != policy && !metadata.is_dir()) || (path == policy && !metadata.is_file()) {
             return Err(format!(
                 "unexpected worker installation path type: {path:?}"
             ));
         }
+        crate::access::no_acl(path)?;
     }
     let config = Config::load_layout(&policy, false)?;
     let report = report(&config, Some(install));
