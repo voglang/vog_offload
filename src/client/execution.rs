@@ -54,10 +54,11 @@ pub(crate) fn execute(
     host: Option<&str>,
     id: &str,
     mode: &str,
+    provider: Option<&str>,
     outputs: &[&str],
     argv: &[String],
 ) -> Result<(), String> {
-    let request = exec_request(id, mode, outputs, argv)?;
+    let request = exec_request(id, mode, provider, outputs, argv)?;
     let (route, submitter) = authenticated_route(config, host)?;
     let view = execute_on(&route, &submitter, &request, &mut super::ssh_command)?;
     println!("{view}");
@@ -67,20 +68,28 @@ pub(crate) fn execute(
 pub(super) fn exec_request(
     id: &str,
     mode: &str,
+    provider: Option<&str>,
     outputs: &[&str],
     argv: &[String],
 ) -> Result<Value, String> {
     validate_id(id)?;
-    if !matches!(mode, "standard" | "llm") {
-        return Err("--mode must be standard or llm".into());
+    match (mode, provider) {
+        ("standard", None) | ("llm", Some("claude")) => {}
+        ("standard", Some(_)) => return Err("--provider requires --mode llm".into()),
+        ("llm", None) => return Err("--mode llm requires --provider claude".into()),
+        ("llm", Some(_)) => return Err("--provider must be claude".into()),
+        _ => return Err("--mode must be standard or llm".into()),
     }
     if argv.first().is_none_or(|program| program.trim().is_empty())
         || argv.iter().any(|argument| argument.contains('\0'))
     {
         return Err("supply a program and arguments without NUL bytes after --".into());
     }
-    let request =
+    let mut request =
         json!({"v":1,"op":"exec-snapshot","id":id,"mode":mode,"argv":argv,"outputs":outputs});
+    if let Some(provider) = provider {
+        request["provider"] = json!(provider);
+    }
     if request.to_string().len() >= CONTROL_LIMIT {
         return Err("exec request exceeds the worker request size limit".into());
     }
@@ -118,6 +127,7 @@ fn execution_view(
     let view = public_job(value, route, submitter, Some(id))?;
     if view["kind"] != "snapshot"
         || view["mode"] != request["mode"]
+        || view["provider"] != request["provider"]
         || value["argv"] != request["argv"]
         || view["outputs"] != request["outputs"]
         || !view["policy_sha256"].as_str().is_some_and(is_sha256)
@@ -175,7 +185,7 @@ pub(super) fn clean_on(
     Ok(view)
 }
 
-fn output_manifest(
+pub(super) fn output_manifest(
     value: &Value,
     route: &Route,
     submitter: &str,
@@ -201,7 +211,7 @@ fn output_manifest(
     Ok((manifest, hash))
 }
 
-fn output_chunk(
+pub(super) fn output_chunk(
     value: &Value,
     route: &Route,
     submitter: &str,
@@ -690,5 +700,31 @@ mod tests {
         assert!(output_chunk(&reply, &route, "submitter", &hash, &request, 4).is_err());
         reply["offset"] = json!(1);
         assert!(output_chunk(&reply, &route, "submitter", &hash, &request, 1).is_err());
+    }
+
+    #[test]
+    fn provider_is_part_of_the_acknowledged_execution_request() {
+        let route = Route {
+            worker: "worker".into(),
+            account: "account".into(),
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+        };
+        let argv = ["/bin/true".into()];
+        let standard = exec_request(ID, "standard", None, &[], &argv).unwrap();
+        assert!(standard.get("provider").is_none());
+        let request = exec_request(ID, "llm", Some("claude"), &[], &argv).unwrap();
+        assert_eq!(request["provider"], "claude");
+        let mut reply = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "kind":"snapshot","state":"running","accepted_ms":0,"mode":"llm",
+            "argv":request["argv"],"outputs":request["outputs"],"policy_sha256":"a".repeat(64)
+        });
+        assert!(execution_view(&reply, &route, "submitter", &request).is_err());
+        reply["provider"] = json!("codex");
+        assert!(execution_view(&reply, &route, "submitter", &request).is_err());
+        reply["provider"] = json!("claude");
+        let view = execution_view(&reply, &route, "submitter", &request).unwrap();
+        assert_eq!(view["provider"], "claude");
     }
 }

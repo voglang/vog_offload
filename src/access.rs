@@ -956,17 +956,31 @@ fn authenticated_binding() -> Result<Binding, String> {
     resolve(&contents, &auth_info, &now()?)
 }
 
-pub(crate) fn authenticated_submitter() -> Result<String, String> {
-    Ok(authenticated_binding()?.name)
+pub(crate) struct Submitter {
+    pub(crate) name: String,
+    pub(crate) llm: bool,
 }
 
-pub(crate) fn require_llm_grant(submitter: &str) -> Result<(), String> {
-    let binding = authenticated_binding()?;
-    if binding.name == submitter && binding.llm {
-        Ok(())
-    } else {
-        Err("the worker administrator must grant llm mode to this submitter".into())
+impl From<Binding> for Submitter {
+    fn from(binding: Binding) -> Self {
+        Self {
+            name: binding.name,
+            llm: binding.llm,
+        }
     }
+}
+
+pub(crate) fn authenticated_submitter() -> Result<Submitter, String> {
+    authenticated_binding().map(Submitter::from)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_submitter(
+    ledger: &str,
+    auth_info: &str,
+    now: &str,
+) -> Result<Submitter, String> {
+    resolve(ledger, auth_info, now).map(Submitter::from)
 }
 
 #[cfg(test)]

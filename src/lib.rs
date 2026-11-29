@@ -27,13 +27,13 @@ On the submitter
   voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--host NAME] [--config CLIENT.json]
-  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--output RELPATH]... -- PROGRAM [ARG...]
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude] [--output RELPATH]... -- PROGRAM [ARG...]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
-  voff smoke [lifecycle|isolation|watch] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+  voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
-  voff worker provision [--name NAME] [--nono PATH] [--preview]
+  voff worker provision [--name NAME] [--nono PATH] [--claude-token-file FILE] [--preview]
   sudo voff worker status
   sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
   sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT] [--expires YYYYMMDDHHMMSSZ] [--preview]
@@ -59,12 +59,14 @@ Internal worker endpoint
   Invoke from an administrator-configured restricted SSH entry point.";
 
 const SMOKE_USAGE: &str = "\
-Usage: voff smoke [lifecycle|isolation|watch] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+Usage: voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
 standard jobs that verify access to their own inputs and denial of sibling reads.
 Watch recovers a synthetic job's exit from a saved cursor and verifies its output.
+Claude sends one small request through the worker's Claude broker and verifies the
+reply. The full suite includes Claude when the worker offers you that route.
 
 With one paired worker, smoke uses it by default. Select a worker with
 --host NAME or use --config CLIENT.json for an external client configuration.
@@ -110,12 +112,13 @@ receipt as JSON. Use a new job ID to stage another snapshot.
 
 const EXEC_USAGE: &str = "\
 Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
-                 [--mode standard|llm] [--output RELPATH]... -- PROGRAM [ARG...]
+                 [--mode standard|llm] [--provider claude] [--output RELPATH]... -- PROGRAM [ARG...]
 
 Run a staged snapshot and print the worker's accepted job receipt. Standard mode
-is the default. LLM execution requires worker support and an explicit grant.
+is the default. Use --mode llm --provider claude to select the Claude broker.
+LLM execution requires worker support and an explicit grant.
 Repeat the same job ID and request after a lost reply. The worker rejects a
-different command or output list for the same execution.
+different route, command or output list for the same execution.
 
   voff exec 0123456789abcdef0123456789abcdef --output result.txt -- /bin/cp input.txt result.txt";
 
@@ -335,13 +338,14 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     if let [flag] = remainder {
         return Err(format!("{flag} needs a value\n{EXEC_USAGE}"));
     }
-    let (mut config, mut host, mut mode) = (None, None, None);
+    let (mut config, mut host, mut mode, mut provider) = (None, None, None, None);
     let mut outputs = Vec::new();
     for [flag, value] in pairs {
         let slot = match flag.as_str() {
             "--config" => &mut config,
             "--host" => &mut host,
             "--mode" => &mut mode,
+            "--provider" => &mut provider,
             "--output" => {
                 outputs.push(value.as_str());
                 continue;
@@ -355,6 +359,7 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
         host,
         id,
         mode.unwrap_or("standard"),
+        provider,
         &outputs,
         &argv[1..],
     )
@@ -400,6 +405,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                     | "__check-snapshot-stage"
                     | "__check-standard-exec"
                     | "__check-event-watch"
+                    | "__check-claude-broker"
             ) =>
         {
             return Ok(())
@@ -471,8 +477,8 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         }
         [cmd, args @ ..] if cmd == "smoke" => {
             let (group, opts) = leading_positional(args);
-            if let Some(group) =
-                group.filter(|group| !matches!(*group, "lifecycle" | "isolation" | "watch"))
+            if let Some(group) = group
+                .filter(|group| !matches!(*group, "lifecycle" | "isolation" | "watch" | "claude"))
             {
                 return Err(format!("unknown smoke group {group}\n{SMOKE_USAGE}"));
             }
@@ -480,7 +486,7 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 println!("{SMOKE_USAGE}");
             } else {
                 let args = options(opts, true)?;
-                if matches!(group, Some("isolation" | "watch")) && args.resume.is_some() {
+                if group.is_some_and(|group| group != "lifecycle") && args.resume.is_some() {
                     return Err("--resume is only available for lifecycle smoke".into());
                 }
                 return client::smoke(args.config, args.host, args.resume, group);
@@ -667,6 +673,8 @@ mod tests {
         }
         assert!(run_args(&["__check-standard-exec"]).is_ok());
         assert!(run_args(&["__check-standard-exec", "extra"]).is_err());
+        assert!(run_args(&["__check-claude-broker"]).is_ok());
+        assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
         for (args, message) in [
             (
                 vec!["exec", id, "/bin/true"],
@@ -676,6 +684,27 @@ mod tests {
             (
                 vec!["exec", id, "--mode", "unknown", "--", "/bin/true"],
                 "--mode must be standard or llm",
+            ),
+            (
+                vec!["exec", id, "--mode", "llm", "--", "/bin/true"],
+                "--mode llm requires --provider claude",
+            ),
+            (
+                vec!["exec", id, "--provider", "claude", "--", "/bin/true"],
+                "--provider requires --mode llm",
+            ),
+            (
+                vec![
+                    "exec",
+                    id,
+                    "--mode",
+                    "llm",
+                    "--provider",
+                    "glm",
+                    "--",
+                    "/bin/true",
+                ],
+                "--provider must be claude",
             ),
             (vec!["collect", id], "missing --dest"),
             (

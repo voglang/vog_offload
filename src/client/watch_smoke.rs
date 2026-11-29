@@ -141,7 +141,7 @@ impl Receipt {
         snapshot::stage_on(&self.route, &submitter, &source, &stage, command)?;
         let script = format!("/bin/cp input.txt {OUTPUT} || exit 1\nexit {EXIT_CODE}");
         let argv = ["/bin/sh".into(), "-c".into(), script];
-        let request = execution::exec_request(&self.job_id, "standard", &[OUTPUT], &argv)?;
+        let request = execution::exec_request(&self.job_id, "standard", None, &[OUTPUT], &argv)?;
         let dispatch = execution::execute_on(&self.route, &submitter, &request, command)?;
         let terminal = self.wait_terminal(&submitter, command)?;
         let expected_exit = terminal["state"] == "completed"

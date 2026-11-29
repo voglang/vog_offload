@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod claude_smoke;
 pub(super) mod execution;
 mod isolation;
 pub(super) mod logs;
@@ -1163,16 +1164,19 @@ pub fn smoke(
     match group {
         Some("isolation") => isolation::smoke(settings, config),
         Some("watch") => watch_smoke::smoke(settings, config),
+        Some("claude") => claude_smoke::smoke(settings, config, true),
         Some("lifecycle") => smoke_lifecycle(settings, config, resume),
         None if resume.is_some() => smoke_lifecycle(settings, config, resume),
         None => {
             let lifecycle = smoke_lifecycle(settings.clone(), config, None);
             let isolation = isolation::smoke(settings.clone(), config);
-            let watch = watch_smoke::smoke(settings, config);
+            let watch = watch_smoke::smoke(settings.clone(), config);
+            let claude = claude_smoke::smoke(settings, config, false);
             let errors: Vec<_> = [
                 ("Lifecycle", lifecycle),
                 ("Isolation", isolation),
                 ("Watch", watch),
+                ("Claude", claude),
             ]
             .into_iter()
             .filter_map(|(check, result)| {
@@ -1268,6 +1272,7 @@ fn public_job(
         "snapshot_bytes",
         "cleaned_ms",
         "mode",
+        "provider",
         "policy_sha256",
         "outputs",
         "collected_ms",

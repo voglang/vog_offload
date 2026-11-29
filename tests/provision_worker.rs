@@ -15,6 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const SCRIPT: &str = include_str!("../scripts/provision-worker");
 const RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
+const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
+const CLAUDE_PROFILE: &str = include_str!("../scripts/claude-profile.json");
+const CLAUDE_TOKEN_READER: &str = include_str!("../scripts/read-claude-token.pl");
 const INITIAL_SSH_MEMBERS: &str = "operator\nother\n";
 // Exact managed recipe shipped before the bundled recipe upgrade.
 const PREVIOUS_RECIPE: &str = r#"#!/bin/sh
@@ -172,7 +175,9 @@ case "$target" in
         case "$target" in
             "$FIXTURE/data/home") owner=home-owner ;;
             "$FIXTURE/data/state") owner=state-owner ;;
+            "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
             "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
+            "$FIXTURE/install/claude-token") owner=claude-token-owner ;;
             *) owner= ;;
         esac
         if [ -n "$owner" ] && [ -f "$FIXTURE/account/$owner" ]; then
@@ -199,9 +204,14 @@ case "$target" in
     "$FIXTURE/data/home") owner=home-owner ;;
     "$FIXTURE/data/state") owner=state-owner ;;
     "$FIXTURE/install/enrollment") owner=enrollment-owner ;;
+    "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
+    "$FIXTURE/install/".provision.*/claude-token) owner=claude-token-owner ;;
     *) exit 98 ;;
 esac
-printf '%s %s %s\n' chown "$1" "${target#"$FIXTURE/"}" >>"$FIXTURE/account/directory-edits"
+case "$owner" in
+    home-owner|state-owner|enrollment-owner)
+        printf '%s %s %s\n' chown "$1" "${target#"$FIXTURE/"}" >>"$FIXTURE/account/directory-edits" ;;
+esac
 printf '%s\n' "${1/:/ }" >"$FIXTURE/account/$owner"
 "#,
         );
@@ -372,7 +382,7 @@ case "$*" in
     'bootout system/org.voglang.voff-enrollment')
         [ -f "$FIXTURE/account/enrollment-loaded" ]
         "$FIXTURE/install/vog-offload" __enrollment-serve --check
-        ! "$FIXTURE/install/vog-offload" __check-event-watch
+        ! ("$FIXTURE/install/vog-offload" __check-event-watch && "$FIXTURE/install/vog-offload" __check-claude-broker)
         if [ "${FAIL_ENROLLMENT_BOOTOUT-}" = yes ]; then exit 99; fi
         rm "$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-stops"
@@ -439,6 +449,19 @@ exec /bin/mv "$@"
 
     fn command_for_recipe(&self, binary: &Path, recipe: &str) -> Command {
         let mut command = Command::new("/bin/bash");
+        let launcher = CLAUDE_LAUNCHER.replace(
+            "/opt/homebrew/bin:/usr/local/bin",
+            &format!("{}/commands", self.root.display()),
+        );
+        let claude_profile = CLAUDE_PROFILE
+            .replace(
+                "/Library/VogOffload",
+                self.root.join("install").to_str().unwrap(),
+            )
+            .replace(
+                "/private/var/db/vog-offload",
+                self.root.join("data").to_str().unwrap(),
+            );
         command
             .env_clear()
             .env("FIXTURE", &self.root)
@@ -450,7 +473,13 @@ exec /bin/mv "$@"
                 "provision-worker",
             ])
             .arg(binary)
-            .args([recipe, PROFILE]);
+            .args([
+                recipe,
+                PROFILE,
+                &launcher,
+                &claude_profile,
+                CLAUDE_TOKEN_READER,
+            ]);
         command
     }
 
@@ -561,6 +590,191 @@ exec "$@"
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, value.as_bytes());
+}
+
+#[test]
+fn claude_token_import_retention_and_rotation_are_private() {
+    let fixture = WorkerFixture::new();
+    let source = fixture.root.join("private setup token");
+    let installed = fixture.root.join("install/claude-token");
+    let first = "sk-ant-oat01-INERT_test_first\n";
+    let second = "sk-ant-oat01-INERT_test_second\n";
+    let invalid = "INERT_invalid_input_keep_private\n";
+    fs::write(&source, first).unwrap();
+    fs::set_permissions(&source, Permissions::from_mode(0o600)).unwrap();
+    let command = || {
+        let mut command = fixture.configured_command();
+        command.arg("--claude-token-file").arg(&source);
+        command
+    };
+    let assert_private = |output: &Output| {
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for secret in [first, second, invalid] {
+            assert!(!rendered.contains(secret.trim()), "{rendered}");
+            assert!(!rendered.contains(&format!("{:x}", Sha256::digest(secret))));
+            assert!(!rendered.contains(&format!("{:x}", Sha256::digest(secret.trim()))));
+        }
+    };
+
+    let preview = command().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Import a dedicated Claude token"));
+    assert_private(&preview);
+    assert!(!installed.exists());
+
+    let applied = WorkerFixture::confirm(&mut command());
+    assert!(applied.status.success(), "{applied:?}");
+    assert_private(&applied);
+    assert_eq!(fs::read_to_string(&installed).unwrap(), first);
+    let meta = installed.metadata().unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o640);
+    assert_eq!(meta.nlink(), 1);
+
+    let repeated = fixture.run(None);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("Keep the dedicated Claude token"));
+    assert_private(&repeated);
+    assert_eq!(installed.metadata().unwrap().ino(), meta.ino());
+
+    fs::write(&source, invalid).unwrap();
+    let rejected = WorkerFixture::confirm(&mut command());
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("expected one Claude OAuth setup token")
+    );
+    assert_private(&rejected);
+    assert_eq!(installed.metadata().unwrap().ino(), meta.ino());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), first);
+
+    fs::write(&source, second.trim_end()).unwrap();
+    let rotated = WorkerFixture::confirm(&mut command());
+    assert!(rotated.status.success(), "{rotated:?}");
+    assert!(String::from_utf8_lossy(&rotated.stdout).contains("Rotate the dedicated Claude token"));
+    assert_private(&rotated);
+    assert_ne!(installed.metadata().unwrap().ino(), meta.ino());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), second);
+}
+
+#[test]
+fn claude_token_source_rejects_shared_and_linked_files() {
+    let fixture = WorkerFixture::new();
+    let source = fixture.root.join("readonly-token");
+    fs::write(&source, "sk-ant-oat01-INERT_fixture\n").unwrap();
+    fs::set_permissions(&source, Permissions::from_mode(0o644)).unwrap();
+    let preview = |path: &Path| {
+        fixture
+            .configured_command()
+            .args(["--preview", "--claude-token-file"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let shared = preview(&source);
+    assert!(!shared.status.success(), "{shared:?}");
+    fs::set_permissions(&source, Permissions::from_mode(0o400)).unwrap();
+    assert!(preview(&source).status.success());
+
+    let alias = fixture.root.join("alias-token");
+    symlink(&source, &alias).unwrap();
+    assert!(!preview(&alias).status.success());
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(&source, &alias).unwrap();
+    let linked = preview(&source);
+    assert!(!linked.status.success(), "{linked:?}");
+    assert!(!fixture.root.join("install").exists());
+}
+
+#[test]
+fn provisioned_claude_launcher_validates_handoff_and_scrubs_environment() {
+    let fixture = WorkerFixture::new();
+    let result = fixture.run(None);
+    assert!(result.status.success(), "{result:?}");
+    fixture.tool("claude", "exit 0");
+    let install = fixture.root.join("install");
+    let workspace = fixture
+        .root
+        .join("data/state/workspaces/00000000000000000000000000000001");
+    fs::create_dir_all(&workspace).unwrap();
+    let launcher = install.join("launch-claude");
+    let nono = install.join("nono");
+    let fake_nono = r#"#!/bin/bash
+set -eu
+[ "$PWD" = "$(cd "${0%/*}/../data/home" && pwd -P)" ]
+[[ -z "${BASH_ENV+x}${ANTHROPIC_API_KEY+x}${ANTHROPIC_BASE_URL+x}${SSH_AUTH_SOCK+x}${NONO_ALLOW_DOMAIN+x}" ]]
+if [ "$1" = profile ]; then
+    [[ "$2" = validate && "$3" = "${0%/*}/claude-profile.json" ]]
+    exit
+fi
+[[ "$HOME" == "$TMPDIR" && "$HOME" == */data/claude-supervisor ]]
+[[ "$1" == run && "$2" == --silent && "$3" == --no-diagnostics ]]
+[[ "$4" == --no-audit && "$5" == --no-rollback && "$6" == --strict-broker-path ]]
+[[ "$7" == --profile && "$8" == "${0%/*}/claude-profile.json" ]]
+[[ "$9" == --workdir && "${10}" == "${12}" && "${11}" == --allow && "${13}" == -- ]]
+shift 13
+# The real nono denies this directory in the child. Hide it in this fixture.
+/bin/mv "$HOME" "$HOME.hidden"
+export NONO_PROXY_TOKEN=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+export CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-$NONO_PROXY_TOKEN VOFF_CLAUDE_BASE_URL=FIXTURE_BASE
+exec "$@"
+"#;
+    let command = || {
+        let mut command = Command::new(&launcher);
+        command
+            .env_clear()
+            .current_dir(&workspace)
+            .env("BASH_ENV", workspace.join("host-init"))
+            .env("ANTHROPIC_API_KEY", "host-secret")
+            .env("ANTHROPIC_BASE_URL", "https://example.invalid")
+            .env("SSH_AUTH_SOCK", "host-socket")
+            .env("NONO_ALLOW_DOMAIN", "*");
+        command
+    };
+    fs::write(workspace.join("host-init"), "exit 98\n").unwrap();
+    fs::write(
+        &nono,
+        fake_nono.replace("FIXTURE_BASE", "http://127.0.0.1:41703/voff_claude"),
+    )
+    .unwrap();
+    let ready = command().arg("--check").output().unwrap();
+    assert!(ready.status.success(), "{ready:?}");
+
+    let child = |program| {
+        command()
+            .arg(&workspace)
+            .args(["/bin/bash", "-ec", program, "fixture", "literal $HOME *"])
+            .output()
+            .unwrap()
+    };
+    let launched = child(
+        r#"
+        [[ "$PWD" = "$HOME" && "$PWD" = "$TMPDIR" && "$PWD/.claude" = "$CLAUDE_CONFIG_DIR" ]]
+        [[ "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ]]
+        [[ "$ANTHROPIC_BASE_URL" = http://127.0.0.1:41703/voff_claude ]]
+        [[ -z "${BASH_ENV+x}${ANTHROPIC_API_KEY+x}${SSH_AUTH_SOCK+x}${VOFF_CLAUDE_BASE_URL+x}${XDG_STATE_HOME+x}${NONO_PROXY_TOKEN+x}" ]]
+        printf '%s' "$1"
+    "#,
+    );
+    assert!(launched.status.success(), "{launched:?}");
+    assert_eq!(launched.stdout, b"literal $HOME *");
+
+    fs::rename(
+        fixture.root.join("data/claude-supervisor.hidden"),
+        fixture.root.join("data/claude-supervisor"),
+    )
+    .unwrap();
+    fs::write(
+        &nono,
+        fake_nono.replace("FIXTURE_BASE", "http://127.0.0.1:41703/wrong_route"),
+    )
+    .unwrap();
+    let refused = child("printf 'unexpected child'");
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("expected a loopback messages route"));
 }
 
 #[test]
@@ -1360,9 +1574,18 @@ fn worker_repairs_reviewed_directory_permissions_without_touching_contents() {
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     for line in [
-        format!("Repair worker home {} from UID 601, GID 601, mode 0755 to root:wheel (UID 0, GID 0), mode 0755", home.display()),
-        format!("Repair worker state {} from UID 601, GID 20, mode 0750 to voffworker:voffworker (UID 601, GID 601), mode 0700", state.display()),
-        format!("Repair worker enrollment {} from UID 601, GID 20, mode 0750 to voffworker:voffworker (UID 601, GID 601), mode 0700", enrollment.display()),
+        format!(
+            "Repair worker home {} from UID 601, GID 601, mode 0755 to root:wheel (UID 0, GID 0), mode 0755",
+            home.display()
+        ),
+        format!(
+            "Repair worker state {} from UID 601, GID 20, mode 0750 to voffworker:voffworker (UID 601, GID 601), mode 0700",
+            state.display()
+        ),
+        format!(
+            "Repair worker enrollment {} from UID 601, GID 20, mode 0750 to voffworker:voffworker (UID 601, GID 601), mode 0700",
+            enrollment.display()
+        ),
     ] {
         assert!(plan.contains(&line), "{plan}");
     }

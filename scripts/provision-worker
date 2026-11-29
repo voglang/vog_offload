@@ -1,5 +1,5 @@
 #!/bin/bash
-# Embedded by the CLI. The first three arguments are supplied by the CLI.
+# Embedded by the CLI. The first six arguments are supplied by the CLI.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 077
@@ -9,15 +9,18 @@ fail() {
     exit 1
 }
 
-[ "$#" -ge 3 ] || fail 'missing embedded installer inputs'
+[ "$#" -ge 6 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
 profile=$3
-shift 3
+claude_launcher=$4
+claude_profile=$5
+claude_token_reader=$6
+shift 6
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff worker provision [--name NAME] [--nono PATH] [--preview]
+Usage: voff worker provision [--name NAME] [--nono PATH] [--claude-token-file FILE] [--preview]
 
 Provision this Mac as a worker for standard jobs and the lifecycle smoke. Provisioning
 installs the bundled nono policy. Use --nono PATH to select an executable.
@@ -34,19 +37,23 @@ sudo voff worker provision. You will review the plan and confirm before
 any changes are made. If voffworker needs membership in the existing macOS
 Remote Login group or permissions need repair on its managed directories,
 the plan shows the changes before confirmation.
+Use --claude-token-file FILE to install or rotate a dedicated Claude OAuth
+setup token from a private file owned by the invoking user. Without that flag,
+provisioning keeps the current token if present. Build-only workers need no token.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
     exit 0
 fi
 
-worker= nono= preview=no
+worker= nono= claude_token_source= preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --name|--nono)
+        --name|--nono|--claude-token-file)
             case "$1" in
                 --name) option=worker ;;
                 --nono) option=nono ;;
+                --claude-token-file) option=claude_token_source ;;
             esac
             [[ -z "${!option}" && -n "${2-}" && "$2" != --* ]] ||
                 fail "missing or repeated $1"
@@ -81,6 +88,7 @@ worker_config=$install_dir/worker.json
 data_dir=/private/var/db/vog-offload
 home=$data_dir/home
 state=$data_dir/state
+claude_supervisor=$data_dir/claude-supervisor
 sshd_main=/private/etc/ssh/sshd_config
 sshd_dir=/private/etc/ssh/sshd_config.d
 sshd_rule=$sshd_dir/000-vog-offload.conf
@@ -91,6 +99,7 @@ access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
 installed_binary=$install_dir/vog-offload
 installed_recipe=$install_dir/lifecycle-nono
+installed_claude_token=$install_dir/claude-token
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
 recipe_0_1_4_hash=36f04dc60363cd1d444143603daaa70faff65e6e7de894aa7d5cc5b3c34bcad3
@@ -101,13 +110,34 @@ enrollment_service=system/$enrollment_label
 binary_action=
 ssh_access_group=com.apple.access_ssh
 
-# Reading as the invoking user prevents an input path from causing root to
+# Running as the invoking user prevents an input path from causing root to
 # copy bytes that this user could not have supplied directly.
-read_source() {
+as_invoking_user() {
     if [ "$EUID" -eq 0 ] && [ -n "${SUDO_UID-}" ] && [ "$SUDO_UID" -ne 0 ]; then
-        /usr/bin/sudo -n -u "#$SUDO_UID" -- /bin/cat "$1"
+        /usr/bin/sudo -n -u "#$SUDO_UID" -- "$@"
     else
-        cat "$1"
+        "$@"
+    fi
+}
+
+read_source() {
+    as_invoking_user /bin/cat "$1"
+}
+
+claude_source() {
+    printf '%s' "$claude_token_reader" |
+        as_invoking_user /usr/bin/perl - "$1" "$claude_token_source" "${2-}"
+}
+
+claude_token_status() {
+    claude_token_metadata=
+    if exists "$installed_claude_token"; then
+        root_path "$installed_claude_token" file
+        [ -n "$uid" ] && [ -n "$group_record" ] && [ -s "$installed_claude_token" ] &&
+            [ "$(stat -f '%u %g %Lp' "$installed_claude_token")" = "0 $uid 640" ] ||
+            fail "unexpected Claude token ownership or permissions at $installed_claude_token"
+        claude_token_metadata=$(stat -f '%d %i %m %c' "$installed_claude_token") ||
+            fail 'cannot inspect the installed Claude token metadata'
     fi
 }
 
@@ -126,6 +156,11 @@ check_inputs() {
     [ -x "$nono" ] || fail "nono is not executable at $nono"
     [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
     [ -n "$profile" ] || fail 'missing embedded lifecycle policy'
+    [ -n "$claude_launcher" ] && [ -n "$claude_profile" ] && [ -n "$claude_token_reader" ] ||
+        fail 'missing embedded Claude broker inputs'
+    if [ -n "$claude_token_source" ]; then
+        claude_source_metadata=$(claude_source inspect) || fail 'cannot inspect Claude token source'
+    fi
 
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
@@ -240,6 +275,7 @@ verify_managed_directory_permissions() {
     directory_status "$data_dir"
     require_directory_permissions "$home" 0 755
     require_directory_permissions "$state" "$uid" 700
+    require_directory_permissions "$claude_supervisor" "$uid" 700
     require_directory_permissions "$enrollment_dir" "$uid" 700
 }
 
@@ -288,6 +324,12 @@ exec "$install_dir/nono" wrap --silent --no-diagnostics --profile "$install_dir/
         exec -- "\$@"
     ' voff-standard "\$workspace" "\$@"
 LAUNCHER
+}
+
+render_claude_launcher() {
+    printf '#!/bin/bash -p\ninstall_dir=%q\nhome=%q\nstate=%q\nsupervisor=%q\n' \
+        "$install_dir" "$home" "$state" "$claude_supervisor"
+    printf '%s' "$claude_launcher"
 }
 
 render_enrollment_plist() {
@@ -687,7 +729,8 @@ controller_status() {
                 "$installed_binary" __check-job-logs >/dev/null 2>&1 &&
                 "$installed_binary" __check-snapshot-stage >/dev/null 2>&1 &&
                 "$installed_binary" __check-standard-exec >/dev/null 2>&1 &&
-                "$installed_binary" __check-event-watch >/dev/null 2>&1; then
+                "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
+                "$installed_binary" __check-claude-broker >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -747,6 +790,8 @@ preflight() {
     managed_directory_status "$home" 0 755
     home_metadata=$observed_metadata home_repair=$directory_repair
     state_status
+    managed_directory_status "$claude_supervisor" "$uid" 700
+    claude_supervisor_metadata=$observed_metadata claude_supervisor_repair=$directory_repair
     enrollment_status
     if legacy_installation; then fail_legacy_installation; fi
     access_status
@@ -757,6 +802,9 @@ preflight() {
     file_status "$worker_config" 644 "$(render_config "$worker" | digest)"
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
     file_status "$install_dir/launch-standard" 755 "$(render_standard_launcher | digest)"
+    file_status "$install_dir/launch-claude" 755 "$(render_claude_launcher | digest)"
+    file_status "$install_dir/claude-profile.json" 644 "$(printf '%s' "$claude_profile" | digest)"
+    claude_token_status
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
@@ -787,10 +835,12 @@ check_inputs
 preflight
 planned_home_metadata=$home_metadata
 planned_state_metadata=$state_metadata
+planned_claude_supervisor_metadata=$claude_supervisor_metadata
 planned_enrollment_metadata=$enrollment_metadata
 planned_identity="$uid $user_guid $group_guid"
 planned_recipe_action=$recipe_action
 planned_recipe_hash=$installed_recipe_hash
+planned_claude_token_metadata=$claude_token_metadata
 planned_group=$(remote_login_group) || exit 1
 planned_membership=unrestricted
 if [ -n "$planned_group" ]; then
@@ -811,6 +861,8 @@ Worker provisioning plan
   Existing and new authorized submitters can run standard commands inside nono
   Standard jobs have a private workspace and blocked network access
   LLM mode requires a separate grant from this worker administrator and a configured broker
+  Claude broker launcher and policy at $install_dir
+  Account-private Claude broker state at $claude_supervisor
   Binary SHA-256 $binary_hash
   nono SHA-256 $nono_hash from $nono
   Bundled nono policy SHA-256 $profile_hash
@@ -820,11 +872,25 @@ Worker provisioning plan
   Private enrollment inbox $enrollment_dir for $account
   Enrollment listener on TCP port 41773 as $account via $enrollment_plist
 PLAN
+if [ -n "$claude_token_source" ]; then
+    if [ -n "$planned_claude_token_metadata" ]; then
+        printf '  Rotate the dedicated Claude token at %s\n' "$installed_claude_token"
+    else
+        printf '  Import a dedicated Claude token at %s\n' "$installed_claude_token"
+    fi
+elif [ -n "$planned_claude_token_metadata" ]; then
+    printf '  Keep the dedicated Claude token at %s\n' "$installed_claude_token"
+else
+    printf '  Claude broker credentials are unconfigured\n'
+fi
 if [ "$home_repair" = yes ]; then
     print_directory_repair home "$home" "$home_metadata" root:wheel 0 755
 fi
 if [ "$state_repair" = yes ]; then
     print_directory_repair state "$state" "$state_metadata" "$account:$account" "$uid" 700
+fi
+if [ "$claude_supervisor_repair" = yes ]; then
+    print_directory_repair 'Claude broker state' "$claude_supervisor" "$claude_supervisor_metadata" "$account:$account" "$uid" 700
 fi
 if [ "$enrollment_repair" = yes ]; then
     print_directory_repair enrollment "$enrollment_dir" "$enrollment_metadata" "$account:$account" "$uid" 700
@@ -836,7 +902,7 @@ fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s for resumable job events\n' "$installed_binary"
+    printf '  Replace the installed controller at %s for resumable job events and Claude broker support\n' "$installed_binary"
 fi
 if [ "$enrollment_loaded" = no ]; then
     printf '  Start the enrollment listener at %s\n' "$enrollment_service"
@@ -898,13 +964,20 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 preflight
 check_recipe_plan
+[ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
+    fail 'the installed Claude token changed after preview. Review a new plan'
 [ "$home_metadata" = "$planned_home_metadata" ] &&
     [ "$state_metadata" = "$planned_state_metadata" ] &&
+    [ "$claude_supervisor_metadata" = "$planned_claude_supervisor_metadata" ] &&
     [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
     [ "$uid $user_guid $group_guid" = "$planned_identity" ] ||
     fail 'managed worker directory metadata changed after preview. Review a new plan'
 check_remote_login_plan
 stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
+if [ -n "$claude_token_source" ]; then
+    claude_source read "$claude_source_metadata" >"$stage/claude-token" ||
+        fail 'cannot stage the Claude token'
+fi
 
 publish() {
     local path=$1 mode=$2 staged=$3
@@ -934,6 +1007,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support standard command execution'
     "$stage/vog-offload" __check-event-watch >/dev/null 2>&1 ||
         fail 'the supplied controller does not support resumable job events'
+    "$stage/vog-offload" __check-claude-broker >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support the Claude broker'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
@@ -941,6 +1016,8 @@ printf '%s' "$recipe" >"$stage/lifecycle-nono"
 render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
 render_standard_launcher >"$stage/launch-standard"
+render_claude_launcher >"$stage/launch-claude"
+printf '%s' "$claude_profile" >"$stage/claude-profile.json"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
 : >"$stage/authorized_keys"
@@ -952,6 +1029,10 @@ if [ "$home_repair" = yes ]; then
 fi
 if [ "$state_repair" = yes ]; then
     repair_directory "$state" "$planned_state_metadata" "$uid" 700
+    changed=1
+fi
+if [ "$claude_supervisor_repair" = yes ]; then
+    repair_directory "$claude_supervisor" "$planned_claude_supervisor_metadata" "$uid" 700
     changed=1
 fi
 if [ "$enrollment_repair" = yes ]; then
@@ -1053,6 +1134,16 @@ if [ "$(stat -f %u "$state")" = 0 ]; then
 fi
 state_status
 
+if ! exists "$claude_supervisor"; then
+    mkdir -m 700 "$claude_supervisor"
+    changed=1
+fi
+managed_directory_status "$claude_supervisor" "$uid" 700
+if [ "$(stat -f %u "$claude_supervisor")" = 0 ]; then
+    chown "$uid:$uid" "$claude_supervisor"
+    changed=1
+fi
+
 if ! exists "$enrollment_dir"; then
     mkdir -m 700 "$enrollment_dir"
     changed=1
@@ -1093,6 +1184,8 @@ fi
 publish "$install_dir/worker.json" 644 "$stage/worker.json"
 publish "$install_dir/launch-lifecycle" 755 "$stage/launch-lifecycle"
 publish "$install_dir/launch-standard" 755 "$stage/launch-standard"
+publish "$install_dir/launch-claude" 755 "$stage/launch-claude"
+publish "$install_dir/claude-profile.json" 644 "$stage/claude-profile.json"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
@@ -1136,6 +1229,17 @@ if [ "$planned_membership" = missing ] && [ "$current_membership" = missing ]; t
     changed=1
 fi
 verify_managed_directory_permissions
+
+if [ -n "$claude_token_source" ]; then
+    claude_token_status
+    [ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
+        fail 'the installed Claude token changed after preview. Review a new plan'
+    chown "0:$uid" "$stage/claude-token"
+    chmod 640 "$stage/claude-token"
+    mv -f "$stage/claude-token" "$installed_claude_token" || fail 'cannot publish the Claude token'
+    claude_token_status
+    changed=1
+fi
 
 if [ "$changed" -eq 0 ]; then
     printf '%s\n' 'Worker already provisioned. No changes applied.'

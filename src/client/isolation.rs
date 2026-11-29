@@ -212,7 +212,7 @@ impl Receipt {
                 "./probe.sh".into(),
                 self.jobs[1 - index].id.clone(),
             ];
-            let request = execution::exec_request(&job.id, "standard", &[OUTPUT], &argv)?;
+            let request = execution::exec_request(&job.id, "standard", None, &[OUTPUT], &argv)?;
             self.jobs[index].dispatch = Some(
                 execution::execute_on(&self.route, &submitter, &request, command)
                     .map_err(|error| upgrade_hint(error, false))?,

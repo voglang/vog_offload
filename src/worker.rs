@@ -1,6 +1,5 @@
 use crate::access;
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -11,10 +10,10 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod events;
+mod execution;
 mod logs;
 mod outputs;
 mod snapshot;
-mod standard;
 mod status;
 pub(crate) use status::local_status;
 
@@ -582,21 +581,25 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         return Err("invalid job id".into());
     }
     let config = Config::load(config_path)?;
-    let _lease = inherited_lease(&config, id)?;
+    let lease = inherited_lease(&config, id)?;
+    execute_accepted(&config, id, lease)
+}
+
+fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), String> {
     let control = config.control(id);
     let workspace = config.workspace(id);
     private_dir(&workspace, false)?;
     let mut receipt;
     let mut command;
     {
-        let registry = registry(&config)?;
+        let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
-        receipt = read_receipt(&config, id)?;
+        receipt = read_receipt(config, id)?;
         if receipt["state"] != "running" || receipt["claimed"] == true {
             return Err("execution already claimed or unavailable".into());
         }
         command = if receipt["kind"] == "snapshot" {
-            match standard::command(&config, id, &receipt) {
+            match execution::command(config, id, &receipt) {
                 Ok(command) => command,
                 Err(why) => return registry.uncertain(id, &mut receipt, &why),
             }
@@ -629,7 +632,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let mut launcher = match launched {
         Ok(child) => child,
         Err(_) => {
-            let registry = registry(&config)?;
+            let registry = registry(config)?;
             return registry.uncertain(
                 id,
                 &mut receipt,
@@ -650,7 +653,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let stdout = std::thread::spawn(move || stdout_log.run(stdout));
     let stderr = std::thread::spawn(move || stderr_log.run(stderr));
     {
-        let registry = registry(&config)?;
+        let registry = registry(config)?;
         receipt["started_ms"] = json!(started);
         receipt["invocations"] = json!(invocations.as_ref().ok());
         registry.publish(id, &receipt)?;
@@ -661,8 +664,8 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
         stdout.join().ok().and_then(Result::ok),
         stderr.join().ok().and_then(Result::ok),
     ];
-    let registry = registry(&config)?;
-    receipt = owned_receipt(&config, field(&receipt, "submitter")?, id)?;
+    let registry = registry(config)?;
+    receipt = owned_receipt(config, field(&receipt, "submitter")?, id)?;
     match native {
         Ok(status) => {
             receipt["state"] = json!("completed");
@@ -855,10 +858,13 @@ fn validate_version(request: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn submitter(config: &Config) -> Result<Cow<'_, str>, String> {
-    match config.configured_submitter.as_deref() {
-        Some(name) => Ok(Cow::Borrowed(name)),
-        None => access::authenticated_submitter().map(Cow::Owned),
+fn submitter(config: &Config) -> Result<access::Submitter, String> {
+    match &config.configured_submitter {
+        Some(name) => Ok(access::Submitter {
+            name: name.clone(),
+            llm: false,
+        }),
+        None => access::authenticated_submitter(),
     }
 }
 
@@ -866,11 +872,12 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     validate_version(request)?;
     let op = field(request, "op")?;
     let authenticated = submitter(config)?;
-    let submitter = authenticated.as_ref();
+    let submitter = &authenticated.name;
     if op == "check" {
-        return Ok(
-            json!({"worker": config.worker, "submitter": submitter, "account": config.account}),
-        );
+        return Ok(json!({
+            "worker": config.worker, "submitter": submitter, "account": config.account,
+            "providers": execution::providers(config, &authenticated),
+        }));
     }
     if op == "logs" {
         return logs::inspect(config, submitter, job_id(request)?);
@@ -882,7 +889,7 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
         return snapshot::discard(config, submitter, job_id(request)?);
     }
     if op == "exec-snapshot" {
-        return standard::launch(config, submitter, job_id(request)?, request);
+        return execution::launch(config, &authenticated, job_id(request)?, request);
     }
     if matches!(op, "collect-snapshot" | "read-output" | "clean-snapshot") {
         return outputs::request(config, submitter, job_id(request)?, request);
@@ -931,7 +938,7 @@ fn request(config_path: &Path, input: impl Read) -> Result<Value, String> {
             validate_version(&header)?;
             let config = Config::load(config_path)?;
             let submitter = submitter(&config)?;
-            return snapshot::stage(&config, &submitter, &header, input);
+            return snapshot::stage(&config, &submitter.name, &header, input);
         }
     }
     input
@@ -1059,6 +1066,147 @@ mod tests {
         wire.push(b'\n');
         wire.extend_from_slice(body);
         wire
+    }
+
+    #[test]
+    fn claude_dispatch_requires_the_authenticated_grant_and_pins_the_execution() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        assert_eq!(
+            request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap()["state"],
+            "staged"
+        );
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let auth = format!("publickey {key}\n");
+        let now = "20260101000000Z";
+        let basic =
+            access::fixture_submitter(&format!("restrict {key} fixture-user\n"), &auth, now)
+                .unwrap();
+        let granted =
+            access::fixture_submitter(&format!("restrict {key} fixture-user llm\n"), &auth, now)
+                .unwrap();
+        let execute = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "llm", "provider": "claude",
+            "argv": ["/bin/sh", "-c", "printf '[%s][%s]\\n' \"$1\" \"$2\" > output", "fixture", "with ;spaces", ""],
+            "outputs": ["output"],
+        });
+        assert!(execution::providers(&config, &granted).is_empty());
+        assert!(execution::launch(&config, &granted, ID, &execute)
+            .unwrap_err()
+            .contains("broker is not configured"));
+        let token = fixture.directory.join("claude-token");
+        fs::write(&token, "synthetic credential marker\n").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(execution::providers(&config, &basic).is_empty());
+        assert_eq!(execution::providers(&config, &granted), ["claude"]);
+        assert!(execution::launch(&config, &basic, ID, &execute)
+            .unwrap_err()
+            .contains("administrator must grant llm mode"));
+        assert!(execution::launch(&config, &granted, ID, &execute)
+            .unwrap_err()
+            .contains("launch-claude"));
+        for other in ["codex", "glm", "fable"] {
+            let mut unsupported = execute.clone();
+            unsupported["provider"] = json!(other);
+            assert_eq!(
+                execution::launch(&config, &granted, ID, &unsupported).unwrap_err(),
+                "unsupported llm provider"
+            );
+        }
+        let mut standard = execute.clone();
+        standard["mode"] = json!("standard");
+        assert_eq!(
+            execution::launch(&config, &granted, ID, &standard).unwrap_err(),
+            "standard execution does not accept a provider"
+        );
+        let mut implicit = execute.clone();
+        implicit.as_object_mut().unwrap().remove("provider");
+        assert_eq!(
+            execution::launch(&config, &granted, ID, &implicit).unwrap_err(),
+            "llm execution requires provider claude"
+        );
+        let launcher = fixture.directory.join("launch-claude");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --check ]; then
+    [ "$#" -eq 1 ]
+    exit
+fi
+[ "$PWD" = "$1" ]
+[ "$TMPDIR" = "$1" ]
+[ -z "${SSH_USER_AUTH-}" ]
+shift
+printf 'claude launched\n' >> .launches
+exec "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+        let profile = fixture.directory.join("claude-profile.json");
+        let policy = b"{\"fixture\":true}\n";
+        fs::write(&profile, policy).unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(execution::launch(&config, &granted, ID, &execute)
+            .unwrap_err()
+            .contains("token file is unsafe or unreadable"));
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(read_receipt(&config, ID).unwrap()["state"], "staged");
+        assert!(!config.workspace(ID).join(".launches").exists());
+
+        let accepted = execution::launch(&config, &granted, ID, &execute).unwrap();
+        assert_eq!(accepted["state"], "running");
+        assert_eq!(accepted["provider"], "claude");
+        assert_eq!(accepted["argv"], execute["argv"]);
+        assert_eq!(accepted["outputs"], execute["outputs"]);
+        assert_eq!(accepted["policy_sha256"], crate::digest(policy).unwrap());
+
+        fs::write(&profile, b"{\"different\":true}\n").unwrap();
+        let stored = read_receipt(&config, ID).unwrap();
+        assert_eq!(
+            execution::command(&config, ID, &stored).unwrap_err(),
+            "configured claude launcher or policy changed after dispatch"
+        );
+        fs::write(&profile, policy).unwrap();
+
+        // This unit test executable cannot serve the detached binary's CLI.
+        // Take the persisted lease when it exits and drive the same controller.
+        let lease = controlled_file(&config.control(ID).join("lease.lock"), false).unwrap();
+        lock(&lease, false).unwrap();
+        execute_accepted(&config, ID, lease).unwrap();
+        let completed = result(&read_receipt(&config, ID).unwrap());
+        assert_eq!(completed["exit_code"], 0);
+        assert_eq!(completed["invocations"], 1);
+        assert_eq!(
+            fs::read_to_string(config.workspace(ID).join("output")).unwrap(),
+            "[with ;spaces][]\n"
+        );
+
+        fs::remove_file(token).unwrap();
+        assert_eq!(
+            execution::launch(&config, &basic, ID, &execute).unwrap(),
+            completed
+        );
+        for (field, value) in [
+            ("mode", json!("standard")),
+            ("provider", json!("codex")),
+            ("argv", json!(["/bin/true"])),
+            ("outputs", json!([])),
+        ] {
+            let mut changed = execute.clone();
+            changed[field] = value;
+            assert!(execution::launch(&config, &granted, ID, &changed)
+                .unwrap_err()
+                .starts_with("conflict:"));
+        }
+        assert_eq!(
+            fs::read_to_string(config.workspace(ID).join(".launches")).unwrap(),
+            "claude launched\n"
+        );
     }
 
     fn watch(config: &Config, after: Option<&Value>) -> Value {

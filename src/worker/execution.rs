@@ -1,0 +1,330 @@
+use super::{
+    accept_launch, effective_uid, err, field, owned_receipt, registry, result, snapshot,
+    stage_lock, Config,
+};
+use crate::{access::Submitter, snapshot::validate_paths};
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CONFIG_FILE_LIMIT: u64 = 1024 * 1024;
+const CLAUDE_TOKEN: &str = "claude-token";
+const CLAUDE: &str = "claude";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Standard,
+    Claude,
+}
+
+impl Route {
+    fn parse(value: &Value) -> Result<Self, String> {
+        match field(value, "mode")? {
+            "standard" if value.get("provider").is_none() => Ok(Self::Standard),
+            "standard" => Err("standard execution does not accept a provider".into()),
+            "llm" => match value.get("provider").and_then(Value::as_str) {
+                Some(CLAUDE) => Ok(Self::Claude),
+                Some(_) => Err("unsupported llm provider".into()),
+                None => Err("llm execution requires provider claude".into()),
+            },
+            _ => Err("unsupported snapshot execution mode".into()),
+        }
+    }
+
+    fn files(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Standard => ("launch-standard", "lifecycle-profile.json", "standard"),
+            Self::Claude => ("launch-claude", "claude-profile.json", CLAUDE),
+        }
+    }
+}
+
+struct Spec {
+    argv: Vec<String>,
+    outputs: Vec<String>,
+}
+
+impl Spec {
+    fn parse(value: &Value) -> Result<Self, String> {
+        fn strings(value: &Value, key: &str) -> Result<Vec<String>, String> {
+            value[key]
+                .as_array()
+                .ok_or_else(|| format!("{key} must be an array of strings"))?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("{key} must be an array of strings"))
+                })
+                .collect()
+        }
+        let argv = strings(value, "argv")?;
+        if argv.first().is_none_or(|program| program.trim().is_empty())
+            || argv.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err("argv requires a nonempty program and NUL-free arguments".into());
+        }
+        let outputs = strings(value, "outputs")?;
+        validate_paths(&outputs)?;
+        Ok(Self { argv, outputs })
+    }
+}
+
+fn managed_directory(config: &Config) -> Result<&Path, String> {
+    config
+        .launcher
+        .parent()
+        .ok_or_else(|| "missing managed worker directory".into())
+}
+
+pub(super) fn providers(config: &Config, submitter: &Submitter) -> Vec<&'static str> {
+    if !submitter.llm {
+        return Vec::new();
+    }
+    // A provisioned token marks the expected route. Broken metadata, a
+    // missing launcher and a failed login remain actionable dispatch errors.
+    let configured = managed_directory(config).is_ok_and(|directory| {
+        match fs::symlink_metadata(directory.join(CLAUDE_TOKEN)) {
+            Ok(_) => true,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
+    });
+    if configured {
+        vec![CLAUDE]
+    } else {
+        Vec::new()
+    }
+}
+
+struct Policy {
+    launcher: PathBuf,
+    launcher_sha256: String,
+    policy_sha256: String,
+}
+
+impl Policy {
+    fn load(config: &Config, route: Route) -> Result<Self, String> {
+        let directory = managed_directory(config)?;
+        let fixture = config.configured_submitter.is_some();
+        let owner = if fixture { effective_uid() } else { 0 };
+        let (launcher_name, profile_name, label) = route.files();
+        protected_directory(directory, owner, fixture)?;
+        if route == Route::Claude {
+            let token = directory.join(CLAUDE_TOKEN);
+            credential(&token, owner, worker_group(config)?, fixture)?;
+        }
+        let launcher = directory.join(launcher_name);
+        let launcher_sha256 = checksum(protected_file(&launcher, owner, fixture, true, label)?)?;
+        let profile = directory.join(profile_name);
+        let policy_sha256 = checksum(protected_file(&profile, owner, fixture, false, label)?)?;
+        protected_file(&directory.join("nono"), owner, fixture, true, label)?;
+        Ok(Self {
+            launcher,
+            launcher_sha256,
+            policy_sha256,
+        })
+    }
+
+    fn preflight(&self, route: Route) -> Result<(), String> {
+        if route == Route::Claude
+            && !Command::new(&self.launcher)
+                .arg("--check")
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        {
+            return Err("managed Claude launcher check failed; ask the worker administrator to check its CLI and policy".into());
+        }
+        Ok(())
+    }
+}
+
+fn protected_directory(directory: &Path, owner: u32, fixture: bool) -> Result<(), String> {
+    if fixture {
+        directory_metadata(directory, owner)?;
+    } else {
+        for directory in directory.ancestors() {
+            directory_metadata(directory, owner)?;
+            crate::access::no_acl(directory)?;
+        }
+    }
+    Ok(())
+}
+
+fn directory_metadata(path: &Path, owner: u32) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(err)?;
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        return Err("unsafe directory containing the managed worker execution policy".into());
+    }
+    Ok(())
+}
+
+fn nofollow_open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn protected_file(
+    path: &Path,
+    owner: u32,
+    fixture: bool,
+    executable: bool,
+    label: &str,
+) -> Result<File, String> {
+    let file = nofollow_open(path).map_err(|error| {
+        format!(
+            "cannot open managed {label} file {}: {error}",
+            path.display()
+        )
+    })?;
+    let metadata = file.metadata().map_err(err)?;
+    if !metadata.is_file()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o7022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() == 0
+        || (executable && metadata.mode() & 0o111 == 0)
+    {
+        return Err(format!("unsafe managed {label} file {}", path.display()));
+    }
+    if !fixture {
+        crate::access::no_acl(path)?;
+    }
+    Ok(file)
+}
+
+fn worker_group(config: &Config) -> Result<u32, String> {
+    #[cfg(test)]
+    if config.configured_submitter.is_some() {
+        return Ok(unsafe { libc::getegid() });
+    }
+    if config.configured_submitter.is_some() || config.account != "voffworker" {
+        return Err("the Claude broker requires the installed voffworker account".into());
+    }
+    crate::worker_account_ids()?
+        .filter(|(uid, _)| *uid == effective_uid())
+        .map(|(_, gid)| gid)
+        .ok_or_else(|| "the Claude broker requires the installed voffworker account".into())
+}
+
+fn credential(path: &Path, owner: u32, group: u32, fixture: bool) -> Result<(), String> {
+    // The controller establishes safety and readability without reading
+    // credential bytes. The managed launcher owns the broker configuration.
+    let file = nofollow_open(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            "the Claude credential broker is not configured on this worker".to_owned()
+        } else {
+            "the installed Claude token file is unsafe or unreadable".to_owned()
+        }
+    })?;
+    let metadata = file.metadata().map_err(err)?;
+    if !metadata.is_file()
+        || metadata.uid() != owner
+        || metadata.gid() != group
+        || metadata.mode() & 0o7777 != 0o640
+        || metadata.nlink() != 1
+        || metadata.len() == 0
+    {
+        return Err("the installed Claude token file is unsafe or unreadable".into());
+    }
+    if !fixture {
+        crate::access::no_acl(path)?;
+    }
+    Ok(())
+}
+
+fn checksum(file: File) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    file.take(CONFIG_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > CONFIG_FILE_LIMIT {
+        return Err("managed execution policy or launcher exceeds its size limit".into());
+    }
+    crate::digest(&bytes)
+}
+
+pub(super) fn launch(
+    config: &Config,
+    submitter: &Submitter,
+    id: &str,
+    request: &Value,
+) -> Result<Value, String> {
+    let fields = ["v", "op", "id", "mode", "provider", "argv", "outputs"];
+    if request
+        .as_object()
+        .is_none_or(|request| request.keys().any(|key| !fields.contains(&key.as_str())))
+    {
+        return Err("snapshot execution request contains an unsupported field".into());
+    }
+    if owned_receipt(config, &submitter.name, id)?["kind"] != "snapshot" {
+        return Err("dispatch requires an owned snapshot job".into());
+    }
+    let _workspace = stage_lock(&config.control(id), false)?;
+    let registry = registry(config)?;
+    let mut receipt = registry.observe(&submitter.name, id)?;
+    let mode = field(request, "mode")?;
+    if !receipt["mode"].is_null() {
+        if receipt["mode"] != mode
+            || receipt.get("provider") != request.get("provider")
+            || receipt["argv"] != request["argv"]
+            || receipt["outputs"] != request["outputs"]
+        {
+            return Err(
+                "conflict: snapshot execution mode, provider, arguments, or outputs changed".into(),
+            );
+        }
+        return Ok(result(&receipt));
+    }
+    if receipt["state"] != "staged" {
+        return Err("snapshot must be staged before execution".into());
+    }
+    if mode == "llm" && !submitter.llm {
+        return Err("the worker administrator must grant llm mode to this submitter".into());
+    }
+    let route = Route::parse(request)?;
+    let spec = Spec::parse(request)?;
+    snapshot::verify_workspace(config, &submitter.name, id, None)?;
+    let policy = Policy::load(config, route)?;
+    policy.preflight(route)?;
+    receipt["mode"] = json!(mode);
+    if route == Route::Claude {
+        receipt["provider"] = json!(CLAUDE);
+    }
+    receipt["argv"] = json!(spec.argv);
+    receipt["outputs"] = json!(spec.outputs);
+    receipt["policy_sha256"] = json!(policy.policy_sha256);
+    receipt["launcher"] = json!(policy.launcher);
+    receipt["launcher_sha256"] = json!(policy.launcher_sha256);
+    accept_launch(&registry, id, receipt)
+}
+
+pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Command, String> {
+    let route = Route::parse(receipt)?;
+    let spec = Spec::parse(receipt)?;
+    let submitter = field(receipt, "submitter")?;
+    snapshot::verify_workspace(config, submitter, id, None)?;
+    let policy = Policy::load(config, route)?;
+    if receipt["policy_sha256"] != policy.policy_sha256
+        || receipt["launcher_sha256"] != policy.launcher_sha256
+        || receipt["launcher"] != json!(policy.launcher)
+    {
+        let (_, _, label) = route.files();
+        return Err(format!(
+            "configured {label} launcher or policy changed after dispatch"
+        ));
+    }
+    policy.preflight(route)?;
+    let mut command = Command::new(policy.launcher);
+    command.arg(config.workspace(id)).args(spec.argv);
+    Ok(command)
+}

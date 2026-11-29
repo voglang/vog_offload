@@ -1,0 +1,75 @@
+{
+  "meta": {
+    "name": "vog-offload-claude",
+    "description": "Job workspace and brokered Claude messages on macOS"
+  },
+  "groups": {
+    "include": ["deny_keychains_macos"],
+    "exclude": [
+      "system_read_macos",
+      "system_read_linux_core",
+      "system_write_macos",
+      "system_write_linux",
+      "user_tools",
+      "homebrew_macos",
+      "homebrew_linux"
+    ]
+  },
+  "filesystem": {
+    "read": [
+      "/bin",
+      "/sbin",
+      "/usr/bin",
+      "/usr/sbin",
+      "/usr/lib",
+      "/usr/libexec",
+      "/usr/share",
+      "/System/Library",
+      "/System/Cryptexes",
+      "/private/var/db/dyld",
+      "/opt/homebrew/bin",
+      "/opt/homebrew/Caskroom/claude-code",
+      "/opt/homebrew/Caskroom/claude-code@latest",
+      "/opt/homebrew/Cellar",
+      "/opt/homebrew/lib",
+      "/opt/homebrew/opt",
+      "/usr/local/bin",
+      "/usr/local/Caskroom/claude-code",
+      "/usr/local/Caskroom/claude-code@latest",
+      "/usr/local/Cellar",
+      "/usr/local/lib",
+      "/usr/local/opt"
+    ],
+    "allow_file": ["/dev/null"],
+    "read_file": ["/dev/urandom"],
+    "deny": [
+      "/Library/VogOffload",
+      "/Library/VogOffload/claude-token",
+      "/private/var/db/vog-offload/home",
+      "/private/var/db/vog-offload/state/control",
+      "/private/var/db/vog-offload/claude-supervisor",
+      "/Users"
+    ]
+  },
+  "security": {"capability_elevation": false},
+  "workdir": {"access": "none"},
+  "network": {
+    "allow_domain": [{
+      "domain": "api.anthropic.com",
+      "endpoints": [{"method": "POST", "path": "/v1/messages"}]
+    }],
+    "deny_domain": ["api.anthropic.com:80"],
+    "credentials": ["voff_claude"],
+    "custom_credentials": {
+      "voff_claude": {
+        "upstream": "https://api.anthropic.com",
+        "credential_key": "file:///Library/VogOffload/claude-token",
+        "env_var": "CLAUDE_CODE_OAUTH_TOKEN",
+        "phantom_format": "sk-ant-oat01-{}",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+        "endpoint_rules": [{"method": "POST", "path": "/v1/messages"}]
+      }
+    }
+  }
+}

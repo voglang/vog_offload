@@ -8,6 +8,9 @@ const UNINSTALL_SCRIPT: &str = concat!(
 );
 const LIFECYCLE_RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const LIFECYCLE_PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
+const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
+const CLAUDE_PROFILE: &str = include_str!("../scripts/claude-profile.json");
+const CLAUDE_TOKEN_READER: &str = include_str!("../scripts/read-claude-token.pl");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
 
 fn shell(script: &str, command_name: &str) -> Command {
@@ -39,6 +42,9 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
         .arg(executable)
         .arg(LIFECYCLE_RECIPE)
         .arg(LIFECYCLE_PROFILE)
+        .arg(CLAUDE_LAUNCHER)
+        .arg(CLAUDE_PROFILE)
+        .arg(CLAUDE_TOKEN_READER)
         .args(args)
         .exec();
     Err(format!("start worker provisioning: {error}"))

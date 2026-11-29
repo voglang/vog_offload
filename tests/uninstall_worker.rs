@@ -186,9 +186,10 @@ impl Worker {
 case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
-            "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|\
+            "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|"$FIXTURE/db/data/claude-supervisor"|\
             "$FIXTURE/db/vog-offload-archive/"*/data/state|"$FIXTURE/db/vog-offload-archive/"*/data/state/*|\
             "$FIXTURE/library/install/enrollment"|"$FIXTURE/db/vog-offload-archive/"*/install/enrollment) ids='601 601' ;;
+            "$FIXTURE/library/install/claude-token") ids='0 601' ;;
             *) ids='0 0' ;;
         esac
         case "$3" in
@@ -811,6 +812,56 @@ fn previews_declines_and_archives_current_and_legacy_workers() {
         assert_eq!(fs::read(archive).unwrap(), digest_input);
         assert_retired(&worker);
     }
+}
+
+#[test]
+fn claude_token_and_supervisor_state_are_deleted_when_jobs_are_archived() {
+    let worker = Worker::new("voffworker", None);
+    let token = "sk-ant-oat01-INERT_retirement_fixture\n";
+    let supervisor = worker.root.join("db/data/claude-supervisor");
+    DirBuilder::new().mode(0o700).create(&supervisor).unwrap();
+    worker.file(supervisor.join("state"), b"private broker state", 0o600);
+    worker.file("library/install/claude-token", token, 0o640);
+    worker.file(
+        "library/install/launch-claude",
+        b"#!/bin/sh\nexit 0\n",
+        0o755,
+    );
+    worker.file("library/install/claude-profile.json", b"{}\n", 0o644);
+
+    let preview = worker.run(&["--preview"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Permanently delete the dedicated Claude token"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Delete private Claude supervisor state"),
+        "{plan}"
+    );
+    assert!(!plan.contains(token.trim()), "{plan}");
+    assert!(worker.root.join("library/install/claude-token").exists());
+
+    let destination = worker.archive_dir();
+    let applied = worker.run(
+        &["--archive-dir", destination.to_str().unwrap()],
+        b"yes\n",
+        None,
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(!String::from_utf8_lossy(&applied.stdout).contains(token.trim()));
+    assert!(!String::from_utf8_lossy(&applied.stderr).contains(token.trim()));
+    assert!(!worker.root.join("library/install/claude-token").exists());
+    assert!(!supervisor.exists());
+    let archive = assert_default_archive(&worker);
+    let listing = Command::new("/usr/bin/tar")
+        .arg("-tzf")
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(listing.status.success(), "{listing:?}");
+    assert!(!String::from_utf8_lossy(&listing.stdout).contains("claude"));
 }
 
 #[test]

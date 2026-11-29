@@ -123,6 +123,7 @@ exec "$@"
     let profile = "{\"network\":{\"block\":true}}\n";
     fixture.write("lifecycle-profile.json", profile, 0o600);
     fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
+    fixture.write("claude-token", "synthetic marker\n", 0o640);
     let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
     let account = String::from_utf8(account.stdout).unwrap();
     let mut policy = json!({
@@ -130,6 +131,10 @@ exec "$@"
         "submitter":"test-owner", "account":account.trim(), "launcher":lifecycle_launcher,
     });
     let config = fixture.write("worker.json", &policy.to_string(), 0o600);
+    assert_eq!(
+        rpc(&config, json!({"v":1,"op":"check"}))["providers"],
+        json!([])
+    );
     policy["submitter"] = json!("foreign-owner");
     let other = fixture.write("foreign.json", &policy.to_string(), 0o600);
     let script = br#"#!/bin/sh
@@ -162,6 +167,7 @@ printf 'verified stderr\n' >&2
     );
     let mut llm = execute.clone();
     llm["mode"] = json!("llm");
+    llm["provider"] = json!("claude");
     let denied = endpoint(&config, &llm, false).unwrap();
     assert!(denied["error"]
         .as_str()
@@ -197,6 +203,7 @@ printf 'verified stderr\n' >&2
     assert_eq!(replay["outputs"], outputs);
     let complete = wait_exit(&config, FIRST);
     assert_eq!(complete["mode"], "standard");
+    assert!(complete.get("provider").is_none());
     assert_eq!(
         complete["policy_sha256"],
         format!("{:x}", Sha256::digest(profile))
@@ -534,12 +541,13 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
         &["smoke", "lifecycle", "--help"],
         &["smoke", "isolation", "--help"],
         &["smoke", "watch", "--help"],
+        &["smoke", "claude", "--help"],
     ] {
         let result = Command::new(binary()).args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let help = String::from_utf8_lossy(&result.stdout);
         for phrase in [
-            "Usage: voff smoke [lifecycle|isolation|watch]",
+            "Usage: voff smoke [lifecycle|isolation|watch|claude]",
             "full suite",
             "--host NAME",
             "--config CLIENT.json",
@@ -557,11 +565,11 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown smoke group providers"), "{error}");
     assert!(
-        error.contains("Usage: voff smoke [lifecycle|isolation|watch]"),
+        error.contains("Usage: voff smoke [lifecycle|isolation|watch|claude]"),
         "{error}"
     );
 
-    for group in ["isolation", "watch"] {
+    for group in ["isolation", "watch", "claude"] {
         let result = Command::new(binary())
             .args(["smoke", group, "--resume", "/unused-receipt"])
             .output()

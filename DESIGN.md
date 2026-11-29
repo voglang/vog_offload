@@ -162,8 +162,20 @@ execution. The job receipt should record the mode and effective policy
 revision so replays can identify what ran.
 
 Standard commands run through an administrator-installed nono launcher
-with network access blocked. A worker without a credential broker rejects
-LLM dispatch even when its administrator has granted the mode.
+with network access blocked. LLM dispatch selects one named provider.
+The first route adapts Surplex’s Claude subscription proxy. Each accepted
+Claude job gets its own nono session and a substitute OAuth credential.
+The supervisor injects the worker token only for the configured upstream
+`POST /v1/messages` request. Provisioning and grant administration stay
+on the worker. The provider selection belongs to the immutable dispatch
+request and is recorded with the effective policy digest. A worker without
+a configured credential broker rejects new LLM dispatches.
+
+The credential route fixes its upstream to HTTPS on port 443. Network
+filtering in nono 0.82.0 also admits the Anthropic hostname to its forward
+proxy. Its policy inspector allows that host on port 8443, for example.
+The endpoint check and the credential injection rule both restrict the
+authorized model request to `POST /v1/messages`.
 
 ### Future experiment-specific controls
 
@@ -428,14 +440,15 @@ voff smoke --host FGX
 voff smoke lifecycle --host FGX
 voff smoke isolation --host FGX
 voff smoke watch --host FGX
+voff smoke claude --host FGX
 ```
 
-The current suite includes lifecycle, workspace isolation and watch catch-up.
+The current suite includes lifecycle, workspace isolation, watch catch-up
+and the Claude check for configured, granted callers.
 Isolation checks a job’s own workspace and a known sibling input through
 the deployed launcher. The watch check recovers a terminal event from a saved
 cursor and verifies its identity on replay. Owner-home and control-directory checks are additional
-deployment acceptance criteria. Planned selections include configured providers
-as a group and individual provider routes.
+deployment acceptance criteria. Codex, GLM through Pi, and a provider group selection are planned.
 
 Include checks for transport and worker identity, a small real build,
 dispatch and reconnect with verified collection and cleanup, concurrent

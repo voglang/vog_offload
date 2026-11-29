@@ -6,9 +6,10 @@ Surplex is the working proof of concept. This repository starts with the
 requirements learned from using it for builds, reviews and blind evals.
 
 Authorized submitters can stage snapshots, execute standard commands and
-collect verified outputs. Provisioning supports submitters on macOS and
-Linux and workers on macOS. The [design and acceptance criteria](DESIGN.md)
-describe the planned model broker and provider smokes.
+collect verified outputs. Workers can also offer a brokered Claude route
+to submitters with an explicit LLM grant. Provisioning supports submitters
+on macOS and Linux and workers on macOS. The [design and acceptance criteria](DESIGN.md)
+describe the execution modes and provider qualification.
 
 ## Build and test
 
@@ -48,6 +49,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
 | Submitter | `voff smoke watch` | Verify that a saved cursor recovers a failed job on reconnect. |
+| Submitter | `voff smoke claude` | Send a small Claude request through the worker broker and verify its response. |
 | Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
 With one paired worker, `voff status` and `voff smoke` find its
@@ -103,11 +105,49 @@ local results, use the **output** manifest digest from collection with
 `voff clean "$JOB_ID" --host FGX --digest "$OUTPUT_SHA256"`. The job
 receipt remains available.
 
-LLM access requires a separate worker-admin decision for each submitter.
-Grant it with `sudo voff worker authorize submitter --name NAME --mode llm`
-and withdraw it with `sudo voff worker revoke submitter --name NAME --mode llm`.
-Model jobs also require a credential broker. This release implements
-the grant and rejects LLM dispatch while broker execution is unavailable.
+## Enable Claude on a worker
+
+On the worker, install the Claude Code CLI and obtain a dedicated OAuth
+setup token with `claude setup-token` under the intended subscription.
+The import file contains the token itself on one line. Use a
+single-link regular file owned by the invoking user, mode 0600 or 0400,
+with no ACL. Keep it outside the checkout and job workspaces in a
+directory you control. Pass the absolute file path to provisioning,
+then grant LLM mode to the paired submitter that will run model jobs.
+
+```sh
+sudo voff worker provision --claude-token-file /absolute/path/to/private-token
+sudo voff worker authorize submitter --name SUBMITTER_NAME --mode llm
+```
+
+Provisioning installs the broker credential under `/Library/VogOffload`.
+To rotate it, rerun provisioning with the replacement file. A plain
+provisioning run retains the installed credential. To withdraw one
+submitter’s model access, run
+`sudo voff worker revoke submitter --name SUBMITTER_NAME --mode llm`.
+
+From the submitter, qualify the route with a small live model request:
+
+```sh
+voff smoke claude --host FGX
+```
+
+The smoke expects `PONG` and records the model reported by Claude.
+A full `voff smoke` also exercises Claude when the worker advertises
+the route to that submitter. A focused lifecycle, isolation, or watch
+check makes zero model requests.
+
+For a staged job, specify the provider at dispatch. The job can invoke
+the native `claude` CLI from its staged script.
+
+```sh
+voff exec "$JOB_ID" --host FGX --mode llm --provider claude \
+  --output result.json -- /bin/sh job.sh
+```
+
+The job receives a session-specific proxy credential. The nono supervisor
+holds the worker token and uses it on the selected Anthropic Messages
+route. The usual status, watch, collection, and cleanup commands apply.
 
 ## Catch up after a disconnect
 
@@ -179,8 +219,10 @@ to itself, run:
 voff smoke
 ```
 
-The suite runs the lifecycle, isolation and watch checks. Select one with
-`voff smoke lifecycle`, `voff smoke isolation`, or `voff smoke watch`.
+The suite runs lifecycle, isolation and watch. It also makes a live Claude
+request when this submitter has access to a configured Claude route.
+Select one check with `voff smoke lifecycle`, `voff smoke isolation`,
+`voff smoke watch`, or `voff smoke claude`.
 With multiple paired workers, add `--host NAME`.
 
 The watch check saves a cursor and runs a synthetic job that exits

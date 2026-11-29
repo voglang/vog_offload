@@ -74,6 +74,8 @@ enrollment_service=system/$enrollment_label
 ssh_group=com.apple.access_ssh
 home=$data/home
 state=$data/state
+claude_supervisor=$data/claude-supervisor
+claude_token=$install/claude-token
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
 guid_pattern='^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'
 
@@ -311,8 +313,14 @@ check_install_contents() {
     for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
         exists "$path" || continue
         case "${path##*/}" in
-            account-identity|worker.json|authorized_keys|lifecycle-profile.json) root_path "$path" file 644 ;;
-            vog-offload|nono|lifecycle-nono|launch-lifecycle|launch-standard|ssh-entry) root_path "$path" file 755 ;;
+            account-identity|worker.json|authorized_keys|lifecycle-profile.json|claude-profile.json) root_path "$path" file 644 ;;
+            vog-offload|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|ssh-entry) root_path "$path" file 755 ;;
+            claude-token)
+                [ "$directory" = "$install" ] || fail 'unexpected Claude token in retirement staging'
+                root_path "$path" file
+                [[ "$(stat -f '%u %g %Lp' "$path")" =~ ^0\ 6[0-9]{2}\ 640$ ]] ||
+                    fail "unexpected Claude token permissions at $path"
+                ;;
             .access.lock|.access-initializing|.provision.lock) root_path "$path" file 600 ;;
             enrollment) [ -d "$path" ] && [ ! -L "$path" ] || fail "expected an enrollment directory at $path" ;;
             *) fail "unexpected content at $path; review the existing installation" ;;
@@ -385,7 +393,9 @@ check_data() {
                 root_path "$path" directory 755
                 require_empty "$path"
                 ;;
-            state)
+            state|claude-supervisor)
+                [[ "${path##*/}" != claude-supervisor || "$directory" = "$data" ]] ||
+                    fail 'unexpected Claude supervisor state in retirement staging'
                 [ ! -L "$path" ] && [ -d "$path" ] || fail "expected worker directory at $path"
                 no_acl "$path"
                 case "$(stat -f '%u %g %Lp' "$path")" in
@@ -608,7 +618,7 @@ inspect() {
                 ! exists "$path" || fail "active worker path reappeared after retirement at $path"
             done
         fi
-        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist"; do
+        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist" "$claude_supervisor" "$claude_token"; do
             ! exists "$path" || fail "active worker path reappeared after retirement at $path"
         done
         if exists "$archive"; then
@@ -626,6 +636,10 @@ inspect() {
     fi
     read_identity "$source/account-identity"
     read_config "$source/worker.json"
+    if exists "$claude_token"; then
+        [ "$account" = voffworker ] && [ "$(stat -f '%u %g %Lp' "$claude_token")" = "0 $uid 640" ] ||
+            fail "unexpected Claude token group at $claude_token"
+    fi
     check_enrollment_inbox "$source/enrollment"
     if exists "$enrollment_plist"; then
         [ "$account" = voffworker ] || fail "unexpected enrollment configuration at $enrollment_plist"
@@ -783,6 +797,12 @@ print_plan() {
     fi
     if exists "$home"; then
         printf '  Remove the empty worker home at %s\n' "$home"
+    fi
+    if exists "$claude_token"; then
+        printf '  Permanently delete the dedicated Claude token at %s\n' "$claude_token"
+    fi
+    if exists "$claude_supervisor"; then
+        printf '  Delete private Claude supervisor state at %s\n' "$claude_supervisor"
     fi
     if exists "$data"; then
         printf '  Retain the worker data directory %s\n' "$data"
@@ -952,7 +972,8 @@ plan_fingerprint() {
     printf '%s\n' "$worker" "$account" "$uid" "$user_guid" "$group_guid" \
         "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$journal_version" "$phase"
     for path in "$entry" "$keys" "$data" "$home" "$state" "$archive_data" \
-        "$archive_data/home" "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir"; do
+        "$archive_data/home" "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir" \
+        "$claude_token" "$claude_supervisor"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
     if exists "$keys"; then shasum -a 256 "$keys"; fi
@@ -1153,6 +1174,16 @@ retire_worker() {
 
     busy=$(activity) || exit 1
     [ -z "$busy" ] || refuse_busy quiesced
+    if exists "$claude_token"; then
+        # Remove the credential from the live installation before any staging move.
+        rm -f "$claude_token" || fail "cannot delete the dedicated Claude token at $claude_token"
+        ! exists "$claude_token" || fail "the dedicated Claude token remains at $claude_token"
+    fi
+    if exists "$claude_supervisor"; then
+        check_data "$data"
+        rm -rf -x "$claude_supervisor" || fail "cannot delete supervisor state at $claude_supervisor"
+        ! exists "$claude_supervisor" || fail "supervisor state remains at $claude_supervisor"
+    fi
     if [ "$disposition" = archive ] && exists "$state"; then
         if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
         root_path "$archive_data" directory 755
@@ -1185,6 +1216,7 @@ remove_live_install() {
         fi
         rm -f "$install/vog-offload" "$install/nono" "$install/lifecycle-nono" \
             "$install/launch-lifecycle" "$install/launch-standard" "$install/lifecycle-profile.json" \
+            "$install/launch-claude" "$install/claude-profile.json" \
             "$install/.access.lock" "$install/.access-initializing" \
             "$install/worker.json" "$install/account-identity" ||
             fail "cannot clear the retired worker installation at $install"
