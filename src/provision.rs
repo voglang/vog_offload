@@ -39,6 +39,7 @@ fn worker_admin_shell(script: &str, name: &str) -> Command {
 pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
     let executable = env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
     let error = worker_admin_shell(WORKER_SCRIPT, "voff worker provision")
+        .env("TERM", env::var_os("TERM").unwrap_or_else(|| "dumb".into()))
         .arg(executable)
         .arg(LIFECYCLE_RECIPE)
         .arg(LIFECYCLE_PROFILE)

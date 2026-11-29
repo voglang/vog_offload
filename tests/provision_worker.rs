@@ -4,13 +4,15 @@ mod common;
 
 use common::run_in_terminal;
 use sha2::{Digest, Sha256};
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCRIPT: &str = include_str!("../scripts/provision-worker");
 const RECIPE: &str = include_str!("../scripts/lifecycle-nono");
@@ -81,9 +83,12 @@ impl WorkerFixture {
         let install_dir = "install_dir=/Library/VogOffload";
         let data_dir = "data_dir=/private/var/db/vog-offload";
         let ssh_prefix = "/private/etc/ssh/";
-        let user_check = "\"$EUID\"";
+        let root_check = "\"$EUID\" -eq 0";
         let arm_homebrew = "/opt/homebrew/bin/nono";
         let intel_homebrew = "/usr/local/bin/nono";
+        let claude_paths =
+            "cli_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
+        let sudo = "/usr/bin/sudo";
         // Alter the test copy only. No production arguments or environment
         // variables can select alternate system paths or skip the root check.
         for (literal, count) in [
@@ -91,9 +96,11 @@ impl WorkerFixture {
             (install_dir, 1),
             (data_dir, 1),
             (ssh_prefix, 4),
-            (user_check, 3),
+            (root_check, 3),
             (arm_homebrew, 1),
             (intel_homebrew, 1),
+            (claude_paths, 1),
+            (sudo, 1),
         ] {
             assert_eq!(SCRIPT.matches(literal).count(), count, "{literal}");
         }
@@ -107,7 +114,9 @@ impl WorkerFixture {
             .replace(ssh_prefix, &format!("{path}/ssh/"))
             .replace(arm_homebrew, &format!("{path}/arm-homebrew-nono"))
             .replace(intel_homebrew, &format!("{path}/intel-homebrew-nono"))
-            .replace(user_check, "0");
+            .replace(claude_paths, &format!("cli_path={path}/commands"))
+            .replace(sudo, &format!("{path}/commands/sudo"))
+            .replace(root_check, "0 -eq 0");
         let fixture = Self { root, script };
         for name in [
             "commands",
@@ -443,6 +452,38 @@ exec /bin/mv "$@"
         fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
     }
 
+    fn interactive_claude(&self) -> Command {
+        self.tool(
+            "sudo",
+            r#"
+[[ "$1 $2 $3 $4" == '-n -u #501 --' ]]
+shift 4
+if [ "$1" = /bin/bash ]; then
+    printf '%s\n' 501 >>"$FIXTURE/account/claude-setup-uid"
+fi
+exec "$@"
+"#,
+        );
+        self.tool(
+            "claude",
+            r#"
+[[ "$*" == setup-token && -t 0 && -t 1 && -t 2 ]]
+[[ -z "${ANTHROPIC_API_KEY+x}${CLAUDE_CODE_OAUTH_TOKEN+x}" ]]
+[[ "$PWD" == "$HOME" && "$CLAUDE_CONFIG_DIR" == "$HOME/config" ]]
+fixture=${0%/*}/..
+printf '%s\n' "$*" >>"$fixture/account/claude-calls"
+printf '%s\n' 'fixture Claude setup finished'
+"#,
+        );
+        let mut command = self.configured_command();
+        command
+            .arg("--claude")
+            .env("SUDO_UID", "501")
+            .env("ANTHROPIC_API_KEY", "INERT_caller_api_key")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "INERT_caller_oauth_token");
+        command
+    }
+
     fn command_for(&self, binary: &Path) -> Command {
         self.command_for_recipe(binary, RECIPE)
     }
@@ -548,6 +589,104 @@ exec /bin/mv "$@"
 impl Drop for WorkerFixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
+    }
+}
+
+// Send each answer only after its prompt has appeared. Include terminal echo
+// in the transcript so the credential test exercises the hidden-input promise.
+fn provision_in_terminal(command: &mut Command, dialogue: &[(&str, &[u8])]) -> Output {
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    let result = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    for fd in [master_fd, slave_fd] {
+        let result = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+    let mut master = unsafe { File::from_raw_fd(master_fd) };
+    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    command
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY.into(), 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    // Release the command's copies of the slave so the master receives EOF
+    // when the child exits.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut transcript = Vec::new();
+    let mut answered = 0;
+    let mut pending = dialogue.iter().peekable();
+    let mut descriptor = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut buffer = [0; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ready = unsafe { libc::poll(&mut descriptor, 1, remaining.as_millis() as libc::c_int) };
+        if ready == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "provisioning terminal timed out: {}",
+                String::from_utf8_lossy(&transcript)
+            );
+        }
+        if ready == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll terminal: {error}");
+        }
+        match master.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => transcript.extend_from_slice(&buffer[..count]),
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+            Err(error) => panic!("read terminal: {error}"),
+        }
+        if let Some((prompt, answer)) = pending.peek() {
+            let next_prompt = transcript[answered..]
+                .windows(prompt.len())
+                .position(|bytes| bytes == prompt.as_bytes());
+            if let Some(offset) = next_prompt {
+                master.write_all(answer).unwrap();
+                answered += offset + prompt.len();
+                pending.next();
+            }
+        }
+    }
+    assert_eq!(
+        pending.count(),
+        0,
+        "terminal exited before finishing dialogue: {}",
+        String::from_utf8_lossy(&transcript)
+    );
+    Output {
+        status: child.wait().unwrap(),
+        stdout: transcript,
+        stderr: Vec::new(),
     }
 }
 
@@ -657,6 +796,153 @@ fn claude_token_import_retention_and_rotation_are_private() {
     assert_private(&rotated);
     assert_ne!(installed.metadata().unwrap().ino(), meta.ino());
     assert_eq!(fs::read_to_string(&installed).unwrap(), second);
+}
+
+const APPLY_PLAN_PROMPT: &str = "Apply this plan?";
+const CLAUDE_TOKEN_PROMPT: &str =
+    "Paste the Claude setup token (input hidden). Finish with Return on an empty line:";
+
+#[test]
+fn interactive_claude_preview_and_decline_do_not_run_setup() {
+    let fixture = WorkerFixture::new();
+    let preview = fixture
+        .interactive_claude()
+        .env_remove("SUDO_UID")
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(plan.contains("Set up a dedicated Claude token"), "{plan}");
+    assert!(plan.contains("Preview only"), "{plan}");
+
+    let declined = provision_in_terminal(
+        &mut fixture.interactive_claude(),
+        &[(APPLY_PLAN_PROMPT, b"n\n")],
+    );
+    assert!(declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied."));
+    assert!(!fixture.root.join("account/claude-calls").exists());
+    assert!(!fixture.root.join("install").exists());
+}
+
+#[test]
+fn interactive_claude_installs_a_hidden_paste_and_retains_it_on_rerun() {
+    let fixture = WorkerFixture::new();
+    let token_parts = ["sk-ant-oat01-INERT_wrapped_", "interactive_token_tail"];
+    let token = token_parts.concat();
+    let pasted = format!(
+        "export CLAUDE_CODE_OAUTH_TOKEN='{}\n{}'\n\n",
+        token_parts[0], token_parts[1]
+    );
+    let installed = fixture.root.join("install/claude-token");
+    let applied = provision_in_terminal(
+        &mut fixture.interactive_claude(),
+        &[
+            (APPLY_PLAN_PROMPT, b"yes\n"),
+            (CLAUDE_TOKEN_PROMPT, pasted.as_bytes()),
+        ],
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    let transcript = String::from_utf8_lossy(&applied.stdout);
+    assert!(
+        transcript.contains("fixture Claude setup finished"),
+        "{transcript}"
+    );
+    for part in token_parts {
+        assert!(!transcript.contains(part), "{transcript}");
+    }
+    assert!(!transcript.contains(&format!("{:x}", Sha256::digest(&token))));
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/claude-setup-uid")).unwrap(),
+        "501\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/claude-calls")).unwrap(),
+        "setup-token\n"
+    );
+    let stored = format!("{token}\n");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), stored);
+    let metadata = installed.metadata().unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o640);
+    assert_eq!(metadata.nlink(), 1);
+
+    let retained = WorkerFixture::confirm(fixture.interactive_claude().env_remove("SUDO_UID"));
+    assert!(retained.status.success(), "{retained:?}");
+    let plan = String::from_utf8_lossy(&retained.stdout);
+    assert!(plan.contains("Keep the dedicated Claude token"), "{plan}");
+    assert!(!plan.contains(CLAUDE_TOKEN_PROMPT), "{plan}");
+    assert!(!plan.contains(&token), "{plan}");
+    assert_eq!(installed.metadata().unwrap().ino(), metadata.ino());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), stored);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/claude-calls")).unwrap(),
+        "setup-token\n"
+    );
+}
+
+#[test]
+fn first_interactive_claude_setup_requires_a_terminal() {
+    let fixture = WorkerFixture::new();
+    let rejected = fixture.interactive_claude().output().unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(diagnostic.contains("terminal"), "{diagnostic}");
+    assert!(diagnostic.contains("--claude-token-file"), "{diagnostic}");
+    assert!(!fixture.root.join("account/claude-calls").exists());
+    assert!(!fixture.root.join("install").exists());
+}
+
+#[test]
+fn cancelled_and_invalid_claude_pastes_do_not_publish_or_echo() {
+    let fixture = WorkerFixture::new();
+    let rejected = provision_in_terminal(
+        &mut fixture.interactive_claude(),
+        &[
+            (APPLY_PLAN_PROMPT, b"yes\n"),
+            (CLAUDE_TOKEN_PROMPT, b"INERT_invalid_secret_value\n\n"),
+            (CLAUDE_TOKEN_PROMPT, b"\x04"),
+        ],
+    );
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let transcript = String::from_utf8_lossy(&rejected.stdout);
+    assert!(
+        transcript.contains("Expected one Claude OAuth setup token"),
+        "{transcript}"
+    );
+    assert!(
+        transcript.contains("cancelled while reading the token"),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.contains("INERT_invalid_secret_value"),
+        "{transcript}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/claude-calls")).unwrap(),
+        "setup-token\n"
+    );
+    assert!(!fixture.root.join("install").exists());
+    assert!(!fixture.root.join("account/user").exists());
+}
+
+#[test]
+fn interactive_claude_conflicts_with_token_file() {
+    let fixture = WorkerFixture::new();
+    let rejected = fixture
+        .interactive_claude()
+        .args(["--preview", "--claude-token-file"])
+        .arg(fixture.root.join("unused-token-file"))
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let diagnostic = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        diagnostic.contains("--claude and --claude-token-file cannot be used together"),
+        "{diagnostic}"
+    );
+    assert!(!fixture.root.join("account/claude-calls").exists());
+    assert!(!fixture.root.join("install").exists());
 }
 
 #[test]

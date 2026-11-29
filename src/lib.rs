@@ -33,7 +33,7 @@ On the submitter
   voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
-  voff worker provision [--name NAME] [--nono PATH] [--claude-token-file FILE] [--preview]
+  sudo voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--preview]
   sudo voff worker status
   sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
   sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT] [--expires YYYYMMDDHHMMSSZ] [--preview]
@@ -53,6 +53,8 @@ Use --host NAME to select a worker. Use --config to select a client file.
 Use --name NAME for the role being provisioned. Provisioning, sharing keys
 and pairing prompt for omitted inputs in a terminal. Use --help after a
 command to see its options and defaults.
+Use sudo voff worker provision --claude for guided Claude setup.
+Use --claude-token-file FILE to import an existing setup token from a file.
 
 Internal worker endpoint
   voff worker WORKER.json

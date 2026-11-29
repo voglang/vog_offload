@@ -171,6 +171,12 @@ on the worker. The provider selection belongs to the immutable dispatch
 request and is recorded with the effective policy digest. A worker without
 a configured credential broker rejects new LLM dispatches.
 
+`voff worker provision --claude` enrolls the worker subscription at a
+terminal. On first use the administrator signs in as the invoking user
+and pastes the setup token into a hidden prompt. Voff chooses the storage
+path and reuses the installed token on subsequent runs. A scripted
+installation or rotation can supply a private file explicitly.
+
 The credential route fixes its upstream to HTTPS on port 443. Network
 filtering in nono 0.82.0 also admits the Anthropic hostname to its forward
 proxy. Its policy inspector allows that host on port 8443, for example.

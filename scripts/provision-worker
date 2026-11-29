@@ -20,7 +20,7 @@ shift 6
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff worker provision [--name NAME] [--nono PATH] [--claude-token-file FILE] [--preview]
+Usage: voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--preview]
 
 Provision this Mac as a worker for standard jobs and the lifecycle smoke. Provisioning
 installs the bundled nono policy. Use --nono PATH to select an executable.
@@ -37,16 +37,17 @@ sudo voff worker provision. You will review the plan and confirm before
 any changes are made. If voffworker needs membership in the existing macOS
 Remote Login group or permissions need repair on its managed directories,
 the plan shows the changes before confirmation.
-Use --claude-token-file FILE to install or rotate a dedicated Claude OAuth
-setup token from a private file owned by the invoking user. Without that flag,
-provisioning keeps the current token if present. Build-only workers need no token.
+Run sudo voff worker provision --claude to set up a dedicated Claude OAuth token
+in your terminal. It uses the installed token if one exists. Use
+--claude-token-file FILE to install or rotate a token from a private file owned
+by the invoking user. Build-only workers need neither option.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
     exit 0
 fi
 
-worker= nono= claude_token_source= preview=no
+worker= nono= claude_token_source= claude=no preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --name|--nono|--claude-token-file)
@@ -60,6 +61,11 @@ while [ "$#" -gt 0 ]; do
             printf -v "$option" '%s' "$2"
             shift 2
             ;;
+        --claude)
+            [ "$claude" = no ] || fail 'repeated --claude'
+            claude=yes
+            shift
+            ;;
         --worker) fail 'use --name NAME for the worker name' ;;
         --submitter|--public-key) fail "authorize submitters with voff worker authorize submitter (received $1)" ;;
         --preview)
@@ -70,6 +76,8 @@ while [ "$#" -gt 0 ]; do
         *) fail "unknown option $1" ;;
     esac
 done
+[ "$claude" = no ] || [ -z "$claude_token_source" ] ||
+    fail '--claude and --claude-token-file cannot be used together'
 
 if [ "$preview" = no ]; then
     confirmation='You will review the plan and confirm before any changes are made.'
@@ -127,6 +135,30 @@ read_source() {
 claude_source() {
     printf '%s' "$claude_token_reader" |
         as_invoking_user /usr/bin/perl - "$1" "$claude_token_source" "${2-}"
+}
+
+setup_claude_token() {
+    local cli_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin
+    local claude_cli
+    claude_cli=$(PATH="$cli_path" type -P claude) ||
+        fail 'install the Claude CLI in a standard Homebrew location and rerun provisioning'
+    printf '%s\n' 'Sign in with the intended worker Claude subscription, then copy the complete setup token.' >&9
+    as_invoking_user /bin/bash --noprofile --norc -c '
+        set -eu
+        [ "$EUID" -ne 0 ] || exit 1
+        umask 077
+        scratch=$(/usr/bin/mktemp -d /private/tmp/voff-claude.XXXXXXXX)
+        trap '\''/bin/rm -rf -- "$scratch"'\'' EXIT
+        trap '\''exit 129'\'' HUP
+        trap '\''exit 130'\'' INT
+        trap '\''exit 143'\'' TERM
+        cd -- "$scratch"
+        /usr/bin/env -i HOME="$scratch" TMPDIR="$scratch" LC_ALL=C \
+            PATH="$2" TERM="${TERM:-dumb}" CLAUDE_CONFIG_DIR="$scratch/config" \
+            DISABLE_AUTOUPDATER=1 "$1" setup-token
+    ' voff-claude-setup "$claude_cli" "$cli_path" <&9 >&9 2>&9 9>&- ||
+        fail 'Claude setup-token did not complete'
+    /usr/bin/perl -e "$claude_token_reader" paste <&9 2>&9 9>&-
 }
 
 claude_token_status() {
@@ -841,6 +873,10 @@ planned_identity="$uid $user_guid $group_guid"
 planned_recipe_action=$recipe_action
 planned_recipe_hash=$installed_recipe_hash
 planned_claude_token_metadata=$claude_token_metadata
+claude_setup=no
+if [ "$claude" = yes ] && [ -z "$planned_claude_token_metadata" ]; then
+    claude_setup=yes
+fi
 planned_group=$(remote_login_group) || exit 1
 planned_membership=unrestricted
 if [ -n "$planned_group" ]; then
@@ -880,6 +916,8 @@ if [ -n "$claude_token_source" ]; then
     fi
 elif [ -n "$planned_claude_token_metadata" ]; then
     printf '  Keep the dedicated Claude token at %s\n' "$installed_claude_token"
+elif [ "$claude_setup" = yes ]; then
+    printf '  Set up a dedicated Claude token at %s\n' "$installed_claude_token"
 else
     printf '  Claude broker credentials are unconfigured\n'
 fi
@@ -924,10 +962,25 @@ if [ "$preview" = yes ]; then
     exit 0
 fi
 
+if [ "$claude_setup" = yes ]; then
+    if ! [[ -t 0 ]] || ! { exec 9<>/dev/tty; } 2>/dev/null; then
+        fail 'first-time --claude setup requires an interactive terminal. For file import use --claude-token-file FILE'
+    fi
+    [[ "${SUDO_UID-}" =~ ^[1-9][0-9]*$ ]] ||
+        fail 'run sudo voff worker provision --claude from the account that will sign in to Claude'
+fi
 printf 'Apply this plan? [y/N] '
-if ! IFS= read -r answer || [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
+if ! IFS= read -r answer; then
+    [ "$claude_setup" = no ] || fail 'Claude setup cancelled while reading provisioning confirmation'
+    answer=
+fi
+if [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
     printf '\n%s\n' 'No changes applied.'
     exit 0
+fi
+if [ "$claude_setup" = yes ]; then
+    claude_setup_token=$(setup_claude_token) || exit 1
+    exec 9>&-
 fi
 changed=0
 ensure_directory() {
@@ -977,6 +1030,10 @@ stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
 if [ -n "$claude_token_source" ]; then
     claude_source read "$claude_source_metadata" >"$stage/claude-token" ||
         fail 'cannot stage the Claude token'
+elif [ "$claude_setup" = yes ]; then
+    printf '%s\n' "$claude_setup_token" >"$stage/claude-token" ||
+        fail 'cannot stage the Claude token'
+    unset claude_setup_token
 fi
 
 publish() {
@@ -1230,7 +1287,7 @@ if [ "$planned_membership" = missing ] && [ "$current_membership" = missing ]; t
 fi
 verify_managed_directory_permissions
 
-if [ -n "$claude_token_source" ]; then
+if [ -n "$claude_token_source" ] || [ "$claude_setup" = yes ]; then
     claude_token_status
     [ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
         fail 'the installed Claude token changed after preview. Review a new plan'

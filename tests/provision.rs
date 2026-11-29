@@ -47,7 +47,10 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     );
     assert!(help.contains("voff watch [--after CURSOR]"), "{help}");
     assert!(help.contains("--provider claude"), "{help}");
-    assert!(help.contains("--claude-token-file FILE"), "{help}");
+    assert!(
+        help.contains("[--claude | --claude-token-file FILE]"),
+        "{help}"
+    );
     assert!(
         help.contains("On the submitter\n  voff submitter provision"),
         "{help}"
@@ -55,7 +58,7 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     assert!(help.contains("voff submitter pair worker"), "{help}");
     assert!(!help.contains("voff route add"), "{help}");
     assert!(
-        help.contains("On the worker as administrator\n  voff worker provision"),
+        help.contains("On the worker as administrator\n  sudo voff worker provision"),
         "{help}"
     );
     assert!(help.contains("sudo voff worker status"), "{help}");
@@ -345,6 +348,10 @@ fn both_binaries_offer_worker_provisioning_help_without_shell_startup_files() {
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert!(help.contains("--name NAME"), "{help}");
+        assert!(
+            help.contains("sudo voff worker provision --claude"),
+            "{help}"
+        );
         assert!(help.contains("--claude-token-file FILE"), "{help}");
         assert!(!help.contains("--submitter"), "{help}");
         assert!(!help.contains("--worker"), "{help}");

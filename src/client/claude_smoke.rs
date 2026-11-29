@@ -155,7 +155,13 @@ fn run_with(
     check_identity(&identity, &settings.route, None)?;
     if !available(&identity)? {
         return if requested {
-            Err("Claude is unavailable to this submitter on the selected worker. Ask the worker administrator to provision Claude with --claude-token-file FILE and grant you --mode llm using voff worker authorize submitter.".into())
+            Err(
+                "Claude is unavailable to this submitter on the selected worker. \
+                 Ask the worker administrator to run sudo voff worker provision --claude \
+                 or use --claude-token-file FILE to import an existing token. \
+                 Ask them to grant you --mode llm using voff worker authorize submitter."
+                    .into(),
+            )
         } else {
             Ok(None)
         };
@@ -442,6 +448,10 @@ mod tests {
             None
         );
         let error = run_with(settings(&temp), None, true, command).unwrap_err();
+        assert!(
+            error.contains("sudo voff worker provision --claude"),
+            "{error}"
+        );
         assert!(error.contains("--claude-token-file FILE"), "{error}");
         assert!(error.contains("--mode llm"), "{error}");
         assert_eq!(checks, 2);

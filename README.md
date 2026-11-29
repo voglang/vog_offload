@@ -107,23 +107,26 @@ receipt remains available.
 
 ## Enable Claude on a worker
 
-On the worker, install the Claude Code CLI and obtain a dedicated OAuth
-setup token with `claude setup-token` under the intended subscription.
-The import file contains the token itself on one line. Use a
-single-link regular file owned by the invoking user, mode 0600 or 0400,
-with no ACL. Keep it outside the checkout and job workspaces in a
-directory you control. Pass the absolute file path to provisioning,
-then grant LLM mode to the paired submitter that will run model jobs.
+On the worker, install the Claude Code CLI in a shared location such as
+`/opt/homebrew/bin/claude` or `/usr/local/bin/claude` so the worker
+account can run it. Then run these commands in your terminal.
 
 ```sh
-sudo voff worker provision --claude-token-file /absolute/path/to/private-token
+sudo voff worker provision --claude
 sudo voff worker authorize submitter --name SUBMITTER_NAME --mode llm
 ```
 
-Provisioning installs the broker credential under `/Library/VogOffload`.
-To rotate it, rerun provisioning with the replacement file. A plain
-provisioning run retains the installed credential. To withdraw one
-submitter’s model access, run
+On first setup, review the plan and confirm. Provisioning runs
+`claude setup-token` as your login user. Sign in with the subscription
+you want jobs to use, then paste the setup token at voff’s hidden prompt
+and press Return on an empty line.
+Voff installs it under `/Library/VogOffload`. Running the command again
+reuses the installed token.
+
+For scripted import or rotation, use `--claude-token-file FILE` with the
+absolute path of a private, single-link regular file you own, mode 0600
+or 0400 with no ACL. The file contains one setup token on one line.
+To withdraw one submitter’s model access, run
 `sudo voff worker revoke submitter --name SUBMITTER_NAME --mode llm`.
 
 From the submitter, qualify the route with a small live model request:

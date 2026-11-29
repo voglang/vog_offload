@@ -1,9 +1,62 @@
 use strict;
 use warnings;
 use Fcntl qw(:DEFAULT :mode);
+use POSIX qw(ECHO ECHONL TCSAFLUSH);
 
 my ($action, $path, $expected) = @ARGV;
 sub fail { die "Claude token source: $_[0]\n"; }
+
+sub setup_token {
+    my ($content) = @_;
+    return $1 if length($content) <= 8192 && $content =~ /\A(sk-ant-oat01-[A-Za-z0-9._~-]+)\n?\z/;
+    return undef;
+}
+
+my ($terminal, $saved_flags);
+END {
+    if (defined($saved_flags)) {
+        $terminal->setlflag($saved_flags);
+        unless ($terminal->setattr(fileno(STDIN), TCSAFLUSH)) {
+            warn "Claude token source: cannot restore terminal echo\n";
+            $? ||= 1;
+        }
+    }
+}
+
+if ($action eq 'paste') {
+    -t STDIN or fail('first-time Claude setup requires an interactive terminal');
+    my $fd = fileno(STDIN);
+    $terminal = POSIX::Termios->new();
+    $terminal->getattr($fd) or fail('cannot read terminal settings');
+    $SIG{$_} = sub { fail('setup cancelled while reading the token'); } for qw(HUP INT TERM);
+    $saved_flags = $terminal->getlflag();
+    $terminal->setlflag($saved_flags & ~(ECHO | ECHONL));
+    $terminal->setattr($fd, TCSAFLUSH) or fail('cannot disable terminal echo');
+
+    while (1) {
+        print STDERR "Paste the Claude setup token (input hidden). Finish with Return on an empty line:\n";
+        my $content = '';
+        while (1) {
+            my $count = sysread(STDIN, my $line, 8193);
+            defined($count) && $count && $line =~ /\n\z/ or fail('setup cancelled while reading the token');
+            last if $line =~ /\A[ \t\r\n]*\z/;
+            $content .= $line if length($content) <= 8192;
+        }
+        my $token;
+        if (length($content) <= 8192) {
+            $content =~ s/[ \t]*\r?\n[ \t]*//g;
+            $content =~ s/\A[ \t]+|[ \t]+\z//g;
+            $content =~ s/\A(?:export[ \t]+)?CLAUDE_CODE_OAUTH_TOKEN=//;
+            $content =~ s/\A(['"])(.*)\1\z/$2/;
+            $token = setup_token($content);
+        }
+        if (defined($token) && index($token, 'sk-ant-oat01-', 1) == -1) {
+            print "$token\n" or fail('cannot stage the token');
+            exit 0;
+        }
+        print STDERR "Expected one Claude OAuth setup token. Try again or press Ctrl-C to cancel.\n";
+    }
+}
 
 my @parts = defined($path) && $path =~ m{\A/([^\x00-\x1f\x7f]+)\z}
     ? split(m{/}, $1, -1) : ();
@@ -67,6 +120,5 @@ while (length($content) <= 8192) {
 }
 identity(stat($source)) eq $identity && identity(lstat($file)) eq $identity
     or fail('source file changed while being read');
-length($content) <= 8192 && $content =~ /\A(sk-ant-oat01-[A-Za-z0-9._~-]+)\n?\z/
-    or fail('expected one Claude OAuth setup token');
-print "$1\n" or fail('cannot stage the token');
+my $token = setup_token($content) // fail('expected one Claude OAuth setup token');
+print "$token\n" or fail('cannot stage the token');
