@@ -22,7 +22,7 @@ cargo build --release --locked
 
 Use `voff` in the terminal. The existing `vog-offload` name also works.
 The client uses OpenSSH. A worker running the supplied smoke recipe
-needs nono, make and the system text utilities. Cargo is a build-time dependency.
+needs nono and the macOS system text utilities. Cargo is a build-time dependency.
 
 ## Operator commands
 

@@ -618,6 +618,51 @@ fn worker_upgrades_only_the_exact_reviewed_lifecycle_recipe() {
 }
 
 #[test]
+fn worker_reprovisions_the_shipped_0_1_4_lifecycle_recipe() {
+    const SHIPPED_RECIPE: &str = include_str!("fixtures/lifecycle-nono-0.1.4.sh");
+    const SHIPPED_HASH: &str = "36f04dc60363cd1d444143603daaa70faff65e6e7de894aa7d5cc5b3c34bcad3";
+    assert_eq!(
+        format!("{:x}", Sha256::digest(SHIPPED_RECIPE)),
+        SHIPPED_HASH
+    );
+    assert_ne!(RECIPE, SHIPPED_RECIPE);
+
+    let fixture = WorkerFixture::new();
+    let command = |recipe: &str| {
+        let mut command = fixture.command_for_recipe(Path::new("/usr/bin/true"), recipe);
+        command.args(["--name", "FGX-test", "--nono", "/usr/bin/true"]);
+        command
+    };
+    let installation = WorkerFixture::confirm(&mut command(SHIPPED_RECIPE));
+    assert!(installation.status.success(), "{installation:?}");
+    let installed = fixture.root.join("install/lifecycle-nono");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), SHIPPED_RECIPE);
+
+    let preview = command(RECIPE).arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Replace the previous bundled lifecycle recipe"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(&format!(
+            "Installed lifecycle recipe SHA-256 {SHIPPED_HASH}"
+        )),
+        "{plan}"
+    );
+    assert_eq!(fs::read_to_string(&installed).unwrap(), SHIPPED_RECIPE);
+
+    let applied = WorkerFixture::confirm(&mut command(RECIPE));
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(fs::read_to_string(&installed).unwrap(), RECIPE);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("install/lifecycle-profile.json")).unwrap(),
+        PROFILE
+    );
+}
+
+#[test]
 fn worker_provision_previews_and_declines_apply_at_eof() {
     let fixture = WorkerFixture::new();
     let run = |extra: &[&str]| {

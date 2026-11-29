@@ -91,8 +91,9 @@ access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
 installed_binary=$install_dir/vog-offload
 installed_recipe=$install_dir/lifecycle-nono
-# Previous managed recipe, including its final newline as passed by include_str!.
-previous_recipe_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
+# Shipped managed recipes, including their final newlines as passed by include_str!.
+recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
+recipe_0_1_4_hash=36f04dc60363cd1d444143603daaa70faff65e6e7de894aa7d5cc5b3c34bcad3
 enrollment_dir=$install_dir/enrollment
 enrollment_label=org.voglang.voff-enrollment
 enrollment_plist=${install_dir%/*}/LaunchDaemons/$enrollment_label.plist
@@ -694,7 +695,7 @@ recipe_status() {
     installed_recipe_hash=$(digest <"$installed_recipe") || fail "cannot read $installed_recipe"
     case "$installed_recipe_hash" in
         "$recipe_hash") recipe_action=retain ;;
-        "$previous_recipe_hash") recipe_action=upgrade ;;
+        "$recipe_0_1_3_hash"|"$recipe_0_1_4_hash") recipe_action=upgrade ;;
         *) fail "existing file differs from the requested installation at $installed_recipe" ;;
     esac
 }

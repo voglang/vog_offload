@@ -131,11 +131,7 @@ case "$(/bin/cat input.txt)" in
     done
     ;;
 esac
-/bin/cat > lifecycle.mk <<'MAKE'
-artifact.txt: input.txt
-	/usr/bin/tr '[:lower:]' '[:upper:]' < input.txt > artifact.txt
-MAKE
-/usr/bin/make -f lifecycle.mk artifact.txt
+/usr/bin/tr a-z A-Z < input.txt > artifact.txt
 printf 'worker-only edit\n' > input.txt
 "#,
         0o700,
