@@ -5,7 +5,7 @@ mod common;
 use common::run_in_terminal;
 use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -16,6 +16,44 @@ const SCRIPT: &str = include_str!("../scripts/provision-worker");
 const RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
 const INITIAL_SSH_MEMBERS: &str = "operator\nother\n";
+// Exact managed recipe shipped before the bundled recipe upgrade.
+const PREVIOUS_RECIPE: &str = r#"#!/bin/sh
+# Called by an administrator-owned launcher with its pinned nono and profile.
+set -eu
+if [ "$#" -ne 3 ]; then
+    echo "usage: lifecycle-nono /absolute/nono /absolute/profile /absolute/workspace" >&2
+    exit 2
+fi
+for path do
+    case "$path" in
+        /*) ;;
+        *) echo "absolute paths required" >&2; exit 2 ;;
+    esac
+done
+nono=$1
+profile=$2
+workspace=$3
+# Resolve Apple's make shim before isolation so the job needs no xcrun cache.
+make_tool=$(/usr/bin/xcrun --no-cache --find make)
+cd "$workspace"
+exec "$nono" wrap --silent --no-diagnostics --profile "$profile" \
+    --workdir "$workspace" --allow "$workspace" --block-net -- /bin/sh -ec '
+        export LC_ALL=C TMPDIR="$PWD"
+        if [ "$(/bin/cat input.txt)" = beta ]; then
+            remaining=120
+            while [ ! -f release-beta ]; do
+                [ "$remaining" -gt 0 ] || exit 75
+                /bin/sleep 1
+                remaining=$((remaining - 1))
+            done
+        fi
+        /bin/cat > lifecycle.mk <<makefile
+artifact.txt: input.txt
+	/usr/bin/tr a-z A-Z < input.txt > artifact.txt
+makefile
+        "$1" -f lifecycle.mk artifact.txt
+    ' lifecycle-nono "$make_tool"
+"#;
 
 struct WorkerFixture {
     root: PathBuf,
@@ -189,6 +227,10 @@ if [ "${FIXTURE_REPLACE_REVIEWED_HOME-no}" = yes ]; then
     /bin/mv "$FIXTURE/data/home" "$FIXTURE/data/reviewed-home"
     /bin/mkdir -m 700 "$FIXTURE/data/home"
     printf '%s\n' 'replacement marker' >"$FIXTURE/data/home/replacement"
+fi
+if [ -n "${FIXTURE_REPLACEMENT_RECIPE-}" ]; then
+    [ "$*" = '-s -t 0 8' ]
+    /bin/cat "$FIXTURE_REPLACEMENT_RECIPE" >"$FIXTURE/install/lifecycle-nono"
 fi
 exec /usr/bin/lockf "$@"
 "#,
@@ -374,6 +416,10 @@ if [ "${INTERRUPT_BEFORE_ACCESS-}" = yes ] && [ "${*: -1}" = "$FIXTURE/install/.
     kill -TERM "$PPID"
     exit 143
 fi
+if [ "${FAIL_RECIPE_RENAME-no}" = yes ] && [ "$1" = -f ] &&
+    [ "${*: -1}" = "$FIXTURE/install/lifecycle-nono" ]; then
+    exit 96
+fi
 exec /bin/mv "$@"
 "#,
         );
@@ -388,6 +434,10 @@ exec /bin/mv "$@"
     }
 
     fn command_for(&self, binary: &Path) -> Command {
+        self.command_for_recipe(binary, RECIPE)
+    }
+
+    fn command_for_recipe(&self, binary: &Path, recipe: &str) -> Command {
         let mut command = Command::new("/bin/bash");
         command
             .env_clear()
@@ -400,7 +450,7 @@ exec /bin/mv "$@"
                 "provision-worker",
             ])
             .arg(binary)
-            .args([RECIPE, PROFILE]);
+            .args([recipe, PROFILE]);
         command
     }
 
@@ -470,6 +520,101 @@ impl Drop for WorkerFixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn worker_upgrades_only_the_exact_reviewed_lifecycle_recipe() {
+    const PREVIOUS_HASH: &str = "3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed";
+    assert_eq!(
+        format!("{:x}", Sha256::digest(PREVIOUS_RECIPE)),
+        PREVIOUS_HASH
+    );
+    assert_ne!(RECIPE, PREVIOUS_RECIPE);
+    let fixture = WorkerFixture::new();
+    let command = |recipe: &str| {
+        let mut command = fixture.command_for_recipe(Path::new("/usr/bin/true"), recipe);
+        command.args(["--name", "FGX-test", "--nono", "/usr/bin/true"]);
+        command
+    };
+    let old_install = WorkerFixture::confirm(&mut command(PREVIOUS_RECIPE));
+    assert!(old_install.status.success(), "{old_install:?}");
+    let installed = fixture.root.join("install/lifecycle-nono");
+    assert_eq!(fs::read(&installed).unwrap(), PREVIOUS_RECIPE.as_bytes());
+    let receipt = fixture.root.join("data/state/existing-job");
+    fs::write(&receipt, b"retain job evidence\n").unwrap();
+    let ledger = fixture.root.join("install/authorized_keys");
+    let key = fs::read_to_string(fixture.root.join("submitter.pub")).unwrap();
+    let fields = key.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    let grant = format!("restrict {fields} existing-submitter\n");
+    fs::write(&ledger, &grant).unwrap();
+
+    let preview = command(RECIPE).arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Replace the previous bundled lifecycle recipe"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(&format!(
+            "Installed lifecycle recipe SHA-256 {PREVIOUS_HASH}"
+        )),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(&format!(
+            "Bundled lifecycle recipe SHA-256 {:x}",
+            Sha256::digest(RECIPE)
+        )),
+        "{plan}"
+    );
+    let declined = run_in_terminal(&mut command(RECIPE), b"n\n");
+    assert!(declined.status.success(), "{declined:?}");
+    assert_eq!(fs::read(&installed).unwrap(), PREVIOUS_RECIPE.as_bytes());
+
+    let edited = PREVIOUS_RECIPE.trim_end_matches('\n');
+    fs::write(&installed, edited).unwrap();
+    let unrecognized = WorkerFixture::confirm(&mut command(RECIPE));
+    assert!(!unrecognized.status.success(), "{unrecognized:?}");
+    assert!(String::from_utf8_lossy(&unrecognized.stderr).contains("existing file differs"));
+    assert_eq!(fs::read(&installed).unwrap(), edited.as_bytes());
+
+    fs::write(&installed, PREVIOUS_RECIPE).unwrap();
+    fs::set_permissions(&installed, Permissions::from_mode(0o775)).unwrap();
+    let unsafe_mode = WorkerFixture::confirm(&mut command(RECIPE));
+    assert!(!unsafe_mode.status.success(), "{unsafe_mode:?}");
+    assert_eq!(fs::read(&installed).unwrap(), PREVIOUS_RECIPE.as_bytes());
+    fs::set_permissions(&installed, Permissions::from_mode(0o755)).unwrap();
+
+    let replacement = fixture.root.join("replacement-recipe");
+    fs::write(&replacement, RECIPE).unwrap();
+    let raced =
+        WorkerFixture::confirm(command(RECIPE).env("FIXTURE_REPLACEMENT_RECIPE", &replacement));
+    assert!(!raced.status.success(), "{raced:?}");
+    assert!(String::from_utf8_lossy(&raced.stderr)
+        .contains("installed lifecycle recipe changed after preview"));
+    fs::write(&installed, PREVIOUS_RECIPE).unwrap();
+
+    let interrupted = WorkerFixture::confirm(command(RECIPE).env("FAIL_RECIPE_RENAME", "yes"));
+    assert!(!interrupted.status.success(), "{interrupted:?}");
+    assert!(String::from_utf8_lossy(&interrupted.stderr)
+        .contains("cannot replace the installed lifecycle recipe"));
+    assert_eq!(fs::read(&installed).unwrap(), PREVIOUS_RECIPE.as_bytes());
+
+    let mut previous_file = fs::File::open(&installed).unwrap();
+    let applied = WorkerFixture::confirm(&mut command(RECIPE));
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(fs::read(&installed).unwrap(), RECIPE.as_bytes());
+    assert_eq!(fs::metadata(&installed).unwrap().mode() & 0o7777, 0o755);
+    let mut previous_contents = Vec::new();
+    previous_file.read_to_end(&mut previous_contents).unwrap();
+    assert_eq!(previous_contents, PREVIOUS_RECIPE.as_bytes());
+    assert_eq!(fs::read(&receipt).unwrap(), b"retain job evidence\n");
+    assert_eq!(fs::read_to_string(&ledger).unwrap(), grant);
+
+    let repeat = WorkerFixture::confirm(&mut command(RECIPE));
+    assert!(repeat.status.success(), "{repeat:?}");
+    assert!(String::from_utf8_lossy(&repeat.stdout).contains("No changes applied."));
 }
 
 #[test]

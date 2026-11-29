@@ -90,6 +90,9 @@ access_lock=$install_dir/.access.lock
 access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
 installed_binary=$install_dir/vog-offload
+installed_recipe=$install_dir/lifecycle-nono
+# Previous managed recipe, including its final newline as passed by include_str!.
+previous_recipe_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
 enrollment_dir=$install_dir/enrollment
 enrollment_label=org.voglang.voff-enrollment
 enrollment_plist=${install_dir%/*}/LaunchDaemons/$enrollment_label.plist
@@ -125,6 +128,7 @@ check_inputs() {
 
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
+    recipe_hash=$(printf '%s' "$recipe" | digest) || fail 'cannot hash bundled lifecycle recipe'
 }
 
 # Existing destinations must be the expected kind, protected from writes by
@@ -680,6 +684,26 @@ controller_status() {
     fi
 }
 
+recipe_status() {
+    installed_recipe_hash=
+    if ! exists "$installed_recipe"; then
+        recipe_action=install
+        return
+    fi
+    file_permissions "$installed_recipe" 755
+    installed_recipe_hash=$(digest <"$installed_recipe") || fail "cannot read $installed_recipe"
+    case "$installed_recipe_hash" in
+        "$recipe_hash") recipe_action=retain ;;
+        "$previous_recipe_hash") recipe_action=upgrade ;;
+        *) fail "existing file differs from the requested installation at $installed_recipe" ;;
+    esac
+}
+
+check_recipe_plan() {
+    [ "$recipe_action" = "$planned_recipe_action" ] && [ "$installed_recipe_hash" = "$planned_recipe_hash" ] ||
+        fail 'the installed lifecycle recipe changed after preview. Review a new plan'
+}
+
 preflight() {
     local path
     for path in / /Library /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
@@ -703,7 +727,7 @@ preflight() {
     controller_status
     file_status "$install_dir/nono" 755 "$nono_hash"
     file_status "$install_dir/lifecycle-profile.json" 644 "$profile_hash"
-    file_status "$install_dir/lifecycle-nono" 755 "$(printf '%s' "$recipe" | digest)"
+    recipe_status
     file_status "$worker_config" 644 "$(render_config "$worker" | digest)"
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
     file_status "$entry" 755 "$(render_entry | digest)"
@@ -738,6 +762,8 @@ planned_home_metadata=$home_metadata
 planned_state_metadata=$state_metadata
 planned_enrollment_metadata=$enrollment_metadata
 planned_identity="$uid $user_guid $group_guid"
+planned_recipe_action=$recipe_action
+planned_recipe_hash=$installed_recipe_hash
 planned_group=$(remote_login_group) || exit 1
 planned_membership=unrestricted
 if [ -n "$planned_group" ]; then
@@ -757,6 +783,7 @@ Worker provisioning plan
   Binary SHA-256 $binary_hash
   nono SHA-256 $nono_hash from $nono
   Bundled nono policy SHA-256 $profile_hash
+  Bundled lifecycle recipe SHA-256 $recipe_hash
   Account-only SSH rule $sshd_rule
   Public-key authentication, a forced command, no forwarding or PTY
   Private enrollment inbox $enrollment_dir for $account
@@ -770,6 +797,10 @@ if [ "$state_repair" = yes ]; then
 fi
 if [ "$enrollment_repair" = yes ]; then
     print_directory_repair enrollment "$enrollment_dir" "$enrollment_metadata" "$account:$account" "$uid" 700
+fi
+if [ "$recipe_action" = upgrade ]; then
+    printf '  Replace the previous bundled lifecycle recipe at %s\n' "$installed_recipe"
+    printf '  Installed lifecycle recipe SHA-256 %s\n' "$installed_recipe_hash"
 fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
@@ -835,6 +866,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 preflight
+check_recipe_plan
 [ "$home_metadata" = "$planned_home_metadata" ] &&
     [ "$state_metadata" = "$planned_state_metadata" ] &&
     [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
@@ -1008,12 +1040,22 @@ elif [ "$binary_action" = upgrade ]; then
 fi
 publish "$install_dir/nono" 755 "$stage/nono"
 publish "$install_dir/lifecycle-profile.json" 644 "$stage/lifecycle-profile.json"
-publish "$install_dir/lifecycle-nono" 755 "$stage/lifecycle-nono"
+recipe_status
+check_recipe_plan
+if [ "$recipe_action" = upgrade ]; then
+    chmod 755 "$stage/lifecycle-nono"
+    file_status "$stage/lifecycle-nono" 755 "$recipe_hash"
+    mv -f "$stage/lifecycle-nono" "$installed_recipe" || fail 'cannot replace the installed lifecycle recipe'
+    changed=1
+else
+    publish "$installed_recipe" 755 "$stage/lifecycle-nono"
+fi
 publish "$install_dir/worker.json" 644 "$stage/worker.json"
 publish "$install_dir/launch-lifecycle" 755 "$stage/launch-lifecycle"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
+[ "$recipe_action" = retain ] || fail 'cannot verify the installed lifecycle recipe'
 verify_managed_directory_permissions
 verify_sshd "$sshd_main"
 if ! exists "$access_lock"; then

@@ -96,7 +96,8 @@ The lifecycle check prints a local receipt path before contacting the worker.
 After an interruption, restart it with the same configuration and add
 `--resume /absolute/path/to/receipt`. The receipt stays in the configured
 state directory and the verified artifacts go in the configured artifact
-directory.
+directory. If a build exited with an error, fix the worker and start a
+fresh smoke. Resuming the old receipt reports the recorded build result.
 
 The first build produces known bytes from its staged input. The sibling
 fixture waits for a release marker so the smoke can observe it running
