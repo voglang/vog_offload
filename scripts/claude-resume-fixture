@@ -1,0 +1,191 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use Cwd qw(getcwd);
+use Fcntl qw(O_CREAT O_EXCL O_WRONLY);
+use JSON::PP qw(decode_json encode_json);
+
+use constant MAX_BYTES => 1024 * 1024;
+
+sub fail {
+    my ($message) = @_;
+    print STDERR "Claude resume fixture: $message\n";
+    exit 1;
+}
+
+sub bytes {
+    my ($handle, $problem) = @_;
+    my $count = read($handle, my $data, MAX_BYTES + 1);
+    fail($problem) unless defined($count) && $count > 0 && $count <= MAX_BYTES;
+    return $data;
+}
+
+sub read_file {
+    my ($path, $problem) = @_;
+    fail($problem) unless !-l $path && -f $path;
+    open(my $handle, '<:raw', $path) or fail($problem);
+    my $data = bytes($handle, $problem);
+    close($handle) or fail($problem);
+    return $data;
+}
+
+sub write_file {
+    my ($path, $data, $problem) = @_;
+    sysopen(my $handle, $path, O_WRONLY | O_CREAT | O_EXCL, 0600) or fail($problem);
+    print {$handle} $data or fail($problem);
+    close($handle) or fail($problem);
+}
+
+sub object {
+    my ($data, $problem) = @_;
+    my $value = eval { decode_json($data) };
+    fail($problem) unless ref($value) eq 'HASH';
+    return $value;
+}
+
+sub text {
+    my ($value) = @_;
+    return defined($value) && !ref($value) ? $value : '';
+}
+
+sub resolved_model {
+    my ($model) = @_;
+    return length($model) <= 48 && $model =~ /\Aclaude-fable-[0-9]+(?:-[0-9]+)*\z/;
+}
+
+sub invoke {
+    my (@command) = @_;
+    my $pid = open(my $stream, '-|');
+    fail('could not launch Claude CLI') unless defined $pid;
+    if ($pid == 0) {
+        open(STDERR, '>', '/dev/null') or exit 1;
+        open(STDIN, '<', '/dev/null') or exit 1;
+        exec(@command) or exit 1;
+    }
+    binmode($stream, ':raw');
+    my $count = read($stream, my $output, MAX_BYTES + 1);
+    close($stream) or fail('Claude CLI failed through the broker');
+    fail('Claude CLI produced no usable JSON output')
+        unless defined($count) && $count > 0 && $count <= MAX_BYTES;
+    return $output;
+}
+
+sub cli_result {
+    my ($output, $session, $requested_model) = @_;
+    my $problem = 'Claude CLI did not report a successful result for the expected session and Fable model';
+    my $reply = object($output, $problem);
+    fail($problem) unless text($reply->{type}) eq 'result' && text($reply->{subtype}) eq 'success'
+        && text($reply->{session_id}) eq $session
+        && JSON::PP::is_bool($reply->{is_error}) && !$reply->{is_error}
+        && ref($reply->{modelUsage}) eq 'HASH';
+    my @models = keys %{$reply->{modelUsage}};
+    fail($problem) unless @models == 1 && resolved_model($models[0])
+        && ($requested_model eq 'fable' || $models[0] eq $requested_model);
+    return ($models[0], text($reply->{result}));
+}
+
+sub conversation {
+    my ($data, $session, $model) = @_;
+    my $problem = 'native Claude transcript contains unexpected conversation records';
+    my @turns;
+    for my $line (split /\n/, $data) {
+        my $entry = object($line, $problem);
+        my $type = text($entry->{type});
+        next unless ($type eq 'user' || $type eq 'assistant') && !$entry->{isMeta};
+        fail($problem) unless text($entry->{sessionId}) eq $session && ref($entry->{message}) eq 'HASH';
+        my $message = $entry->{message};
+        my $content = $message->{content};
+        my $value = text($content);
+        if (ref($content) eq 'ARRAY') {
+            $value = join '', map { text($_->{text}) }
+                grep { ref($_) eq 'HASH' && text($_->{type}) eq 'text' } @$content;
+        }
+        next unless length($value);
+        if ($type eq 'user') {
+            push @turns, { prompt => $value, reply => '' };
+        } else {
+            fail($problem) unless @turns && text($message->{model}) eq $model;
+            $turns[-1]{reply} .= $value;
+        }
+    }
+    return @turns;
+}
+
+umask 0077;
+my ($phase) = @ARGV;
+fail('expected seed or resume') unless @ARGV == 1 && $phase =~ /\A(?:seed|resume)\z/;
+my $workspace = getcwd();
+fail('could not resolve the job workspace') unless defined $workspace;
+my $config = "$workspace/.claude";
+my $proxy = text($ENV{CLAUDE_CODE_OAUTH_TOKEN});
+fail('expected the broker environment and a fresh job-local Claude home')
+    unless text($ENV{HOME}) eq $workspace && text($ENV{CLAUDE_CONFIG_DIR}) eq $config
+        && !-e $config && !-l $config && !-e "$workspace/.claude.json" && !-l "$workspace/.claude.json"
+        && $proxy =~ /\Ask-ant-oat01-[a-f0-9]{64}\z/
+        && text($ENV{ANTHROPIC_BASE_URL}) =~ m{\Ahttp://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]+/voff_claude/?\z}
+        && !exists($ENV{ANTHROPIC_API_KEY}) && !exists($ENV{ANTHROPIC_AUTH_TOKEN})
+        && !exists($ENV{CLAUDE_CODE_OAUTH_REFRESH_TOKEN});
+
+my $input_error = 'invalid synthetic probe input';
+my $input = object(read_file('probe-input.json', $input_error), $input_error);
+my ($model, $session, $prompt) = map { text($input->{$_}) } qw(model session_id prompt);
+fail($input_error) unless keys(%$input) == 3
+    && (resolved_model($model) || ($phase eq 'seed' && $model eq 'fable'))
+    && $session =~ /\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z/
+    && length($prompt) <= 2048 && $prompt =~ /\A[\x20-\x7e]+\z/;
+
+# Use Claude Code's native project key for the physical cwd of this job.
+my $project = $workspace;
+$project =~ s/[^A-Za-z0-9]/-/g;
+my $project_dir = "$config/projects/$project";
+my $transcript = "$project_dir/$session.jsonl";
+my $seed_prompt;
+if ($phase eq 'resume') {
+    my $prior = read_file('seed-session.jsonl', 'seed transcript is missing or invalid');
+    my @seed = conversation($prior, $session, $model);
+    fail('seed transcript does not contain one completed seed turn')
+        unless @seed == 1 && $seed[0]{reply} eq 'READY';
+    $seed_prompt = $seed[0]{prompt};
+    for my $dir ($config, "$config/projects", $project_dir) {
+        mkdir($dir, 0700) or fail('could not create the native Claude project directory');
+    }
+    write_file($transcript, $prior, 'could not import the seed transcript');
+} else {
+    fail('seed snapshot contains a prior transcript') if -e 'seed-session.jsonl' || -l 'seed-session.jsonl';
+}
+
+$ENV{CLAUDE_CODE_DISABLE_AUTO_MEMORY} = 1;
+$ENV{CLAUDE_CODE_MAX_RETRIES} = 0;
+$ENV{CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES} = 0;
+$ENV{API_TIMEOUT_MS} = 60000;
+
+my $session_option = $phase eq 'seed' ? '--session-id' : '--resume';
+my $output = invoke('claude', '--print', '--output-format', 'json',
+    '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    '--disable-slash-commands', '--tools', '', '--disallowedTools', '*', '--max-turns', '1',
+    '--model', $model, '--effort', 'high', '--system-prompt', 'Return the requested text exactly.',
+    $session_option, $session, '--', $prompt);
+my ($actual_model, $result) = cli_result($output, $session, $model);
+fail('Claude CLI did not return the required reply format') unless $phase eq 'seed'
+    ? $result eq 'READY' : $result =~ /\A[a-f0-9]{64}\z/;
+
+for my $dir ($config, "$config/projects", $project_dir) {
+    fail('native Claude project directory is missing or invalid') unless !-l $dir && -d $dir;
+}
+my $native = read_file($transcript, 'Claude CLI did not persist a native transcript');
+fail('native Claude transcript contains the proxy credential') if index($native, $proxy) >= 0;
+my @turns = conversation($native, $session, $actual_model);
+if ($phase eq 'resume') {
+    fail('native Claude transcript did not preserve the seed turn')
+        unless @turns && $turns[0]{prompt} eq $seed_prompt && $turns[0]{reply} eq 'READY';
+    shift @turns;
+}
+fail('native Claude transcript did not record the new turn')
+    unless @turns == 1 && $turns[0]{prompt} eq $prompt && $turns[0]{reply} eq $result;
+
+mkdir('probe-output', 0700) or fail('could not create the declared output directory');
+my $output_error = 'could not write the declared probe outputs';
+write_file('probe-output/session.jsonl', $native, $output_error);
+write_file('probe-output/evidence.json', encode_json({
+    model => $actual_model, session_id => $session, result => $result,
+}) . "\n", $output_error);

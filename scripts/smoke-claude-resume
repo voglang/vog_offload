@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Qualify native Claude resume across two FGX voff jobs."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+FGX = "FGXV7L97N5-kai"
+FIXTURE = Path(__file__).resolve().with_name("claude-resume-fixture")
+EVIDENCE = "probe-output/evidence.json"
+TRANSCRIPT = "probe-output/session.jsonl"
+OUTPUTS = [EVIDENCE, TRANSCRIPT]
+RESUME_PROMPT = (
+    "Return only the exact verification value I gave you in the previous turn. "
+    "Do not add any other text."
+)
+COMMAND_TIMEOUT = 60
+POLL_TIMEOUT = 300
+MAX_OUTPUT = 8 * 1024 * 1024
+
+
+class ProbeError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ProbeError(message)
+
+
+def private_run_dir():
+    base = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".local" / "state"
+    root = (base / "voff" / FGX / "claude-resume").resolve()
+    checkout = FIXTURE.parent.parent
+    require(checkout not in (root, *root.parents), "Choose an XDG_STATE_HOME outside the voff checkout")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=root))
+
+
+def save_json(path, value):
+    pending = path.with_suffix(".tmp")
+    with pending.open("w", encoding="utf-8") as output:
+        json.dump(value, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    pending.replace(path)
+
+
+def json_object(data, label):
+    try:
+        value = json.loads(data)
+    except (UnicodeError, ValueError) as error:
+        raise ProbeError(f"{label} is not valid JSON") from error
+    require(isinstance(value, dict), f"{label} is not a JSON object")
+    return value
+
+
+def voff(record_dir, operation, arguments, *, timeout=COMMAND_TIMEOUT, wants_json=True):
+    command = ["voff", operation, *arguments]
+    try:
+        completed = subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        diagnostics = record_dir / f"{operation}.stderr"
+        diagnostics.write_bytes(error.stderr or b"")
+        (record_dir / f"{operation}.partial").write_bytes(error.stdout or b"")
+        raise ProbeError(f"voff {operation} timed out. See {diagnostics}") from error
+    if completed.stderr:
+        diagnostics = record_dir / f"{operation}.stderr"
+        diagnostics.write_bytes(completed.stderr)
+    receipt = record_dir / f"{operation}.{'json' if wants_json else 'txt'}"
+    if completed.returncode:
+        partial = record_dir / f"{operation}.partial"
+        partial.write_bytes(completed.stdout)
+        diagnostics = diagnostics if completed.stderr else partial
+        raise ProbeError(f"voff {operation} exited with status {completed.returncode}. See {diagnostics}")
+    if wants_json:
+        try:
+            value = json_object(completed.stdout, f"voff {operation} receipt")
+        except ProbeError:
+            (record_dir / f"{operation}.partial").write_bytes(completed.stdout)
+            raise
+        save_json(receipt, value)
+        return value
+    receipt.write_bytes(completed.stdout)
+
+
+def job_receipt(record_dir, operation, job_id, *arguments, timeout=COMMAND_TIMEOUT):
+    value = voff(record_dir, operation, arguments, timeout=timeout)
+    require(
+        value.get("id") == job_id and value.get("worker") == FGX,
+        f"voff {operation} receipt does not identify the requested FGX job",
+    )
+    return value
+
+
+def llm_receipt(value):
+    require(
+        value.get("kind") == "snapshot" and value.get("mode") == "llm"
+        and value.get("provider") == "claude" and value.get("outputs") == OUTPUTS,
+        "Worker receipt does not match the Claude dispatch",
+    )
+
+
+def wait_completed(record_dir, job_id):
+    deadline = time.monotonic() + POLL_TIMEOUT
+    while (remaining := deadline - time.monotonic()) > 0:
+        status = job_receipt(
+            record_dir, "status", job_id, job_id, "--host", FGX,
+            timeout=min(COMMAND_TIMEOUT, remaining),
+        )
+        llm_receipt(status)
+        state = status.get("state")
+        if state == "completed":
+            return status
+        require(state != "uncertain", "FGX reported an uncertain execution outcome")
+        require(state == "running", "FGX reported an unexpected execution state")
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise ProbeError(f"Timed out waiting {POLL_TIMEOUT}s for the FGX job to complete")
+
+
+def validate_collection(value, destination):
+    require(value.get("destination") == str(destination), "Collection destination differs")
+    files = []
+    contents = {}
+    for name in OUTPUTS:
+        path = destination / name
+        metadata = path.lstat()
+        require(
+            stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+            and metadata.st_mode & 0o177 == 0 and 0 < metadata.st_size <= MAX_OUTPUT,
+            f"Expected a bounded private regular file at {name}",
+        )
+        data = contents[name] = path.read_bytes()
+        files.append({
+            "path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "executable": False,
+        })
+    require(value.get("files") == files, "Collected files differ from the verified manifest")
+    manifest = json.dumps({"files": files}, separators=(",", ":")).encode("ascii")
+    digest = hashlib.sha256(manifest).hexdigest()
+    require(value.get("manifest_sha256") == digest, "Collected manifest digest differs")
+    return contents, digest
+
+
+def phase(run_dir, name, job_id, model, session_id, prompt, canary, requested_by, prior=None):
+    record_dir = run_dir / name
+    source = record_dir / "source"
+    source.mkdir(parents=True)
+    shutil.copyfile(FIXTURE, source / FIXTURE.name)
+    save_json(source / "probe-input.json", dict(model=model, session_id=session_id, prompt=prompt))
+    if prior is not None:
+        require(canary not in prompt, "Resume prompt contains the verification value")
+        (source / "seed-session.jsonl").write_bytes(prior)
+
+    host = ("--host", FGX)
+    staged = job_receipt(
+        record_dir, "stage", job_id, str(source), "--id", job_id, *host,
+        "--topic", "claude-resume", "--reason", f"Qualify native Claude {name}",
+        "--requested-by", requested_by,
+    )
+    require(staged.get("state") == "staged", "FGX did not stage the fixture")
+    manifest = staged.get("manifest_sha256")
+    require(
+        isinstance(manifest, str) and re.fullmatch(r"[a-f0-9]{64}", manifest),
+        "FGX did not return the staged manifest digest",
+    )
+    dispatched = job_receipt(
+        record_dir, "exec", job_id, job_id, *host, "--mode", "llm", "--provider", "claude",
+        "--output", EVIDENCE, "--output", TRANSCRIPT, "--", "/usr/bin/perl", FIXTURE.name, name,
+    )
+    llm_receipt(dispatched)
+    status = wait_completed(record_dir, job_id)
+    exit_code = status.get("exit_code")
+    signal = status.get("signal")
+    if type(exit_code) is not int or exit_code != 0 or signal is not None:
+        try:
+            voff(record_dir, "logs", (job_id, *host), wants_json=False)
+            diagnostics = f"Logs saved at {record_dir / 'logs.txt'}"
+        except ProbeError as error:
+            diagnostics = str(error)
+        exit_summary = f"exit {exit_code}" if type(exit_code) is int else "exit unavailable"
+        signal_summary = f", signal {signal}" if type(signal) is int else ""
+        raise ProbeError(f"{name} job completed with {exit_summary}{signal_summary}. {diagnostics}")
+    invocations = status.get("invocations")
+    require(type(invocations) is int and invocations == 1, "FGX did not record exactly one fixture invocation")
+
+    destination = record_dir / "collected"
+    collected = job_receipt(record_dir, "collect", job_id, job_id, *host, "--dest", str(destination))
+    contents, digest = validate_collection(collected, destination)
+    evidence = json_object(contents[EVIDENCE], f"{name} evidence")
+    actual_model = evidence.get("model")
+    require(evidence.get("session_id") == session_id, f"{name} reported a different Claude session UUID")
+    require(
+        isinstance(actual_model, str) and len(actual_model) <= 48
+        and re.fullmatch(r"claude-fable-[0-9]+(?:-[0-9]+)*", actual_model),
+        f"{name} did not report a resolved Fable model",
+    )
+    expected = "READY" if prior is None else canary
+    require(evidence.get("result") == expected, f"{name} returned different response text")
+    transcript = contents[TRANSCRIPT]
+    require(canary.encode("ascii") in transcript, f"{name} transcript does not contain the verification value")
+    if prior is not None:
+        require(actual_model == model, "Resume reported a different Claude model")
+        require(
+            prompt.encode("ascii") in transcript and transcript != prior,
+            "Resume transcript does not record the new prompt",
+        )
+
+    cleaned = job_receipt(record_dir, "clean", job_id, job_id, *host, "--digest", digest)
+    require(
+        cleaned.get("state") == "cleaned" and cleaned.get("output_manifest_sha256") == digest,
+        "FGX did not acknowledge cleanup of the verified output",
+    )
+    return actual_model, transcript
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"Uses the paired worker {FGX} and makes two live Claude requests on success.",
+    )
+    parser.add_argument("--requested-by", default="claude-resume-qualification", help="job attribution label")
+    args = parser.parse_args()
+    os.umask(0o077)
+    run_dir = None
+    plan = None
+    current_job = None
+    try:
+        require(shutil.which("voff"), "Install voff on PATH before running the probe")
+        require(FIXTURE.is_file(), f"Missing fixture at {FIXTURE}")
+        run_dir = private_run_dir()
+        session_id = str(uuid.uuid4())
+        jobs = {name: uuid.uuid4().hex for name in ("seed", "resume")}
+        require(jobs["seed"] != jobs["resume"], "Could not generate two distinct job IDs")
+        plan = dict(worker=FGX, jobs=jobs, session_id=session_id, outcome="running")
+        save_json(run_dir / "run.json", plan)
+        print(f"Private evidence at {run_dir}", flush=True)
+
+        canary = secrets.token_hex(32)
+        seed_prompt = f"Remember this verification value for the next turn: {canary}. Reply with exactly READY."
+        current_job = jobs["seed"]
+        print(f"Seed job {current_job}", flush=True)
+        model, seed = phase(
+            run_dir, "seed", current_job, "fable", session_id, seed_prompt, canary, args.requested_by
+        )
+
+        current_job = jobs["resume"]
+        print(f"Resume job {current_job}", flush=True)
+        phase(
+            run_dir, "resume", current_job, model, session_id, RESUME_PROMPT, canary, args.requested_by, seed,
+        )
+        save_json(run_dir / "run.json", dict(plan, outcome="passed", model=model))
+    except (ProbeError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        detail = str(error) if not isinstance(error, KeyboardInterrupt) else "Interrupted by operator"
+        print(f"Claude resume qualification failed. {detail}", file=sys.stderr)
+        if current_job is not None:
+            print(f"Inspect the job with voff status {current_job} --host {FGX}", file=sys.stderr)
+        if run_dir is not None:
+            print(f"Private evidence at {run_dir}", file=sys.stderr)
+        if plan is not None:
+            try:
+                save_json(run_dir / "run.json", dict(plan, outcome="failed", job=current_job, error=detail))
+            except OSError as save_error:
+                print(f"Could not record the failure receipt. {save_error}", file=sys.stderr)
+        return 1
+    print(f"Claude resume passed on {FGX}. {model} recovered the exact verification value.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

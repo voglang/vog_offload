@@ -126,8 +126,13 @@ digest for `voff clean JOB_ID --digest SHA256`. The worker automatically
 admits standard jobs from authorized submitters. Model stages require
 an explicit LLM grant and a configured route. Claude stages select
 `--mode llm --provider claude`; qualify the deployed route with
-`voff smoke claude --host NAME`. A native session resume still needs
-qualification for GROUND-5. Codex and Pi/GLM routes remain outstanding.
+`voff smoke claude --host NAME`. On the paired Mac2 submitter, run
+`scripts/smoke-claude-resume` to qualify native Claude resume across
+two FGX jobs. The first job receives a random value and exports its
+Claude transcript. The second restores that transcript under its own
+project directory and must recall the value with the same session ID
+and resolved model. This uses two live model turns. Codex and Pi/GLM
+routes remain outstanding.
 
 For item 2, allocate a fresh job ID per turn and carry forward the
 verified Git pack, packet and resume transcript required by that turn.
