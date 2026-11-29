@@ -236,7 +236,16 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
         [cmd, config] if cmd == "worker" => return worker::serve(Path::new(config)),
         [cmd, config, job] if cmd == "execute" => return worker::execute(Path::new(config), job),
         [cmd] if cmd == "__enrollment-serve" => return enrollment_server::serve(),
-        [cmd, flag] if cmd == "__enrollment-serve" && flag == "--check" => return Ok(()),
+        [cmd, flag]
+            if cmd == "__enrollment-serve"
+                && matches!(flag.as_str(), "--check" | "--check-host-key") =>
+        {
+            return Ok(())
+        }
+        [cmd, address] if cmd == "__tailnet-host-key" => {
+            let (ip, key) = enrollment_client::tailnet_host_key(address)?;
+            println!("{ip}\n{key}");
+        }
         [cmd, config, submitter] if cmd == "__discover-worker" => {
             let name = client::discover_worker(Path::new(config), submitter)?;
             println!("{name}");
@@ -323,6 +332,12 @@ pub fn run_cli(program: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrollment_host_key_capability_probe_runs_without_starting_the_listener() {
+        let args = ["__enrollment-serve".into(), "--check-host-key".into()];
+        assert!(run(&args, "voff").is_ok());
+    }
 
     #[test]
     fn status_accepts_either_a_job_id_or_options_first() {

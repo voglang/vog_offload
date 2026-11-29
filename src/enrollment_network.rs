@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::os::{
     fd::{AsFd, AsRawFd, BorrowedFd},
     unix::fs::MetadataExt,
@@ -34,6 +34,12 @@ pub(crate) struct EnrollmentRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct EnrollmentReceipt {
     pub(crate) fingerprint: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostKeyReply {
+    pub(crate) host_key: String,
 }
 
 pub(crate) fn encode_frame(message: &impl Serialize) -> Result<Vec<u8>, String> {
@@ -111,31 +117,119 @@ struct TailnetStatus {
     backend_state: String,
     #[serde(rename = "TailscaleIPs")]
     tailscale_ips: Option<Vec<IpAddr>>,
+    #[serde(rename = "Self")]
+    local_node: Option<PeerStatus>,
     peer: Option<BTreeMap<String, PeerStatus>>,
 }
 
 #[derive(Deserialize)]
 struct PeerStatus {
+    #[serde(rename = "DNSName")]
+    dns_name: Option<String>,
     #[serde(rename = "TailscaleIPs")]
     tailscale_ips: Option<Vec<IpAddr>>,
 }
 
-fn parse_tailnet_status(bytes: &[u8]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), String> {
-    let status: TailnetStatus = serde_json::from_slice(bytes)
+impl PeerStatus {
+    fn ips(&self) -> &[IpAddr] {
+        self.tailscale_ips.as_deref().unwrap_or(&[])
+    }
+
+    fn matches_name(&self, address: &str) -> bool {
+        self.dns_name.as_deref().is_some_and(|name| {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            name.eq_ignore_ascii_case(address)
+                || name
+                    .split_once('.')
+                    .is_some_and(|(short, _)| short.eq_ignore_ascii_case(address))
+        })
+    }
+}
+
+impl TailnetStatus {
+    fn local_ips(&self) -> &[IpAddr] {
+        self.tailscale_ips.as_deref().unwrap_or(&[])
+    }
+
+    fn peers(&self) -> impl Iterator<Item = &PeerStatus> {
+        self.peer.iter().flat_map(|peers| peers.values())
+    }
+
+    fn peer_destination(
+        &self,
+        address: &str,
+        resolve: impl FnOnce(&str) -> Result<Vec<IpAddr>, String>,
+    ) -> Result<IpAddr, String> {
+        let numeric = address.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+        let name = address.strip_suffix('.').unwrap_or(address);
+        let mut matches = self.peers().filter(|peer| match numeric {
+            Some(ip) => peer.ips().contains(&ip),
+            None => peer.matches_name(name),
+        });
+        let peer = matches.next().ok_or(
+            "address does not name a Tailscale peer. Use its MagicDNS name, node IP, or --host-key FILE",
+        )?;
+        let matches_local_name = numeric.is_none()
+            && self
+                .local_node
+                .as_ref()
+                .is_some_and(|node| node.matches_name(name));
+        if matches.next().is_some() || matches_local_name {
+            return Err("address identifies multiple Tailscale nodes. Use the full MagicDNS name, node IP, or --host-key FILE".into());
+        }
+
+        let addresses = match numeric {
+            Some(ip) => vec![ip],
+            None => resolve(name)?,
+        };
+        if addresses.is_empty() {
+            return Err("worker address has no IP address".into());
+        }
+        if addresses.iter().any(|ip| {
+            let ip = ip.to_canonical();
+            !peer.ips().contains(&ip)
+                || self.local_ips().contains(&ip)
+                || self
+                    .peers()
+                    .filter(|node| node.ips().contains(&ip))
+                    .take(2)
+                    .count()
+                    != 1
+        }) {
+            return Err("worker address does not resolve exclusively to the selected Tailscale peer. Use its node IP or --host-key FILE".into());
+        }
+        let local_ips = self.local_ips();
+        addresses
+            .into_iter()
+            .map(|ip| ip.to_canonical())
+            .find(|ip| {
+                local_ips
+                    .iter()
+                    .any(|local| local.is_ipv4() == ip.is_ipv4())
+            })
+            .ok_or_else(|| {
+                "no worker Tailscale IP with a matching local address family. Use --host-key FILE"
+                    .into()
+            })
+    }
+}
+
+fn parse_tailnet_status(bytes: &[u8]) -> Result<TailnetStatus, String> {
+    let mut status: TailnetStatus = serde_json::from_slice(bytes)
         .map_err(|error| format!("cannot read Tailscale status: {error}"))?;
-    let self_ips = status.tailscale_ips.unwrap_or_default();
-    if status.backend_state != "Running" || self_ips.is_empty() {
+    if status.backend_state != "Running" || status.local_ips().is_empty() {
         return Err("Tailscale is not connected to a tailnet".into());
     }
+    let local_ips = status.tailscale_ips.iter_mut().flatten();
     let peer_ips = status
         .peer
-        .unwrap_or_default()
-        .into_values()
-        .flat_map(|peer| peer.tailscale_ips.unwrap_or_default());
-    Ok((
-        self_ips.into_iter().map(|ip| ip.to_canonical()).collect(),
-        peer_ips.map(|ip| ip.to_canonical()).collect(),
-    ))
+        .iter_mut()
+        .flat_map(|peers| peers.values_mut())
+        .flat_map(|peer| peer.tailscale_ips.iter_mut().flatten());
+    for ip in local_ips.chain(peer_ips) {
+        *ip = ip.to_canonical();
+    }
+    Ok(status)
 }
 
 fn trusted(path: &Path, metadata: &fs::Metadata) -> bool {
@@ -215,12 +309,34 @@ fn read_status(executable: &Path) -> Result<Vec<u8>, String> {
     result
 }
 
-pub(crate) fn tailnet_ips() -> Result<(Vec<IpAddr>, Vec<IpAddr>), String> {
+fn tailnet_status() -> Result<TailnetStatus, String> {
     let executable = TAILSCALE_INSTALLS
         .iter()
         .find_map(|path| installed_tailscale(path))
         .ok_or("cannot find a trusted system installation of the Tailscale CLI")?;
     parse_tailnet_status(&read_status(executable)?)
+}
+
+pub(crate) fn tailnet_ips() -> Result<(Vec<IpAddr>, Vec<IpAddr>), String> {
+    let status = tailnet_status()?;
+    Ok((
+        status.local_ips().to_vec(),
+        status
+            .peers()
+            .flat_map(|peer| peer.ips().iter().copied())
+            .collect(),
+    ))
+}
+
+pub(crate) fn tailnet_host_target(address: &str) -> Result<(Vec<IpAddr>, IpAddr), String> {
+    let status = tailnet_status()?;
+    let selected = status.peer_destination(address, |name| {
+        (name, ENROLLMENT_PORT)
+            .to_socket_addrs()
+            .map(|addresses| addresses.map(|socket| socket.ip()).collect())
+            .map_err(|error| format!("cannot resolve worker address: {error}"))
+    })?;
+    Ok((status.local_ips().to_vec(), selected))
 }
 
 #[cfg(test)]
@@ -236,10 +352,13 @@ mod tests {
             "Peer":{"nodekey:test":{"TailscaleIPs":["100.64.1.3", "fd7a:115c:a1e0::4"],
                 "AllowedIPs":["192.168.4.0/24"]}}
         }"#;
-        let (local, peer) = parse_tailnet_status(status).unwrap();
-        assert_eq!(local, ["100.64.1.2".parse::<IpAddr>().unwrap()]);
+        let status = parse_tailnet_status(status).unwrap();
         assert_eq!(
-            peer,
+            status.local_ips(),
+            ["100.64.1.2".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            status.peers().next().unwrap().ips(),
             [
                 "100.64.1.3".parse::<IpAddr>().unwrap(),
                 "fd7a:115c:a1e0::4".parse().unwrap()
@@ -249,6 +368,127 @@ mod tests {
             br#"{"BackendState":"Stopped","TailscaleIPs":["100.64.1.2"]}"#
         )
         .is_err());
+    }
+
+    fn host_key_topology() -> TailnetStatus {
+        parse_tailnet_status(br#"{
+            "BackendState":"Running", "TailscaleIPs":["100.64.1.2", "fd7a:115c:a1e0::2"],
+            "Self":{"DNSName":"dev.main.ts.net."},
+            "Peer":{
+                "nodekey:fgx":{"DNSName":"fgx.main.ts.net.", "TailscaleIPs":["100.64.1.3", "fd7a:115c:a1e0::3"]},
+                "nodekey:shared":{"DNSName":"fgx.shared.ts.net.", "TailscaleIPs":["100.64.1.4"]},
+                "nodekey:lab":{"DNSName":"lab.main.ts.net.", "TailscaleIPs":["100.64.1.5"]},
+                "nodekey:dev":{"DNSName":"dev.shared.ts.net.", "TailscaleIPs":["100.64.1.6"]}
+            }
+        }"#).unwrap()
+    }
+
+    #[test]
+    fn host_key_target_accepts_exact_names_unique_short_names_and_peer_ips() {
+        let status = host_key_topology();
+        let fgx_v4 = "100.64.1.3".parse::<IpAddr>().unwrap();
+        let fgx_v6 = "fd7a:115c:a1e0::3".parse::<IpAddr>().unwrap();
+        let lab_v4 = "100.64.1.5".parse::<IpAddr>().unwrap();
+        assert_eq!(
+            status
+                .peer_destination("FGX.Main.ts.net.", |name| {
+                    assert_eq!(name, "FGX.Main.ts.net");
+                    Ok(vec![fgx_v6, fgx_v4, fgx_v6])
+                })
+                .unwrap(),
+            fgx_v6
+        );
+        assert_eq!(
+            status
+                .peer_destination("LaB.", |name| {
+                    assert_eq!(name, "LaB");
+                    Ok(vec![lab_v4])
+                })
+                .unwrap(),
+            lab_v4
+        );
+        for numeric in ["100.64.1.3", "::ffff:100.64.1.3"] {
+            assert_eq!(
+                status
+                    .peer_destination(numeric, |_| panic!("resolved numeric address"))
+                    .unwrap(),
+                fgx_v4
+            );
+        }
+    }
+
+    #[test]
+    fn host_key_target_prefers_a_peer_ip_with_a_local_address_family() {
+        let mut status = host_key_topology();
+        status
+            .tailscale_ips
+            .as_mut()
+            .unwrap()
+            .retain(IpAddr::is_ipv4);
+        let ipv4 = "100.64.1.3".parse::<IpAddr>().unwrap();
+        let ipv6 = "fd7a:115c:a1e0::3".parse::<IpAddr>().unwrap();
+        assert_eq!(
+            status
+                .peer_destination("fgx.main.ts.net", |_| Ok(vec![ipv6, ipv4]))
+                .unwrap(),
+            ipv4
+        );
+        assert!(status
+            .peer_destination("fd7a:115c:a1e0::3", |_| panic!("resolved numeric address"))
+            .is_err());
+    }
+
+    #[test]
+    fn host_key_target_rejects_aliases_ambiguous_names_and_wrong_dns_answers() {
+        let status = host_key_topology();
+        for untrusted in [
+            "alias.main.ts.net",
+            "fgx",
+            "dev",
+            "100.64.1.2",
+            "192.168.1.10",
+        ] {
+            assert!(status
+                .peer_destination(untrusted, |_| panic!("resolved {untrusted}"))
+                .is_err());
+        }
+
+        for addresses in [
+            ["100.64.1.3", "100.64.1.4"].as_slice(),
+            ["100.64.1.3", "192.168.1.10"].as_slice(),
+            ["100.64.1.3", "100.64.1.2"].as_slice(),
+            ["100.64.1.4"].as_slice(),
+            [].as_slice(),
+        ] {
+            assert!(
+                status
+                    .peer_destination("fgx.main.ts.net", |_| {
+                        Ok(addresses.iter().map(|ip| ip.parse().unwrap()).collect())
+                    })
+                    .is_err(),
+                "{addresses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_key_target_rejects_ips_with_multiple_reported_owners() {
+        let mut status = host_key_topology();
+        let fgx = "100.64.1.3".parse::<IpAddr>().unwrap();
+        let status_peers = status.peer.as_mut().unwrap();
+        status_peers
+            .get_mut("nodekey:shared")
+            .unwrap()
+            .tailscale_ips
+            .as_mut()
+            .unwrap()
+            .push(fgx);
+        assert!(status
+            .peer_destination("fgx.main.ts.net", |_| Ok(vec![fgx]))
+            .is_err());
+        assert!(status
+            .peer_destination("100.64.1.3", |_| panic!("resolved numeric address"))
+            .is_err());
     }
 
     #[test]

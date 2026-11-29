@@ -610,7 +610,7 @@ controller_status() {
         if exists "$installed_binary"; then
             file_permissions "$installed_binary" 755
             binary_old_hash=$(digest <"$installed_binary") || fail "cannot read $installed_binary"
-            if "$installed_binary" __enrollment-serve --check >/dev/null 2>&1; then
+            if "$installed_binary" __enrollment-serve --check-host-key >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -713,10 +713,12 @@ PLAN
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s to add enrollment support\n' "$installed_binary"
+    printf '  Replace the installed controller at %s to add tailnet host-key discovery\n' "$installed_binary"
 fi
 if [ "$enrollment_loaded" = no ]; then
     printf '  Start the enrollment listener at %s\n' "$enrollment_service"
+elif [ "$binary_action" = upgrade ]; then
+    printf '  Restart the enrollment listener at %s with the replacement controller\n' "$enrollment_service"
 fi
 if [ "$password_redacted" = yes ]; then
     printf '  Verify worker password state with administrator privileges before applying\n'
@@ -793,8 +795,8 @@ stage_input() {
 if [ "$binary_action" != retain ]; then
     stage_input "$binary" "$binary_hash" "$stage/vog-offload"
     chmod 755 "$stage/vog-offload"
-    "$stage/vog-offload" __enrollment-serve --check >/dev/null 2>&1 ||
-        fail 'the supplied controller does not support enrollment'
+    "$stage/vog-offload" __enrollment-serve --check-host-key >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support tailnet host-key discovery'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
@@ -914,8 +916,11 @@ enrollment_status
 if [ "$binary_action" = install ]; then
     publish "$installed_binary" 755 "$stage/vog-offload"
 elif [ "$binary_action" = upgrade ]; then
+    controller_status
     if [ "$enrollment_loaded" = yes ]; then
-        fail 'cannot replace the controller while the enrollment listener is loaded'
+        launchctl bootout "$enrollment_service" || fail 'cannot stop the enrollment listener for upgrade'
+        enrollment_launchd_status
+        [ "$enrollment_loaded" = no ] || fail 'the enrollment listener is still loaded'
     fi
     controller_status
     mv -f "$stage/vog-offload" "$installed_binary" || fail 'cannot replace the installed controller'
@@ -995,6 +1000,6 @@ if [ -z "$planned_group" ]; then
     printf '%s\n' 'Review the host Remote Login access list before enabling access.'
 fi
 printf '%s\n' 'Approve pending access requests on this worker with sudo voff worker authorize submitter.'
-printf '%s\n' 'On each authorized submitter, run voff submitter pair worker with the worker address and independently verified SSH host public key to discover its name.'
+printf '%s\n' 'On each authorized submitter, run voff submitter pair worker with the worker address. Tailnet pairing can discover this worker’s SSH host public key. Use --host-key FILE with an independently verified key if discovery is unavailable.'
 printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
 printf '%s\n' 'Run the lifecycle and isolation checks before admitting jobs.'

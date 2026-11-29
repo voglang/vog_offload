@@ -293,7 +293,8 @@ submitter–worker pair, including two roles on the same machine.
    `voff status --host NAME` checks the resulting connection.
 
 Use this sequence for loopback, local MagicDNS and remote addresses.
-Local discovery may supply the worker host key. Every address still
+Pairing discovers the host key locally or through the identified tailnet
+peer. Every address still
 requires a pending request, explicit worker approval and authenticated
 pairing. The submitter needs only voff and its own credentials. The
 worker administrator can revoke a grant with
@@ -337,9 +338,17 @@ checks. Run `voff submitter provision` and `voff worker provision` on the
 machine taking each role. On the submitter, `voff submitter pair worker`
 uses the address and verified SSH host key to query the authenticated
 worker for its provisioned name. For self-offload, select the local SSH
-server’s public key when all resolved addresses are local. Keep the
-operator’s address in the saved connection. Show that name and address together
-before saving the pairing. An explicit `--worker NAME` checks the name
+server’s public key when all resolved addresses are local. For automatic
+remote discovery, match the entered MagicDNS name or node IP to a unique
+peer in the submitter’s Tailscale status. Query that peer over its tailnet
+interface for the worker’s Ed25519 SSH host public key. Pin the key before
+SSH authentication and contact the verified numeric address for discovery.
+The worker can answer the public-key query without creating a pending
+request or changing a grant. An explicitly supplied, independently verified
+host key takes precedence. Keep the operator’s address and the verified
+key in the saved connection. Show the worker name, address and fingerprint
+before saving. If the selected pairing already has a different pinned
+key, report the conflict and preserve the saved pairing. An explicit `--worker NAME` checks the name
 returned by the authenticated worker.
 
 Revocation removes one submitter’s ability to issue new worker requests

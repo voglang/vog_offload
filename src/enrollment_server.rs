@@ -1,6 +1,7 @@
-//! Unprivileged intake for pending submitter requests.
-use crate::enrollment_network::{EnrollmentReceipt, EnrollmentRequest};
+//! Unprivileged intake for submitter requests and SSH host key discovery.
+use crate::enrollment_network::{EnrollmentReceipt, EnrollmentRequest, HostKeyReply};
 use crate::{access, enrollment_interface, enrollment_network, worker_account_ids};
+use serde::Deserialize;
 use std::{
     collections::HashMap,
     io::{self, Write},
@@ -8,6 +9,20 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostKeyQuery {
+    op: QueryOperation,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum QueryOperation {
+    SshHostKey,
+}
+
+const HOST_KEY_REJECTION: &str = r#"{"error":"worker SSH host public key unavailable"}"#;
 
 pub(super) fn record(
     frame: &[u8],
@@ -19,12 +34,40 @@ pub(super) fn record(
     serde_json::to_string(&EnrollmentReceipt { fingerprint }).map_err(|error| error.to_string())
 }
 
+pub(super) fn respond(
+    frame: &[u8],
+    persist: impl FnOnce(&str, &str) -> Result<String, String>,
+    read_host_key: impl FnOnce() -> Result<String, String>,
+) -> String {
+    // Serde also accepts arrays for derived structs. Both wire messages are
+    // objects with named fields.
+    if !frame.trim_ascii_start().starts_with(b"{") {
+        return enrollment_network::ENROLLMENT_REJECTION.into();
+    }
+    if let Ok(HostKeyQuery {
+        op: QueryOperation::SshHostKey,
+    }) = serde_json::from_slice(frame)
+    {
+        return read_host_key()
+            .ok()
+            .and_then(|host_key| serde_json::to_string(&HostKeyReply { host_key }).ok())
+            .unwrap_or_else(|| HOST_KEY_REJECTION.into());
+    }
+    record(frame, persist).unwrap_or_else(|_| enrollment_network::ENROLLMENT_REJECTION.into())
+}
+
 fn handle(mut stream: TcpStream) {
     if stream.set_nonblocking(false).is_err() {
         return;
     }
     let reply = enrollment_network::read_frame(&mut stream)
-        .and_then(|frame| record(&frame, access::record_enrollment_request))
+        .map(|frame| {
+            respond(
+                &frame,
+                access::record_enrollment_request,
+                access::worker_host_public_key,
+            )
+        })
         .unwrap_or_else(|_| enrollment_network::ENROLLMENT_REJECTION.into());
     if stream
         .set_write_timeout(Some(Duration::from_secs(3)))
@@ -157,5 +200,54 @@ mod tests {
             |_, _| panic!()
         )
         .is_err());
+    }
+
+    #[test]
+    fn host_key_query_returns_only_the_public_key_without_persisting_a_request() {
+        let query = br#"{"op":"ssh-host-key"}"#;
+        assert_eq!(
+            respond(
+                query,
+                |_, _| panic!("host key query wrote an enrollment request"),
+                || { Ok("ssh-ed25519 example".into()) }
+            ),
+            r#"{"host_key":"ssh-ed25519 example"}"#
+        );
+        assert_eq!(
+            respond(query, |_, _| panic!(), || Err("file absent".into())),
+            HOST_KEY_REJECTION
+        );
+        assert_eq!(
+            respond(
+                br#"{"name":"mac2","public_key":"example"}"#,
+                |_, _| Ok("fp".into()),
+                || panic!()
+            ),
+            r#"{"fingerprint":"fp"}"#
+        );
+    }
+
+    #[test]
+    fn malformed_host_key_queries_read_no_file_and_write_no_request() {
+        for frame in [
+            r#"{"op":"ssh-host-key","path":"/anywhere"}"#,
+            r#"{"op":"ssh-host-key","name":"mac2","public_key":"example"}"#,
+            r#"{"op":"ssh-host-key","op":"ssh-host-key"}"#,
+            r#"{"op":"other"}"#,
+            r#"{"op":false}"#,
+            r#"["ssh-host-key"]"#,
+            r#"["mac2","example"]"#,
+            r#"{"op":"ssh-host-key"}{}"#,
+        ] {
+            assert_eq!(
+                respond(
+                    frame.as_bytes(),
+                    |_, _| panic!("malformed query reached intake: {frame}"),
+                    || panic!("malformed query reached the file reader: {frame}")
+                ),
+                enrollment_network::ENROLLMENT_REJECTION,
+                "{frame}"
+            );
+        }
     }
 }

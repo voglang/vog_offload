@@ -59,6 +59,14 @@ if [[ "$1" == __is-local-address ]]; then
     printf '%s\n' "${fixture_address_classification:-unknown}"
     exit "${fixture_address_probe_status:-0}"
 fi
+if [[ "$1" == __tailnet-host-key ]]; then
+    [[ $# == 2 ]]
+    printf '%s\n' "$2" > "$fixture_root/tailnet-key-probe"
+    [[ -n "${fixture_tailnet_ip:-}" ]] || exit 1
+    printf '%s\n' "$fixture_tailnet_ip"
+    awk '{print $1, $2}' "${fixture_tailnet_host_key:-$fixture_host_key}"
+    exit 0
+fi
 [[ $# == 3 && "$1" == __discover-worker && "$3" == fixture-operator ]]
 config=$2
 printf '%s\n' "${config%/*}" > "$fixture_root/probe-path"
@@ -226,9 +234,82 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
         .unwrap();
     assert!(local.status.success(), "{local:?}");
     assert!(String::from_utf8_lossy(&local.stdout).contains("voffworker@127.0.0.1:22"));
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("tailnet-key-probe")).unwrap(),
+        "worker.example\n"
+    );
     assert!(!fixture.home.join(".config/vog-offload/local").exists());
     assert!(!fixture.home.join(".config/vog-offload/remote").exists());
     assert!(!fixture.home.join(".local").exists());
+}
+
+#[test]
+fn tailnet_pairing_uses_the_vetted_ip_for_discovery_and_preserves_the_saved_pin() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let address = "worker.example-tailnet.ts.net";
+    let pairing = |peer: &str| {
+        let mut command = fixture.configured_route("remote", address);
+        command
+            .env("fixture_tailnet_ip", peer)
+            .env("fixture_discovery_address", peer);
+        command
+    };
+    let route = fixture.home.join(".config/vog-offload/remote");
+    for ip in ["100.64.0.9", "fd7a:115c:a1e0::9"] {
+        let preview = pairing(ip).arg("--preview").output().unwrap();
+        assert!(preview.status.success(), "{preview:?}");
+        assert!(preview.stderr.is_empty(), "{preview:?}");
+        let plan = String::from_utf8_lossy(&preview.stdout);
+        assert!(
+            plan.contains(&format!(
+                "Pin the SSH host key from the tailnet peer at {ip}"
+            )),
+            "{plan}"
+        );
+        assert!(plan.contains(&format!("voffworker@{address}:22")), "{plan}");
+        assert!(!route.exists());
+        fixture.assert_probe_cleaned();
+    }
+    let applied = run_in_terminal(&mut pairing("100.64.0.9"), b"y\n");
+    assert!(applied.status.success(), "{applied:?}");
+    let files = ["client.json", "known_hosts", "ssh_config"]
+        .map(|path| (route.join(path), fs::read(route.join(path)).unwrap()));
+    let ssh_config = fs::read_to_string(route.join("ssh_config")).unwrap();
+    assert!(
+        ssh_config.contains(&format!("HostName {address}\n")),
+        "{ssh_config}"
+    );
+
+    let peer = "100.64.0.9\nUser attacker";
+    fs::remove_file(fixture.root.join("probe-path")).unwrap();
+    let malformed = pairing(peer).arg("--preview").output().unwrap();
+    assert!(!malformed.status.success(), "{malformed:?}");
+    assert!(String::from_utf8_lossy(&malformed.stderr)
+        .contains("expected a single Ed25519 host public key"));
+    assert!(!fixture.root.join("probe-path").exists());
+
+    let replacement = fixture.root.join("replacement-host");
+    let generated = Command::new("/usr/bin/ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&replacement)
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let replacement = replacement.with_extension("pub");
+    let rejected = run_in_terminal(
+        pairing("100.64.0.9")
+            .env("fixture_tailnet_host_key", &replacement)
+            .env("fixture_discovery_host_key", &replacement),
+        b"y\n",
+    );
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("existing file differs from the plan")
+    );
+    for (path, contents) in files {
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
 }
 
 #[test]
@@ -277,6 +358,7 @@ fn confirmed_self_addresses_use_the_local_host_key_without_rewriting_the_route()
         ssh_config.contains(&format!("HostName {address}\n")),
         "{ssh_config}"
     );
+    assert!(!fixture.root.join("tailnet-key-probe").exists());
 }
 
 #[test]
@@ -294,6 +376,7 @@ fn explicit_key_skips_address_classification_and_failed_probes_require_a_pin() {
     let explicit = pairing().args(["--host-key", "host.pub"]).output().unwrap();
     assert!(explicit.status.success(), "{explicit:?}");
     assert!(!fixture.root.join("address-probe").exists());
+    assert!(!fixture.root.join("tailnet-key-probe").exists());
 
     let failed = pairing().output().unwrap();
     assert!(!failed.status.success(), "{failed:?}");
@@ -302,6 +385,15 @@ fn explicit_key_skips_address_classification_and_failed_probes_require_a_pin() {
     assert_eq!(
         fs::read_to_string(fixture.root.join("address-probe")).unwrap(),
         "worker.example\n"
+    );
+
+    let fallback = run_in_terminal(&mut pairing(), b"host.pub\n");
+    assert!(fallback.status.success(), "{fallback:?}");
+    let prompts = String::from_utf8_lossy(&fallback.stderr);
+    assert!(prompts.contains("requires --host-key FILE"), "{prompts}");
+    assert!(
+        prompts.contains("Independently verified Ed25519 host public key file"),
+        "{prompts}"
     );
 }
 

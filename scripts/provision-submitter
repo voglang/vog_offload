@@ -13,9 +13,10 @@ identity created by voff submitter provision.
 Supply --address HOST when running without a terminal.
 For loopback and addresses confirmed to belong to this machine, pairing can
 use the local OpenSSH server's Ed25519 host public key. If the local key is
-missing, provide an independently verified key file. Remote or unconfirmed
-addresses always need an independently verified key file. Use --host-key FILE
-to supply the file explicitly.
+missing, provide an independently verified key file. For remote tailnet workers,
+pairing can obtain the key from the enrollment service over the tailnet.
+Use --host-key FILE to supply an independently verified key if automatic
+discovery is unavailable or to choose the key explicitly.
 After the worker administrator approves the access request, pairing connects
 over pinned SSH and verifies the worker's reported name. Supply --worker NAME
 to require a particular name from that connection.
@@ -458,9 +459,28 @@ address_is_local() {
         [[ "$classification" == local ]]
 }
 
+numeric_peer() {
+    local peer=$1 octet groups=()
+    if [[ "$peer" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        IFS=. read -r -a groups <<< "$peer"
+        for octet in "${groups[@]}"; do
+            (( 10#$octet <= 255 )) || return 1
+        done
+        return 0
+    fi
+    [[ "$peer" =~ ^([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$ ]] && return 0
+    [[ "$peer" =~ ^([0-9a-f]{1,4}(:[0-9a-f]{1,4})*)?::([0-9a-f]{1,4}(:[0-9a-f]{1,4})*)?$ ]] || return 1
+    peer=${peer/::/:}
+    peer=${peer#:}
+    peer=${peer%:}
+    [[ -n "$peer" ]] || return 1
+    IFS=: read -r -a groups <<< "$peer"
+    [ "${#groups[@]}" -le 7 ]
+}
+
 read_host_key() {
+    local prompt='Independently verified Ed25519 host public key file' received guidance
     if [[ -z "$host_key" ]]; then
-        local prompt='Independently verified Ed25519 host public key file'
         if address_is_local; then
             host_key=/etc/ssh/ssh_host_ed25519_key.pub
             if present "$host_key"; then
@@ -469,24 +489,37 @@ read_host_key() {
             else
                 local missing_key=$host_key
                 host_key=''
-                local guidance="no local OpenSSH Ed25519 host public key at $missing_key. Supply --host-key FILE"
+                guidance="no local OpenSSH Ed25519 host public key at $missing_key. Supply --host-key FILE"
                 if [[ -t 0 ]]; then printf '%s\n' "$guidance" >&2; fi
                 prompt_missing host_key "$guidance" "$prompt"
             fi
+        elif received=$("${VOFF_PAIR_EXE:?missing worker discovery executable}" __tailnet-host-key "$address" </dev/null && printf '.'); then
+            [[ "$received" = *$'\n.' && "$received" = *$'\n'*$'\n.' ]] ||
+                fail "expected the tailnet peer IP and Ed25519 host public key for $address"
+            received=${received%$'\n.'}
+            discovery_address=${received%%$'\n'*}
+            pinned_key=${received#*$'\n'}
+            numeric_peer "$discovery_address" || fail "invalid tailnet peer IP for $address"
+            [[ "$pinned_key" =~ ^ssh-ed25519\ [A-Za-z0-9+/]{68}$ ]] ||
+                fail "expected a single Ed25519 host public key from the tailnet peer at $address"
+            host_key_source="the tailnet peer at $discovery_address"
         else
-            prompt_missing host_key 'a remote or unconfirmed worker requires --host-key FILE with its independently verified Ed25519 public key' "$prompt"
+            guidance='could not obtain the SSH host key from the tailnet peer. Pairing requires --host-key FILE with an independently verified Ed25519 public key'
+            if [[ -t 0 ]]; then printf '%s\n' "$guidance" >&2; fi
+            prompt_missing host_key "$guidance" "$prompt"
         fi
     fi
-    if [[ "$host_key" != /* ]]; then
-        host_key=$PWD/$host_key
+    if [[ -n "$host_key" ]]; then
+        if [[ "$host_key" != /* ]]; then host_key=$PWD/$host_key; fi
+        [[ -f "$host_key" && -r "$host_key" ]] || fail "expected a readable host public key at $host_key"
+        pinned_key=$(key_fields < "$host_key") || fail "expected a single Ed25519 key in $host_key"
+        host_key_source=$host_key
     fi
-    [[ -f "$host_key" && -r "$host_key" ]] || fail "expected a readable host public key at $host_key"
-    pinned_key=$(key_fields < "$host_key") || fail "expected a single Ed25519 key in $host_key"
-    fingerprint=$(ssh-keygen -E sha256 -lf /dev/stdin <<< "$pinned_key") || fail "invalid SSH host key in $host_key"
+    fingerprint=$(ssh-keygen -E sha256 -lf /dev/stdin <<< "$pinned_key") || fail "invalid SSH host key from $host_key_source"
 }
 
 discover_worker() (
-    local alias=vog-offload-discovery known_hosts ssh_config
+    local alias=vog-offload-discovery known_hosts ssh_config address=${discovery_address:-$address}
     begin_stage "$binding_dir"
     known_hosts=$stage/known_hosts
     ssh_config=$stage/ssh_config
@@ -511,7 +544,7 @@ validate_route_storage() {
 }
 
 add_route() {
-    local alias setup state artifacts known_hosts ssh_config client_config pinned_key fingerprint endpoint reported_worker
+    local alias setup state artifacts known_hosts ssh_config client_config pinned_key host_key_source fingerprint endpoint reported_worker discovery_address=
     check_route_identity
     prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
     if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
@@ -543,7 +576,7 @@ add_route() {
     printf '  Submitter %s (local user %s)\n' "$submitter" "$login"
     printf '  Worker %s at voffworker@%s:22\n' "$worker" "$endpoint"
     printf '  Use submitter identity %s\n' "$identity"
-    printf '  Pin the SSH host key from %s\n  %s\n' "$host_key" "$fingerprint"
+    printf '  Pin the SSH host key from %s\n  %s\n' "$host_key_source" "$fingerprint"
     changes=false
     plan_directory "$setup" 700
     plan_file "$known_hosts" render_known_hosts

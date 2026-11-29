@@ -292,6 +292,14 @@ case "$*" in
         : >"$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-starts"
         ;;
+    'bootout system/org.voglang.voff-enrollment')
+        [ -f "$FIXTURE/account/enrollment-loaded" ]
+        "$FIXTURE/install/vog-offload" __enrollment-serve --check
+        ! "$FIXTURE/install/vog-offload" __enrollment-serve --check-host-key
+        if [ "${FAIL_ENROLLMENT_BOOTOUT-}" = yes ]; then exit 99; fi
+        rm "$FIXTURE/account/enrollment-loaded"
+        printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-stops"
+        ;;
     *) printf '%s\n' "$*" >>"$FIXTURE/account/launchctl-changes"; exit 97 ;;
 esac
 "#,
@@ -805,7 +813,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
 }
 
 #[test]
-fn enrollment_provision_upgrades_an_old_controller_and_resumes_bootstrap() {
+fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap() {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);
     assert!(initial.status.success(), "{initial:?}");
@@ -815,16 +823,10 @@ fn enrollment_provision_upgrades_an_old_controller_and_resumes_bootstrap() {
         .root
         .join("LaunchDaemons/org.voglang.voff-enrollment.plist");
     let loaded = fixture.root.join("account/enrollment-loaded");
+    let stops = fixture.root.join("account/enrollment-stops");
     let ledger = fixture.root.join("install/authorized_keys");
     let ledger_before = fs::read(&ledger).unwrap();
-    for path in [
-        &plist,
-        &loaded,
-        &fixture.root.join("account/enrollment-starts"),
-    ] {
-        fs::remove_file(path).unwrap();
-    }
-    let old_controller = b"#!/bin/sh\nexit 2\n";
+    let old_controller = b"#!/bin/sh\n[ \"$*\" = '__enrollment-serve --check' ]\n";
     fs::write(&controller, old_controller).unwrap();
 
     let preview = fixture
@@ -834,10 +836,23 @@ fn enrollment_provision_upgrades_an_old_controller_and_resumes_bootstrap() {
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    assert!(plan.contains("to add enrollment support"), "{plan}");
+    assert!(plan.contains("to add tailnet host-key discovery"), "{plan}");
     assert!(plan.contains("TCP port 41773 as voffworker"), "{plan}");
+    assert!(plan.contains("Restart the enrollment listener"), "{plan}");
     assert_eq!(fs::read(&controller).unwrap(), old_controller);
-    assert!(!plist.exists());
+    assert!(plist.is_file() && loaded.is_file() && !stops.exists());
+
+    let declined = run_in_terminal(&mut fixture.configured_command(), b"n\n");
+    assert!(declined.status.success(), "{declined:?}");
+    assert_eq!(fs::read(&controller).unwrap(), old_controller);
+    assert!(loaded.is_file() && !stops.exists());
+
+    let not_stopped = fixture.run(Some("FAIL_ENROLLMENT_BOOTOUT"));
+    assert!(!not_stopped.status.success(), "{not_stopped:?}");
+    assert!(String::from_utf8_lossy(&not_stopped.stderr)
+        .contains("cannot stop the enrollment listener for upgrade"));
+    assert_eq!(fs::read(&controller).unwrap(), old_controller);
+    assert!(loaded.is_file() && !stops.exists());
 
     let failed = fixture.run(Some("FAIL_ENROLLMENT_BOOTSTRAP"));
     assert!(!failed.status.success(), "{failed:?}");
@@ -850,6 +865,7 @@ fn enrollment_provision_upgrades_an_old_controller_and_resumes_bootstrap() {
     );
     assert!(plist.is_file());
     assert!(!loaded.exists());
+    assert_eq!(fs::read_to_string(stops).unwrap().lines().count(), 1);
 
     let not_listening = fixture.run(Some("FAIL_ENROLLMENT_LISTEN"));
     assert!(!not_listening.status.success(), "{not_listening:?}");
@@ -871,7 +887,7 @@ fn enrollment_provision_upgrades_an_old_controller_and_resumes_bootstrap() {
     assert!(loaded.is_file());
     assert_eq!(fs::read(&ledger).unwrap(), ledger_before);
     let starts = fs::read_to_string(fixture.root.join("account/enrollment-starts")).unwrap();
-    assert_eq!(starts.lines().count(), 1, "{starts}");
+    assert_eq!(starts.lines().count(), 2, "{starts}");
     let existing = fixture.run(None);
     assert!(existing.status.success(), "{existing:?}");
     assert!(String::from_utf8_lossy(&existing.stdout).contains("No changes applied."));

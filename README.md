@@ -184,9 +184,17 @@ copy on your path.
 
 5. On the submitter, pair with the worker. Pairing verifies the worker SSH
    host key and asks the authenticated worker for its name. Self-offload
-   uses the local SSH host public key when the address resolves entirely
-   to this machine. For a remote worker, supply its independently verified
-   host public key with `--host-key FILE`. Review the pairing before saving.
+   reads this Mac’s SSH host public key. For a remote worker, enter its
+   MagicDNS name or Tailscale node IP. The submitter identifies the peer
+   using Tailscale, asks its enrollment service for the SSH host public
+   key, then checks that key during the SSH connection. Review the worker
+   name, address and fingerprint before saving.
+
+   For an address outside this lookup or a worker with an older enrollment
+   service, `--host-key FILE` accepts an independently verified copy of
+   the worker’s Ed25519 host public key. To enable automatic lookup on an
+   existing worker, rerun `sudo voff worker provision` with the updated
+   binary.
 
    ```sh
    voff submitter pair worker --address WORKER_ADDRESS

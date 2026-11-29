@@ -210,7 +210,7 @@ pub(crate) fn read_public_key(path: &str) -> Result<String, String> {
     normalize_key(&raw)
 }
 
-fn normalize_key(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_key(raw: &str) -> Result<String, String> {
     let mut fields = raw
         .trim_end_matches("\r\n")
         .trim_end_matches('\n')
@@ -221,6 +221,48 @@ fn normalize_key(raw: &str) -> Result<String, String> {
         }
     }
     Err("--public-key must contain one raw Ed25519 OpenSSH public key".into())
+}
+
+pub(crate) fn worker_host_public_key() -> Result<String, String> {
+    // macOS maps /etc to /private/etc through a system symlink. Use the
+    // fixed physical path so that no symlinks need to be accepted.
+    #[cfg(target_os = "macos")]
+    let path = Path::new("/private/etc/ssh/ssh_host_ed25519_key.pub");
+    #[cfg(not(target_os = "macos"))]
+    let path = Path::new("/etc/ssh/ssh_host_ed25519_key.pub");
+
+    let parents: Vec<_> = path.ancestors().skip(1).collect();
+    for directory in parents.into_iter().rev() {
+        let metadata = fs::symlink_metadata(directory).map_err(io_error)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err("unsafe directory containing the worker SSH host public key".into());
+        }
+        no_acl(directory)?;
+    }
+    read_host_public_key(path, 0)
+}
+
+fn read_host_public_key(path: &Path, owner: u32) -> Result<String, String> {
+    let public_file = |metadata: &Metadata| {
+        metadata.is_file()
+            && metadata.uid() == owner
+            && matches!(metadata.mode() & 0o7777, 0o644 | 0o444)
+            && metadata.nlink() == 1
+    };
+    // Check before opening special files and recheck the opened descriptor.
+    if !public_file(&fs::symlink_metadata(path).map_err(io_error)?) {
+        return Err("unsafe worker SSH host public key file".into());
+    }
+    let file = nofollow(path)?;
+    if !public_file(&file.metadata().map_err(io_error)?) || !authorization::safe_acl(&file, true) {
+        return Err("unsafe worker SSH host public key file".into());
+    }
+    let raw = limited_read(file, KEY_LIMIT)?;
+    let mut key = normalize_key(&raw).map_err(|_| {
+        "worker SSH host public key must contain one raw Ed25519 OpenSSH public key"
+    })?;
+    key.pop(); // Exclude the key line delimiter from the JSON field.
+    Ok(key)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -943,6 +985,45 @@ mod tests {
         assert!(normalize_key(&format!("restrict {line}\n")).is_err());
         assert!(normalize_key(&format!("{line}=\n")).is_err());
         assert!(normalize_key(&format!("{KEY_TYPE} {}\n", "A".repeat(68))).is_err());
+    }
+
+    #[test]
+    fn host_key_reader_returns_only_a_safe_canonical_public_key() {
+        let fixture = Fixture::new();
+        let owner = fs::metadata(&fixture.0).unwrap().uid();
+        let path = fixture.0.join("ssh_host_ed25519_key.pub");
+        assert!(read_host_public_key(&path, owner).is_err());
+        let public_key = format!("{KEY_TYPE} {ALICE}");
+        fs::write(&path, format!("{public_key} root@fixture\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_host_public_key(&path, owner).unwrap(), public_key);
+        assert!(read_host_public_key(&path, owner.wrapping_add(1)).is_err());
+        for mode in [0o666, 0o600] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(read_host_public_key(&path, owner).is_err());
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        for invalid in [
+            format!("{public_key}\n{public_key}\n"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n".into(),
+            "ssh-ed25519 malformed\n".into(),
+            format!("{public_key} {}\n", "x".repeat(KEY_LIMIT as usize)),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(read_host_public_key(&path, owner).is_err());
+        }
+        fs::write(&path, format!("{public_key}\n")).unwrap();
+        let alias = fixture.0.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_host_public_key(&path, owner).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&alias, &path).unwrap();
+        assert!(read_host_public_key(&path, owner).is_err());
+        fs::remove_file(&path).unwrap();
+        let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        assert!(read_host_public_key(&path, owner).is_err());
+        assert!(read_host_public_key(&fixture.0, owner).is_err());
     }
 
     #[test]
