@@ -753,6 +753,11 @@ fn worker_prompts_for_missing_installation_inputs_and_stops_before_writing() {
     assert!(plan.contains("Preview only"), "{plan}");
     assert!(!plan.contains("Apply this plan?"), "{plan}");
 
+    let from_flags = run_in_terminal(fixture.configured_command().arg("--preview"), b"");
+    assert!(from_flags.status.success(), "{from_flags:?}");
+    assert!(from_flags.stderr.is_empty(), "{from_flags:?}");
+    assert_eq!(preview.stdout, from_flags.stdout);
+
     let declined = run_in_terminal(&mut fixture.command(), b"FGX-test\n/usr/bin/true\nn\n");
     assert!(declined.status.success(), "{declined:?}");
     let prompts = String::from_utf8_lossy(&declined.stderr);
