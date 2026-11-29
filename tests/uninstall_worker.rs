@@ -915,6 +915,40 @@ fn archives_to_an_explicit_directory_containing_spaces() {
 }
 
 #[test]
+fn relative_archive_directory_uses_the_callers_original_working_directory() {
+    let worker = Worker::new("voffworker", None);
+    let caller_directory = worker.root.join("operator");
+    let destination = caller_directory.join("private archives");
+    let args = ["--archive-dir", "private archives", "--preview"];
+    let preview = worker
+        .command(&args)
+        .current_dir("/")
+        .env("VOFF_UNINSTALL_CALLER_DIRECTORY", &caller_directory)
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(
+        planned_archive(&preview).parent(),
+        Some(destination.as_path())
+    );
+
+    let missing = worker
+        .command(&args)
+        .current_dir("/")
+        .env("VOFF_UNINSTALL_CALLER_DIRECTORY", "")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        error.contains("the original working directory is unavailable"),
+        "{error}"
+    );
+    assert!(!destination.exists());
+    assert_active(&worker);
+}
+
+#[test]
 fn resolves_an_interactive_archive_directory_against_the_operator_home() {
     let worker = Worker::new("voffworker", None);
     let destination = worker.root.join("operator/private archives");

@@ -889,7 +889,7 @@ resolve_directory() {
 }
 
 resolve_archive_base() {
-    local requested_base=$1 parent leaf
+    local requested_base=$1 parent leaf caller_directory
     case "$requested_base" in
         ''|'~'|'~/'*)
             read_operator_home
@@ -900,7 +900,12 @@ resolve_archive_base() {
             esac
             ;;
         /*) ;;
-        *) requested_base=$PWD/$requested_base ;;
+        *)
+            caller_directory=${VOFF_UNINSTALL_CALLER_DIRECTORY-$PWD}
+            [ -n "$caller_directory" ] ||
+                fail 'the original working directory is unavailable. Use an absolute archive path or a path starting with ~/'
+            requested_base=$caller_directory/$requested_base
+            ;;
     esac
     validate_archive_path "$requested_base"
     while [[ "$requested_base" != / && "$requested_base" = */ ]]; do

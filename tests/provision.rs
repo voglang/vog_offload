@@ -396,6 +396,41 @@ fn voff_offers_worker_uninstall_help_without_shell_startup_files() {
 }
 
 #[test]
+fn provisioning_and_uninstall_start_from_a_deleted_working_directory() {
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("working-directory");
+
+    for (role, action) in [
+        ("worker", "provision"),
+        ("worker", "uninstall"),
+        ("submitter", "provision"),
+    ] {
+        fs::create_dir(&directory).unwrap();
+        // Remove the child shell's working directory before it execs the CLI.
+        let output = Command::new("/bin/bash")
+            .current_dir(&directory)
+            .env_clear()
+            .args([
+                "-c",
+                "/bin/rmdir \"$1\" && shift && exec \"$@\"",
+                "voff-test",
+            ])
+            .arg(&directory)
+            .args([env!("CARGO_BIN_EXE_voff"), role, action, "--help"])
+            .output()
+            .unwrap();
+        assert!(!directory.exists());
+        assert!(output.status.success(), "{role} {action}: {output:?}");
+        assert!(output.stderr.is_empty(), "{role} {action}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            help.starts_with(&format!("Usage: voff {role} {action}")),
+            "{help}"
+        );
+    }
+}
+
+#[test]
 fn rejects_an_unknown_worker_option() {
     let output = Command::new(env!("CARGO_BIN_EXE_voff"))
         .args(["worker", "provision", "--unsupported-option"])

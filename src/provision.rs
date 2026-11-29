@@ -25,6 +25,7 @@ fn shell(script: &str, command_name: &str) -> Command {
 
 fn worker_admin_shell(script: &str, name: &str) -> Command {
     let mut command = shell(script, name);
+    command.current_dir("/");
     // Both admin commands cross into the invoking user's filesystem as that user.
     if unsafe { libc::geteuid() } == 0 {
         if let Ok(uid) = env::var("SUDO_UID") {
@@ -52,7 +53,10 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
 }
 
 pub(crate) fn uninstall_worker(args: &[OsString]) -> Result<(), String> {
+    // Relative archive paths are anchored to the caller's directory when available.
+    let caller_directory = env::current_dir().unwrap_or_default();
     let error = worker_admin_shell(UNINSTALL_SCRIPT, "voff worker uninstall")
+        .env("VOFF_UNINSTALL_CALLER_DIRECTORY", caller_directory)
         .args(args)
         .exec();
     Err(format!("start worker uninstall: {error}"))
@@ -79,6 +83,8 @@ pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> 
         let executable =
             env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
         command.env("VOFF_PAIR_EXE", executable).arg("--route-only");
+    } else {
+        command.current_dir("/");
     }
     let error = command.args(args).exec();
     let action = if pairing {
