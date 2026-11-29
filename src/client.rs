@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) mod execution;
 pub(super) mod logs;
 pub(super) mod snapshot;
 
@@ -1221,6 +1222,11 @@ fn public_job(
         "file_count",
         "snapshot_bytes",
         "cleaned_ms",
+        "mode",
+        "policy_sha256",
+        "outputs",
+        "collected_ms",
+        "output_manifest_sha256",
     ] {
         if let Some(value) = value.get(field) {
             view.insert(field.into(), value.clone());

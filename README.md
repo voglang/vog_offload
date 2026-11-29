@@ -5,11 +5,10 @@ worker, tracks the job across disconnects, and retrieves verified results.
 Surplex is the working proof of concept. This repository starts with the
 requirements learned from using it for builds, reviews and blind evals.
 
-The first Rust implementation exercises the lifecycle of two synthetic
-builds. Provisioning supports submitters on macOS and Linux and workers
-on macOS. General workload submission and provider smokes belong to
-later work. The [design and acceptance criteria](DESIGN.md) describe
-the intended service.
+Authorized submitters can stage snapshots, execute standard commands and
+collect verified outputs. Provisioning supports submitters on macOS and
+Linux and workers on macOS. The [design and acceptance criteria](DESIGN.md)
+describe the planned model broker and provider smokes.
 
 ## Build and test
 
@@ -33,12 +32,16 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Worker, as administrator | `sudo voff worker uninstall` | Choose whether to archive or delete job data, then retire the local worker. |
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
+| Worker, as administrator | `sudo voff worker authorize submitter --name NAME --mode llm` | Grant model access to an authorized submitter. Use `revoke` with the same flags to withdraw model access. |
 | Submitter | `voff submitter provision` | Create or verify this machine’s submitter name and SSH key pair. |
 | Submitter | `voff submitter share-key` | Send the provisioned name and public key to a worker for approval. |
 | Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
 | Submitter | `voff status JOB_ID` | Inspect one job and its retained execution record. |
 | Submitter | `voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME` | Upload and verify a snapshot. |
+| Submitter | `voff exec JOB_ID --output PATH -- PROGRAM ARG...` | Start a standard job and print its worker receipt. Repeat `--output` for additional files. |
+| Submitter | `voff collect JOB_ID --dest DIRECTORY` | Save and verify the declared output files. |
+| Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
 | Submitter | `voff discard JOB_ID` | Remove a staged snapshot and retain its receipt. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
@@ -48,8 +51,7 @@ With one paired worker, `voff status` and `voff smoke` find its
 configuration automatically. With several, select one with
 `--host NAME`. Use `--config CLIENT.json` for an external configuration.
 The restricted SSH endpoint uses `worker` internally and the controller
-starts `execute` for an accepted lifecycle job. General command dispatch
-and cancellation of running jobs are planned.
+starts a detached controller for each accepted execution.
 
 ## Stage an eval snapshot
 
@@ -75,10 +77,34 @@ voff status "$JOB_ID" --host FGX
 If the connection drops, check the job's status. `staging` indicates an
 active upload and `stage_interrupted` means the worker retained the
 reservation for a retry. Retry with the same ID, files and attribution.
-The stage command returns a JSON receipt. To remove this snapshot when
-finished with it, run `voff discard "$JOB_ID" --host FGX`. A later turn
-uses a fresh ID. The current snapshot commands move data only. The
-built-in lifecycle fixture remains the worker's executable workload.
+The stage command returns a JSON receipt. To remove an unlaunched snapshot, run
+`voff discard "$JOB_ID" --host FGX`. A later turn uses a fresh ID.
+
+## Execute and collect
+
+On an upgraded worker, every authorized submitter can run standard
+commands. Existing pairings gain this capability when the administrator
+applies the provisioning plan. The default mode runs commands inside
+nono with network access blocked. Each job runs in its staged workspace.
+
+```sh
+voff exec "$JOB_ID" --host FGX --output result.json -- /bin/sh job.sh
+voff status "$JOB_ID" --host FGX
+voff collect "$JOB_ID" --host FGX --dest ./results
+```
+
+Run the collection command after status reports `completed`. Repeating
+the same dispatch after a lost reply returns the existing execution.
+Collection reads only the declared regular files. After verifying the
+local results, use the **output** manifest digest from collection with
+`voff clean "$JOB_ID" --host FGX --digest "$OUTPUT_SHA256"`. The job
+receipt remains available.
+
+LLM access requires a separate worker-admin decision for each submitter.
+Grant it with `sudo voff worker authorize submitter --name NAME --mode llm`
+and withdraw it with `sudo voff worker revoke submitter --name NAME --mode llm`.
+Model jobs also require a credential broker. This release implements
+the grant and rejects LLM dispatch while broker execution is unavailable.
 
 ## Inspect the local worker
 

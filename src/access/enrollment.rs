@@ -173,6 +173,7 @@ impl PendingRequest {
             name: self.name.clone(),
             key: Some(self.blob.clone()),
             expiry: expiry.map(str::to_owned),
+            llm: None,
         }
     }
 }

@@ -25,6 +25,9 @@ On the submitter
   voff logs JOB_ID [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--host NAME] [--config CLIENT.json]
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--output RELPATH]... -- PROGRAM [ARG...]
+  voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
+  voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
@@ -33,10 +36,14 @@ On the worker as administrator
   sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
   sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT] [--expires YYYYMMDDHHMMSSZ] [--preview]
   sudo voff worker revoke submitter [--name NAME] [--preview]
+  sudo voff worker authorize submitter --name NAME --mode llm [--preview]
+  sudo voff worker revoke submitter --name NAME --mode llm [--preview]
 
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 Logs shows retained stdout and stderr for one job.
 Stage saves a directory snapshot. Discard removes a staged snapshot and keeps its receipt.
+Exec starts a staged snapshot. Collect verifies declared outputs. Clean retires the
+worker's workspace after verified collection.
 With one paired worker, job commands use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 
@@ -87,6 +94,33 @@ receipt as JSON. Use a new job ID to stage another snapshot.
 
   voff discard 0123456789abcdef0123456789abcdef --host lab";
 
+const EXEC_USAGE: &str = "\
+Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
+                 [--mode standard|llm] [--output RELPATH]... -- PROGRAM [ARG...]
+
+Run a staged snapshot and print the worker's accepted job receipt. Standard mode
+is the default. LLM execution requires worker support and an explicit grant.
+Repeat the same job ID and request after a lost reply. The worker rejects a
+different command or output list for the same execution.
+
+  voff exec 0123456789abcdef0123456789abcdef --output result.txt -- /bin/cp input.txt result.txt";
+
+const COLLECT_USAGE: &str = "\
+Usage: voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
+
+Verify declared outputs and publish them to a new directory. If the directory
+already exists, verify that its contents match the outputs. The JSON receipt
+includes the manifest_sha256 for voff clean.
+The destination parent must exist and be protected from other users' writes.
+
+  voff collect 0123456789abcdef0123456789abcdef --dest ./outputs";
+
+const CLEAN_USAGE: &str = "\
+Usage: voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
+
+Remove the worker's collected workspace and retain its job receipt. Use the
+manifest_sha256 printed by verified collection as --digest.";
+
 const SUBMITTER_USAGE: &str = "\
 Run on the submitter as the regular user.
   voff submitter provision --help
@@ -102,7 +136,11 @@ Run on the worker as administrator.
   voff worker status --help
   voff worker uninstall --help
   sudo voff worker authorize submitter --help
-  sudo voff worker revoke submitter --help";
+  sudo voff worker revoke submitter --help
+
+Grant or withdraw LLM mode on an active submitter binding.
+  sudo voff worker authorize submitter --name NAME --mode llm [--preview]
+  sudo voff worker revoke submitter --name NAME --mode llm [--preview]";
 
 const WORKER_STATUS_USAGE: &str = "\
 List active, inactive, and uncertain jobs for all submitters on this worker.
@@ -255,12 +293,80 @@ fn stage_directory(directory: &str, args: &[String]) -> Result<(), String> {
     )
 }
 
+fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
+    let separator = args
+        .iter()
+        .position(|arg| arg == "--")
+        .ok_or_else(|| format!("separate the command with --\n{EXEC_USAGE}"))?;
+    let (options, argv) = args.split_at(separator);
+    let (pairs, remainder) = options.as_chunks::<2>();
+    if let [flag] = remainder {
+        return Err(format!("{flag} needs a value\n{EXEC_USAGE}"));
+    }
+    let (mut config, mut host, mut mode) = (None, None, None);
+    let mut outputs = Vec::new();
+    for [flag, value] in pairs {
+        let slot = match flag.as_str() {
+            "--config" => &mut config,
+            "--host" => &mut host,
+            "--mode" => &mut mode,
+            "--output" => {
+                outputs.push(value.as_str());
+                continue;
+            }
+            _ => return Err(format!("unknown option {flag}\n{EXEC_USAGE}")),
+        };
+        once(slot, value, flag)?;
+    }
+    client::execution::execute(
+        config.map(Path::new),
+        host,
+        id,
+        mode.unwrap_or("standard"),
+        &outputs,
+        &argv[1..],
+    )
+}
+
+fn collect_or_clean(command: &str, id: &str, args: &[String]) -> Result<(), String> {
+    let (required, usage) = if command == "collect" {
+        ("--dest", COLLECT_USAGE)
+    } else {
+        ("--digest", CLEAN_USAGE)
+    };
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if let [flag] = remainder {
+        return Err(format!("{flag} needs a value\n{usage}"));
+    }
+    let (mut config, mut host, mut parameter) = (None, None, None);
+    for [flag, value] in pairs {
+        let slot = match flag.as_str() {
+            "--config" => &mut config,
+            "--host" => &mut host,
+            flag if flag == required => &mut parameter,
+            _ => return Err(format!("unknown option {flag}\n{usage}")),
+        };
+        once(slot, value, flag)?;
+    }
+    let parameter = parameter.ok_or_else(|| format!("missing {required}\n{usage}"))?;
+    if command == "collect" {
+        client::execution::collect(config.map(Path::new), host, id, Path::new(parameter))
+    } else {
+        client::execution::clean(config.map(Path::new), host, id, parameter)
+    }
+}
+
 fn run(args: &[String], program: &str) -> Result<(), String> {
     match args {
         [] => println!("{USAGE}"),
         [arg] if is_help(arg) => println!("{USAGE}"),
         [arg] if arg == "--version" => println!("{program} {}", env!("CARGO_PKG_VERSION")),
-        [arg] if matches!(arg.as_str(), "__check-job-logs" | "__check-snapshot-stage") => {
+        [arg]
+            if matches!(
+                arg.as_str(),
+                "__check-job-logs" | "__check-snapshot-stage" | "__check-standard-exec"
+            ) =>
+        {
             return Ok(())
         }
         [role] if role == "worker" => println!("{WORKER_USAGE}"),
@@ -382,6 +488,24 @@ fn run(args: &[String], program: &str) -> Result<(), String> {
                 return client::snapshot::discard(args.config, args.host, id);
             }
         }
+        [cmd, args @ ..] if matches!(cmd.as_str(), "exec" | "collect" | "clean") => {
+            let usage = match cmd.as_str() {
+                "exec" => EXEC_USAGE,
+                "collect" => COLLECT_USAGE,
+                _ => CLEAN_USAGE,
+            };
+            let (id, opts) = leading_positional(args);
+            if matches!(opts, [flag] if is_help(flag)) {
+                println!("{usage}");
+            } else {
+                let id = id.ok_or_else(|| format!("missing JOB_ID\n{usage}"))?;
+                return if cmd == "exec" {
+                    exec_job(id, opts)
+                } else {
+                    collect_or_clean(cmd, id, opts)
+                };
+            }
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -482,6 +606,44 @@ mod tests {
             .unwrap_err()
             .contains("32 lowercase"));
         assert!(run_args(&["__check-snapshot-stage", "extra"]).is_err());
+    }
+
+    #[test]
+    fn execution_commands_validate_required_arguments_before_contacting_a_worker() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args, "voff")
+        };
+        for cmd in ["exec", "collect", "clean"] {
+            assert!(run_args(&[cmd, "--help"]).is_ok());
+        }
+        assert!(run_args(&["__check-standard-exec"]).is_ok());
+        assert!(run_args(&["__check-standard-exec", "extra"]).is_err());
+        for (args, message) in [
+            (
+                vec!["exec", id, "/bin/true"],
+                "separate the command with --",
+            ),
+            (vec!["exec", id, "--"], "supply a program"),
+            (
+                vec!["exec", id, "--mode", "unknown", "--", "/bin/true"],
+                "--mode must be standard or llm",
+            ),
+            (vec!["collect", id], "missing --dest"),
+            (
+                vec!["collect", "invalid", "--dest", "/missing"],
+                "32 lowercase hexadecimal",
+            ),
+            (vec!["clean", id], "missing --digest"),
+            (
+                vec!["clean", id, "--digest", "invalid"],
+                "--digest must be the 64 lowercase",
+            ),
+        ] {
+            let error = run_args(&args).unwrap_err();
+            assert!(error.contains(message), "{args:?}: {error}");
+        }
     }
 
     #[test]

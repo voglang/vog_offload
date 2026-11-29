@@ -118,8 +118,14 @@ Select the worker with `--host NAME`. On success, parse the JSON object
 on stdout and record the manifest SHA-256 with the job ID. After a lost
 reply, query `voff status JOB_ID --host NAME`; retry the same upload if
 needed. Use `voff discard JOB_ID --host NAME` to retire staged data.
-General dispatch, declared-output collection and event watch still need
-implementations before the rehearsal can switch backends.
+For a standard job, dispatch with
+`voff exec JOB_ID --output PATH -- PROGRAM ARG...`. Supply each output path
+at dispatch. Once status reports `completed`, run `voff collect JOB_ID --dest DIRECTORY`. Collection can
+be retried independently of execution. Use the verified output manifest
+digest for `voff clean JOB_ID --digest SHA256`. The worker automatically
+admits standard jobs from authorized submitters. Model stages require
+an explicit LLM grant and a working broker. Brokered execution and the
+resumable event watch remain outstanding for the rehearsal.
 
 For item 2, allocate a fresh job ID per turn and carry forward the
 verified Git pack, packet and resume transcript required by that turn.
@@ -128,6 +134,5 @@ exercise the checkpoint-to-continue handoff before a paid replay.
 
 ## Open questions for the voff session
 
-- Which command and JSON shape should the harness target for dispatch,
-  watch and collect? Is there a target date for the job-submission
-  milestone?
+- What cursor and event fields should the harness persist so its watcher
+  can catch up after a disconnect?

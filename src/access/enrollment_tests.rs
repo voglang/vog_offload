@@ -153,7 +153,9 @@ fn approval_uses_the_confirmed_key_and_checks_for_an_intervening_revocation() {
     queue.publish(&inbox).unwrap();
     let (contents, _) = ledger.snapshot().unwrap();
     assert_eq!(
-        super::super::resolve(&contents, &auth, &now().unwrap()).unwrap(),
+        super::super::resolve(&contents, &auth, &now().unwrap())
+            .unwrap()
+            .name,
         "alice"
     );
     assert_eq!(queue.read().unwrap().requests[0].blob, OTHER);
@@ -167,6 +169,7 @@ fn approval_uses_the_confirmed_key_and_checks_for_an_intervening_revocation() {
         name: "alice".into(),
         key: None,
         expiry: None,
+        llm: None,
     };
     apply_plan(&ledger, &revoke, &revoke.plan(&ledger).unwrap().token).unwrap();
     assert!(apply_plan(&ledger, &grant, &stale.token).is_err());

@@ -63,12 +63,6 @@ impl Binding {
         if !hex(manifest_sha256, 64) {
             return Err("invalid manifest SHA-256".into());
         }
-        let requested_by_field = request.get("requested_by").ok_or("missing requested_by")?;
-        let requested_by = if requested_by_field.is_null() {
-            None
-        } else {
-            Some(display(request, "requested_by", 120)?.to_owned())
-        };
         Ok(Self {
             id: job_id(request)?.to_owned(),
             worker: config.worker.clone(),
@@ -76,7 +70,7 @@ impl Binding {
             submitter: submitter.to_owned(),
             topic: display(request, "topic", 120)?.to_owned(),
             reason: display(request, "reason", 480)?.to_owned(),
-            requested_by,
+            requested_by: Some(display(request, "requested_by", 120)?.to_owned()),
             manifest_sha256: manifest_sha256.to_owned(),
             manifest_bytes,
         })
@@ -163,6 +157,45 @@ fn remove_promoted_workspace(path: &Path, reservation: &Reservation) -> Result<(
     Ok(())
 }
 
+fn checked_reservation(config: &Config, submitter: &str, id: &str) -> Result<Reservation, String> {
+    let reservation = owned_reservation(&config.control(id), submitter)?.ok_or(UNAVAILABLE)?;
+    reservation.binding.check_worker(config, id)?;
+    Ok(reservation)
+}
+
+pub(super) fn verify_workspace(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    pinned: Option<&fs::Metadata>,
+) -> Result<(), String> {
+    let reservation = checked_reservation(config, submitter, id)?;
+    if reservation.discard_ms.is_some() {
+        return Err("conflict: snapshot has been discarded".into());
+    }
+    let workspace = config.workspace(id);
+    if !promoted_workspace_exists(&workspace, &reservation)? {
+        return Err("snapshot workspace is missing".into());
+    }
+    if let Some(pinned) = pinned {
+        if !pinned.is_dir()
+            || reservation.promotion.as_ref() != Some(&WorkspaceIdentity::from(pinned))
+        {
+            return Err("opened workspace does not belong to the snapshot promotion".into());
+        }
+    }
+    private_dir(&workspace, false)
+}
+
+pub(super) fn remove_owned_workspace(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+) -> Result<(), String> {
+    let reservation = checked_reservation(config, submitter, id)?;
+    remove_promoted_workspace(&config.workspace(id), &reservation)
+}
+
 fn snapshot_receipt(
     config: &Config,
     submitter: &str,
@@ -223,9 +256,7 @@ pub(super) fn unpublished(
 }
 
 pub(super) fn discard_pending(config: &Config, submitter: &str, id: &str) -> Result<bool, String> {
-    let reservation = owned_reservation(&config.control(id), submitter)?
-        .ok_or("missing snapshot reservation")?;
-    reservation.binding.check_worker(config, id)?;
+    let reservation = checked_reservation(config, submitter, id)?;
     Ok(reservation.discard_ms.is_some())
 }
 

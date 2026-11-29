@@ -13,6 +13,7 @@ use std::path::{Component, Path};
 pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 32_768;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT_CHUNK: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_COMPONENTS: usize = 128;
 const MAX_DIRECTORIES: usize = 32_768;
@@ -40,20 +41,8 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if manifest.files.len() > MAX_FILES {
         return Err("snapshot contains too many files".into());
     }
-    let mut previous = None;
     let mut total = 0;
-    let mut directory_count = 0;
-    // Each node is keyed by its parent and folded component. Keeping original
-    // spellings catches directory aliases even when no file paths match in full.
-    let mut nodes: HashMap<(usize, String), (usize, &str, bool)> = HashMap::new();
     for file in &manifest.files {
-        if file.path.len() > MAX_PATH_BYTES || file.path.split('/').count() > MAX_COMPONENTS {
-            return Err("snapshot path exceeds the path length or component depth limit".into());
-        }
-        if previous.is_some_and(|path: &str| path >= file.path.as_str()) {
-            return Err("snapshot paths must be sorted and unique".into());
-        }
-        previous = Some(file.path.as_str());
         if file.sha256.len() != 64
             || !file
                 .sha256
@@ -63,12 +52,44 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
             return Err(format!("invalid SHA-256 for snapshot file {:?}", file.path));
         }
         total = add_size(total, file.size)?;
+    }
+    validate_paths_in_order(manifest.files.iter().map(|file| file.path.as_str()))
+}
+
+pub(crate) fn validate_paths(paths: &[String]) -> Result<(), String> {
+    if paths.len() > MAX_FILES {
+        return Err("snapshot contains too many files".into());
+    }
+    let mut paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    paths.sort_unstable();
+    validate_paths_in_order(paths)
+}
+
+fn validate_path(path: &str) -> Result<(), String> {
+    if path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_COMPONENTS {
+        return Err("snapshot path exceeds the path length or component depth limit".into());
+    }
+    if !path.split('/').all(valid_component) {
+        return Err(format!("invalid snapshot path {path:?}"));
+    }
+    Ok(())
+}
+
+fn validate_paths_in_order<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut previous = None;
+    let mut directory_count = 0;
+    // Each node is keyed by its parent and folded component. Keeping original
+    // spellings catches directory aliases even when no file paths match in full.
+    let mut nodes: HashMap<(usize, String), (usize, &str, bool)> = HashMap::new();
+    for path in paths {
+        validate_path(path)?;
+        if previous.is_some_and(|previous: &str| previous >= path) {
+            return Err("snapshot paths must be sorted and unique".into());
+        }
+        previous = Some(path);
         let mut parent = 0;
-        let mut parts = file.path.split('/').peekable();
+        let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
-            if !valid_component(name) {
-                return Err(format!("invalid snapshot path {:?}", file.path));
-            }
             let next_node = nodes.len() + 1;
             let is_file = parts.peek().is_none();
             match nodes.entry((parent, name.to_ascii_lowercase())) {
@@ -86,8 +107,7 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
                     let &(id, spelling, existing_file) = node.get();
                     if existing_file || is_file || spelling != name {
                         return Err(format!(
-                            "snapshot path conflicts with another entry: {:?}",
-                            file.path
+                            "snapshot path conflicts with another entry: {path:?}"
                         ));
                     }
                     parent = id;
@@ -98,7 +118,7 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-fn add_size(current: u64, additional: u64) -> Result<u64, String> {
+pub(crate) fn add_size(current: u64, additional: u64) -> Result<u64, String> {
     current
         .checked_add(additional)
         .filter(|size| *size <= MAX_TOTAL_BYTES)
@@ -124,7 +144,7 @@ fn directory_at(parent: RawFd, name: &OsStr) -> io::Result<File> {
     open_at(parent, &CString::new(name.as_bytes())?, libc::O_DIRECTORY)
 }
 
-fn open_root(root: &Path) -> Result<File, String> {
+pub(crate) fn open_root(root: &Path) -> Result<File, String> {
     let open = || -> io::Result<File> {
         // Resolve caller-selected parent aliases such as macOS /tmp. Every
         // subsequent open, including the source directory itself, refuses links.
@@ -254,11 +274,11 @@ fn open_observed(
     Ok((file, metadata))
 }
 
-fn executable(metadata: &Metadata) -> bool {
+pub(crate) fn executable(metadata: &Metadata) -> bool {
     metadata.mode() & 0o111 != 0
 }
 
-fn read_file(
+pub(crate) fn read_file(
     mut file: File,
     metadata: &Metadata,
     buffer: &mut [u8],
@@ -277,6 +297,7 @@ fn read_file(
     let after = file.metadata()?;
     if after.len() != metadata.len()
         || after.mode() != metadata.mode()
+        || after.nlink() != metadata.nlink()
         || (after.mtime(), after.mtime_nsec()) != (metadata.mtime(), metadata.mtime_nsec())
         || (after.ctime(), after.ctime_nsec()) != (metadata.ctime(), metadata.ctime_nsec())
     {
@@ -364,14 +385,10 @@ pub(crate) fn prepare(root: &Path) -> Result<(Manifest, Vec<u8>), String> {
     Ok((manifest, bytes))
 }
 
-fn read_entry(
-    root: &File,
-    entry: &Entry,
-    buffer: &mut [u8],
-    output: &mut impl Write,
-) -> io::Result<()> {
+pub(crate) fn open_regular(root: &File, path: &str) -> io::Result<(File, Metadata)> {
+    validate_path(path).map_err(io::Error::other)?;
     let mut directory = None::<File>;
-    let mut components = entry.path.split('/').peekable();
+    let mut components = path.split('/').peekable();
     let filename = loop {
         let component = components.next().expect("validated manifest path");
         if components.peek().is_none() {
@@ -387,7 +404,16 @@ fn read_entry(
             "snapshot source entry is not a regular file",
         ));
     }
-    let (file, metadata) = open_observed(parent, &filename, &observed)?;
+    open_observed(parent, &filename, &observed)
+}
+
+fn read_entry(
+    root: &File,
+    entry: &Entry,
+    buffer: &mut [u8],
+    output: &mut impl Write,
+) -> io::Result<()> {
+    let (file, metadata) = open_regular(root, &entry.path)?;
     if metadata.len() != entry.size || executable(&metadata) != entry.executable {
         return Err(io::Error::other(
             "snapshot source size or executable bit no longer matches the manifest",

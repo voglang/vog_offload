@@ -19,7 +19,7 @@ if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
 Usage: voff worker provision [--name NAME] [--nono PATH] [--preview]
 
-Provision this Mac as a worker for snapshot staging and the lifecycle smoke. Provisioning
+Provision this Mac as a worker for standard jobs and the lifecycle smoke. Provisioning
 installs the bundled nono policy. Use --nono PATH to select an executable.
 By default, provisioning uses the installed worker copy or looks in the
 standard macOS Homebrew locations. If neither is available, enter the absolute
@@ -266,6 +266,27 @@ set -eu
 [ "\$#" -eq 1 ] || exit 2
 export HOME=$home
 exec $install_dir/lifecycle-nono $install_dir/nono $install_dir/lifecycle-profile.json "\$1"
+LAUNCHER
+}
+
+render_standard_launcher() {
+    cat <<LAUNCHER
+#!/bin/bash
+set -eu
+[ "\$#" -ge 2 ] || exit 2
+workspace=\$1
+shift
+case "\$workspace" in /*) ;; *) exit 2 ;; esac
+export HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+unset TMPDIR
+cd "\$HOME"
+exec "$install_dir/nono" wrap --silent --no-diagnostics --profile "$install_dir/lifecycle-profile.json" \\
+    --workdir "\$workspace" --allow "\$workspace" --block-net -- /bin/bash --noprofile --norc -ec '
+        cd -- "\$1"
+        shift
+        export HOME="\$PWD" TMPDIR="\$PWD"
+        exec -- "\$@"
+    ' voff-standard "\$workspace" "\$@"
 LAUNCHER
 }
 
@@ -664,7 +685,8 @@ controller_status() {
             binary_old_hash=$(digest <"$installed_binary") || fail "cannot read $installed_binary"
             if "$installed_binary" __enrollment-serve --check-host-key >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-logs >/dev/null 2>&1 &&
-                "$installed_binary" __check-snapshot-stage >/dev/null 2>&1; then
+                "$installed_binary" __check-snapshot-stage >/dev/null 2>&1 &&
+                "$installed_binary" __check-standard-exec >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -733,6 +755,7 @@ preflight() {
     recipe_status
     file_status "$worker_config" 644 "$(render_config "$worker" | digest)"
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
+    file_status "$install_dir/launch-standard" 755 "$(render_standard_launcher | digest)"
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
@@ -784,7 +807,9 @@ Worker provisioning plan
   Admin-owned home $home and account-private state $state
   Worker controller at $install_dir
   Authorized submitters can stage up to 1 GiB per snapshot
-  Run the fixed lifecycle smoke as the worker workload
+  Existing and new authorized submitters can run standard commands inside nono
+  Standard jobs have a private workspace and blocked network access
+  LLM mode requires a separate grant from this worker administrator and a configured broker
   Binary SHA-256 $binary_hash
   nono SHA-256 $nono_hash from $nono
   Bundled nono policy SHA-256 $profile_hash
@@ -810,7 +835,7 @@ fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s for verified snapshot staging\n' "$installed_binary"
+    printf '  Replace the installed controller at %s for sandboxed standard command execution\n' "$installed_binary"
 fi
 if [ "$enrollment_loaded" = no ]; then
     printf '  Start the enrollment listener at %s\n' "$enrollment_service"
@@ -904,12 +929,15 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support authenticated job logs'
     "$stage/vog-offload" __check-snapshot-stage >/dev/null 2>&1 ||
         fail 'the supplied controller does not support verified snapshot staging'
+    "$stage/vog-offload" __check-standard-exec >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support standard command execution'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
 printf '%s' "$recipe" >"$stage/lifecycle-nono"
 render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
+render_standard_launcher >"$stage/launch-standard"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
 : >"$stage/authorized_keys"
@@ -1061,6 +1089,7 @@ else
 fi
 publish "$install_dir/worker.json" 644 "$stage/worker.json"
 publish "$install_dir/launch-lifecycle" 755 "$stage/launch-lifecycle"
+publish "$install_dir/launch-standard" 755 "$stage/launch-standard"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight

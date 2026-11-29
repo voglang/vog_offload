@@ -152,15 +152,18 @@ The initial design has two modes. Each names a predefined nono policy.
 Provisioning installs the predefined policy used by the worker launcher.
 Provisioning discovers an installed nono executable, shows its path in
 the plan and accepts an explicit `--nono PATH`. The submitter chooses a mode
-when submitting a job. The worker administrator controls which modes are
-available to each submitter. If the worker cannot enforce the selected
+at dispatch. Every currently authorized submitter has `standard` access,
+including those paired before a worker upgrade. An administrator explicitly
+grants or withdraws `llm` for an individual submitter on that worker.
+The grant follows the existing key binding and its expiry. Full revocation
+clears the LLM grant. If the worker cannot enforce the selected
 mode or provide its required broker, it rejects the request before
 execution. The job receipt should record the mode and effective policy
 revision so replays can identify what ran.
 
-The current implementation runs the fixed lifecycle smoke in standard
-mode. Brokered execution and mode selection belong to the job submission
-milestone.
+Standard commands run through an administrator-installed nono launcher
+with network access blocked. A worker without a credential broker rejects
+LLM dispatch even when its administrator has granted the mode.
 
 ### Future experiment-specific controls
 

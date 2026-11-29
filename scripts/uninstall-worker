@@ -312,7 +312,7 @@ check_install_contents() {
         exists "$path" || continue
         case "${path##*/}" in
             account-identity|worker.json|authorized_keys|lifecycle-profile.json) root_path "$path" file 644 ;;
-            vog-offload|nono|lifecycle-nono|launch-lifecycle|ssh-entry) root_path "$path" file 755 ;;
+            vog-offload|nono|lifecycle-nono|launch-lifecycle|launch-standard|ssh-entry) root_path "$path" file 755 ;;
             .access.lock|.access-initializing|.provision.lock) root_path "$path" file 600 ;;
             enrollment) [ -d "$path" ] && [ ! -L "$path" ] || fail "expected an enrollment directory at $path" ;;
             *) fail "unexpected content at $path; review the existing installation" ;;
@@ -1184,7 +1184,7 @@ remove_live_install() {
             ! exists "$enrollment_dir" || fail "the enrollment inbox remains at $enrollment_dir"
         fi
         rm -f "$install/vog-offload" "$install/nono" "$install/lifecycle-nono" \
-            "$install/launch-lifecycle" "$install/lifecycle-profile.json" \
+            "$install/launch-lifecycle" "$install/launch-standard" "$install/lifecycle-profile.json" \
             "$install/.access.lock" "$install/.access-initializing" \
             "$install/worker.json" "$install/account-identity" ||
             fail "cannot clear the retired worker installation at $install"

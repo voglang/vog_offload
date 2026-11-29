@@ -24,7 +24,7 @@ pub(crate) struct StageRequest<'a> {
     pub(crate) requested_by: &'a str,
 }
 
-fn validate_id(id: &str) -> Result<(), String> {
+pub(super) fn validate_id(id: &str) -> Result<(), String> {
     if !valid_id(id) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
@@ -35,12 +35,16 @@ fn valid_display(text: &str, limit: usize) -> bool {
     !text.trim().is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
 }
 
-fn authenticated_route(
+pub(super) fn authenticated_route(
     config: Option<&Path>,
     host: Option<&str>,
 ) -> Result<(Route, String), String> {
     let (_, Configured { route, .. }) = resolve_config(config, host)?;
-    let identity = result(rpc(&mut ssh, &route, json!({"v":1, "op":"check"}))?)?;
+    let identity = result(rpc(
+        &mut |route, request| ssh_with_limit(route, request, REPLY_LIMIT),
+        &route,
+        json!({"v":1, "op":"check"}),
+    )?)?;
     check_identity(&identity, &route, None)?;
     let submitter = identity["submitter"]
         .as_str()
@@ -88,6 +92,14 @@ fn exchange(
     command: &mut Command,
     send: impl FnOnce(&mut Input) -> Result<(), String>,
 ) -> Result<Value, String> {
+    exchange_with_limit(command, send, REPLY_LIMIT)
+}
+
+fn exchange_with_limit(
+    command: &mut Command,
+    send: impl FnOnce(&mut Input) -> Result<(), String>,
+    reply_limit: usize,
+) -> Result<Value, String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("start SSH: {error}"))?;
@@ -98,7 +110,7 @@ fn exchange(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (sent, status, stdout, stderr) = thread::scope(|scope| {
-        let stdout = scope.spawn(move || read_output(stdout, REPLY_LIMIT));
+        let stdout = scope.spawn(move || read_output(stdout, reply_limit));
         let stderr = scope.spawn(move || read_output(stderr, DIAGNOSTIC_LIMIT));
         let sent = send(&mut input);
         let source_failed = sent.is_err() && !input.broken_pipe;
@@ -116,7 +128,7 @@ fn exchange(
     let stdout = stdout.map_err(|error| format!("read SSH reply: {error}"))?;
     let stderr = stderr.map_err(|error| format!("read SSH diagnostics: {error}"))?;
     let response: Result<Value, _> = serde_json::from_slice(&stdout);
-    if stdout.len() <= REPLY_LIMIT
+    if stdout.len() <= reply_limit
         && response.as_ref().is_ok_and(|reply| {
             reply["v"].as_u64() == Some(1)
                 && reply["ok"].as_bool() == Some(false)
@@ -134,10 +146,22 @@ fn exchange(
             diagnostic.trim()
         ));
     }
-    if stdout.len() > REPLY_LIMIT {
+    if stdout.len() > reply_limit {
         return Err("SSH worker reply exceeds the snapshot acknowledgment limit".into());
     }
     response.map_err(|error| format!("invalid SSH worker reply: {error}"))
+}
+
+pub(super) fn ssh_with_limit(
+    route: &Route,
+    request: &Value,
+    reply_limit: usize,
+) -> Result<Value, String> {
+    exchange_with_limit(
+        &mut ssh_command(route),
+        |input| writeln!(input, "{request}").map_err(|error| format!("send SSH request: {error}")),
+        reply_limit,
+    )
 }
 
 fn staged_view(
@@ -269,9 +293,10 @@ fn discarded_view(
         || !view["reason"]
             .as_str()
             .is_some_and(|text| valid_display(text, 480))
-        || !view["requested_by"]
-            .as_str()
-            .is_some_and(|text| valid_display(text, 120))
+        || !(view["requested_by"].is_null()
+            || view["requested_by"]
+                .as_str()
+                .is_some_and(|text| valid_display(text, 120)))
     {
         return Err("worker acknowledgment does not describe a discarded snapshot".into());
     }

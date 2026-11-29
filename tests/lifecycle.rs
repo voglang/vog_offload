@@ -1,6 +1,7 @@
 //! Each request gets a fresh endpoint process. The launcher and both jobs live in this test's fixture.
 use serde_json::{json, Value};
-use std::fs::{self, DirBuilder, OpenOptions};
+use sha2::{Digest, Sha256};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -55,10 +56,20 @@ impl Drop for Fixture {
 }
 
 fn endpoint(config: &Path, request: &Value, discard_response: bool) -> Option<Value> {
+    endpoint_stream(config, request, &[], discard_response)
+}
+
+fn endpoint_stream(
+    config: &Path,
+    request: &Value,
+    body: &[u8],
+    discard_response: bool,
+) -> Option<Value> {
     let mut child = Command::new(binary())
         .arg("worker")
         .arg(config)
         .env_remove("SSH_USER_AUTH")
+        .env("VOFF_TEST_CALLER_ENV", "untrusted caller environment")
         .stdin(Stdio::piped())
         .stdout(if discard_response {
             Stdio::null()
@@ -68,7 +79,10 @@ fn endpoint(config: &Path, request: &Value, discard_response: bool) -> Option<Va
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{request}").unwrap();
+    input.write_all(body).unwrap();
+    drop(input);
     let out = child.wait_with_output().unwrap();
     if discard_response {
         assert!(
@@ -85,6 +99,135 @@ fn endpoint(config: &Path, request: &Value, discard_response: bool) -> Option<Va
             String::from_utf8_lossy(&out.stderr)
         )
     }))
+}
+
+#[test]
+fn standard_dispatch_runs_an_owned_snapshot_once_through_the_managed_launcher() {
+    let fixture = Fixture::new();
+    let lifecycle_launcher = fixture.write("launch-lifecycle", "#!/bin/sh\nexit 99\n", 0o700);
+    let standard_launcher = fixture.write(
+        "launch-standard",
+        r#"#!/bin/sh
+set -eu
+test "$PWD" = "$1"
+test "$TMPDIR" = "$1"
+test -z "${SSH_USER_AUTH-}"
+test -z "${VOFF_TEST_CALLER_ENV-}"
+shift
+printf 'managed launch\n' >> .managed-launches
+exec "$@"
+"#,
+        0o700,
+    );
+    let profile = "{\"network\":{\"block\":true}}\n";
+    fixture.write("lifecycle-profile.json", profile, 0o600);
+    fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    let account = String::from_utf8(account.stdout).unwrap();
+    let mut policy = json!({
+        "state_dir": fixture.0.join("state"), "worker":"test-worker",
+        "submitter":"test-owner", "account":account.trim(), "launcher":lifecycle_launcher,
+    });
+    let config = fixture.write("worker.json", &policy.to_string(), 0o600);
+    policy["submitter"] = json!("foreign-owner");
+    let other = fixture.write("foreign.json", &policy.to_string(), 0o600);
+    let script = br#"#!/bin/sh
+set -eu
+test "$#" -eq 2
+printf '[%s][%s]\n' "$1" "$2" > artifact.bin
+printf 'verified stdout\n'
+printf 'verified stderr\n' >&2
+"#;
+    let manifest = serde_json::to_vec(&json!({"files":[{
+        "path":"task", "size":script.len(), "sha256":format!("{:x}", Sha256::digest(script)),
+        "executable":true,
+    }]}))
+    .unwrap();
+    let stage = json!({
+        "v":1,"op":"stage-snapshot","id":FIRST,"topic":"detached", "reason":"verify standard",
+        "requested_by":"fixture", "manifest_bytes":manifest.len(),
+        "manifest_sha256":format!("{:x}", Sha256::digest(&manifest)),
+    });
+    let body = [manifest.as_slice(), script].concat();
+    let staged = endpoint_stream(&config, &stage, &body, false).unwrap();
+    assert_eq!(staged["result"]["state"], "staged", "{staged}");
+    let argv = json!(["./task", "space and ; punctuation", ""]);
+    let outputs = json!(["artifact.bin"]);
+    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,"mode":"standard","argv":argv,"outputs":outputs});
+    let denied = endpoint(&other, &execute, false).unwrap();
+    assert_eq!(
+        denied["error"],
+        "job is unavailable to this submitter and worker"
+    );
+    let mut llm = execute.clone();
+    llm["mode"] = json!("llm");
+    let denied = endpoint(&config, &llm, false).unwrap();
+    assert!(denied["error"]
+        .as_str()
+        .unwrap()
+        .contains("administrator must grant llm mode"));
+    let mut unknown = llm.clone();
+    unknown["mode"] = json!("shell");
+    let denied = endpoint(&config, &unknown, false).unwrap();
+    assert!(denied["error"]
+        .as_str()
+        .unwrap()
+        .contains("unsupported snapshot execution mode"));
+    let mut malicious = execute.clone();
+    malicious["launcher"] = json!("/usr/bin/true");
+    assert_eq!(endpoint(&config, &malicious, false).unwrap()["ok"], false);
+    let mut invalid_paths = execute.clone();
+    invalid_paths["outputs"] = json!(["a", "A/b"]);
+    assert_eq!(
+        endpoint(&config, &invalid_paths, false).unwrap()["ok"],
+        false
+    );
+    fs::set_permissions(&standard_launcher, Permissions::from_mode(0o722)).unwrap();
+    assert_eq!(endpoint(&config, &execute, false).unwrap()["ok"], false);
+    fs::set_permissions(&standard_launcher, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        rpc(&config, json!({"v":1,"op":"status","id":FIRST}))["state"],
+        "staged"
+    );
+
+    endpoint(&config, &execute, true);
+    let replay = rpc(&config, execute.clone());
+    assert_eq!(replay["argv"], argv);
+    assert_eq!(replay["outputs"], outputs);
+    let complete = wait_exit(&config, FIRST);
+    assert_eq!(complete["mode"], "standard");
+    assert_eq!(
+        complete["policy_sha256"],
+        format!("{:x}", Sha256::digest(profile))
+    );
+    assert_eq!(rpc(&config, execute.clone()), complete);
+    assert_eq!(endpoint(&config, &llm, false).unwrap()["code"], "conflict");
+    let mut changed_outputs = execute.clone();
+    changed_outputs["outputs"] = json!(["another.bin"]);
+    assert_eq!(
+        endpoint(&config, &changed_outputs, false).unwrap()["code"],
+        "conflict"
+    );
+    let mut changed = execute;
+    changed["argv"][1] = json!("different");
+    assert_eq!(
+        endpoint(&config, &changed, false).unwrap()["code"],
+        "conflict"
+    );
+    let discard = json!({"v":1,"op":"discard-snapshot","id":FIRST});
+    assert_eq!(endpoint(&config, &discard, false).unwrap()["ok"], false);
+    let workspace = fixture.0.join("state/workspaces").join(FIRST);
+    assert_eq!(
+        fs::read_to_string(workspace.join(".managed-launches")).unwrap(),
+        "managed launch\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("artifact.bin")).unwrap(),
+        "[space and ; punctuation][]\n"
+    );
+    let logs = rpc(&config, json!({"v":1,"op":"logs","id":FIRST}));
+    assert_eq!(logs["stdout"]["text"], "verified stdout\n");
+    assert_eq!(logs["stderr"]["text"], "verified stderr\n");
 }
 
 fn rpc(config: &Path, request: Value) -> Value {

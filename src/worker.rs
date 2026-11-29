@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod logs;
+mod outputs;
 mod snapshot;
+mod standard;
 mod status;
 pub(crate) use status::local_status;
 
@@ -268,7 +270,7 @@ fn stage_lock(control: &Path, create: bool) -> Result<File, String> {
     match lock(&file, true) {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Err("conflict: another stage or discard is in progress for this job ID".into())
+            Err("conflict: another workspace operation is in progress for this job ID".into())
         }
         Err(error) => Err(err(error)),
     }
@@ -303,7 +305,14 @@ fn result(receipt: &Value) -> Value {
     let fields = visible
         .as_object_mut()
         .expect("worker receipts are objects");
-    for private in ["input", "token", "target", "claimed", "launcher"] {
+    for private in [
+        "input",
+        "token",
+        "target",
+        "claimed",
+        "launcher",
+        "launcher_sha256",
+    ] {
         fields.remove(private);
     }
     visible
@@ -420,15 +429,19 @@ fn launch(config: &Config, id: &str, request: &Value, mut receipt: Value) -> Res
     if target != "artifact" {
         return Err("only the fixed artifact target is available".into());
     }
+    receipt["token"] = json!(token);
+    receipt["target"] = json!(target);
+    receipt["launcher"] = json!(config.launcher);
+    accept_launch(config, id, receipt)
+}
+
+fn accept_launch(config: &Config, id: &str, mut receipt: Value) -> Result<Value, String> {
     let control = config.control(id);
     let lease = controlled_file(&control.join("lease.lock"), true)?;
     lock(&lease, true).map_err(err)?;
     let fd = lease.as_raw_fd();
     let binary = std::env::current_exe().map_err(err)?;
     receipt["state"] = json!("running");
-    receipt["token"] = json!(token);
-    receipt["target"] = json!(target);
-    receipt["launcher"] = json!(config.launcher);
     receipt["accepted_ms"] = json!(millis());
     publish(&control, &receipt)?;
 
@@ -528,31 +541,38 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     let workspace = config.workspace(id);
     private_dir(&workspace, false)?;
     let mut receipt;
+    let mut command;
     {
         let _registry = registry(&config)?;
         // The lease and durable receipt authorize this detached execution.
         receipt = read_receipt(&config, id)?;
-        if receipt["kind"] == "snapshot"
-            || receipt["state"] != "running"
-            || receipt["claimed"] == true
-        {
+        if receipt["state"] != "running" || receipt["claimed"] == true {
             return Err("execution already claimed or unavailable".into());
         }
-        if receipt["launcher"] != json!(config.launcher) {
-            return uncertain(
-                &control,
-                &mut receipt,
-                "configured launcher changed after launch",
-            );
-        }
+        command = if receipt["kind"] == "snapshot" {
+            match standard::command(&config, id, &receipt) {
+                Ok(command) => command,
+                Err(why) => return uncertain(&control, &mut receipt, &why),
+            }
+        } else {
+            if receipt["launcher"] != json!(config.launcher) {
+                return uncertain(
+                    &control,
+                    &mut receipt,
+                    "configured launcher changed after launch",
+                );
+            }
+            let mut command = Command::new(&config.launcher);
+            command.arg(&workspace);
+            command
+        };
         receipt["claimed"] = json!(true);
         receipt["claimed_ms"] = json!(millis());
         publish(&control, &receipt)?;
     }
     let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
     let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
-    let launched = Command::new(&config.launcher)
-        .arg(&workspace)
+    let launched = command
         .current_dir(&workspace)
         .env_clear()
         .env("TMPDIR", &workspace)
@@ -807,6 +827,12 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     if op == "discard-snapshot" {
         return snapshot::discard(config, submitter, job_id(request)?);
     }
+    if op == "exec-snapshot" {
+        return standard::launch(config, submitter, job_id(request)?, request);
+    }
+    if matches!(op, "collect-snapshot" | "read-output" | "clean-snapshot") {
+        return outputs::request(config, submitter, job_id(request)?, request);
+    }
     let _registry = registry(config)?;
     if op == "list" {
         return list(config, submitter);
@@ -979,6 +1005,36 @@ mod tests {
     }
 
     #[test]
+    fn existing_snapshot_with_an_optional_requester_remains_inspectable_and_discardable() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("fixture", b"payload", false)]);
+        let frame = snapshot_frame(&header, &body);
+        request(&fixture.policy, frame.as_slice()).unwrap();
+        let control = config.control(ID);
+        update_snapshot_reservation(&control, |reservation| {
+            reservation["binding"]["requested_by"] = Value::Null;
+        });
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["requested_by"] = Value::Null;
+        publish(&control, &receipt).unwrap();
+        let status = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        assert_eq!(status["state"], "staged");
+        assert!(status["requested_by"].is_null());
+        snapshot::verify_workspace(&config, "fixture-user", ID, None).unwrap();
+        let cleaned = dispatch(&config, &json!({"v":1,"op":"discard-snapshot","id":ID})).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert!(cleaned["requested_by"].is_null());
+    }
+
+    fn update_snapshot_reservation(control: &Path, change: impl FnOnce(&mut Value)) {
+        let path = control.join("snapshot-reservation.json");
+        let mut reservation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        change(&mut reservation);
+        fs::write(path, serde_json::to_vec(&reservation).unwrap()).unwrap();
+    }
+
+    #[test]
     fn snapshot_stream_publishes_a_verified_owner_receipt_and_replays() {
         let fixture = Fixture::new();
         let config = fixture.config();
@@ -1039,9 +1095,16 @@ mod tests {
                 .unwrap_err()
                 .starts_with("conflict:")
         );
+        update_snapshot_reservation(&config.control(ID), |reservation| {
+            reservation["discard_ms"] = json!(123);
+        });
+        let status = json!({"v":1,"op":"status","id":ID});
+        assert_eq!(dispatch(&config, &status).unwrap()["state"], "cleaning");
+        assert!(workspace.exists());
         let discard = json!({"v":1,"op":"discard-snapshot","id":ID});
         let cleaned = dispatch(&config, &discard).unwrap();
         assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned["cleaned_ms"], 123);
         assert_eq!(cleaned["snapshot_bytes"], receipt["snapshot_bytes"]);
         assert!(!workspace.exists());
         assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
@@ -1121,11 +1184,9 @@ mod tests {
             .contains("does not belong to the snapshot promotion"));
         assert!(promoted.join("verified-before-publication").exists());
         let metadata = fs::metadata(&promoted).unwrap();
-        let reservation_path = partial_control.join("snapshot-reservation.json");
-        let mut reservation: Value =
-            serde_json::from_slice(&fs::read(&reservation_path).unwrap()).unwrap();
-        reservation["promotion"] = json!({ "device": metadata.dev(), "inode": metadata.ino() });
-        fs::write(&reservation_path, serde_json::to_vec(&reservation).unwrap()).unwrap();
+        update_snapshot_reservation(&partial_control, |reservation| {
+            reservation["promotion"] = json!({"device": metadata.dev(), "inode": metadata.ino()});
+        });
         let incoming = partial_control.join("snapshot-incoming");
         std::os::unix::fs::symlink(&fixture.directory, &incoming).unwrap();
         let discard = json!({"v":1,"op":"discard-snapshot","id":TOKEN});
@@ -1152,6 +1213,22 @@ mod tests {
         let fixture = Fixture::new();
         let config = fixture.config();
         let (header, body) = snapshot_payload(&[("ok", b"contents", false)]);
+        let mut missing_requester = header.clone();
+        for invalid in [Some(Value::Null), None] {
+            if let Some(value) = invalid {
+                missing_requester["requested_by"] = value;
+            } else {
+                missing_requester
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("requested_by");
+            }
+            let frame = snapshot_frame(&missing_requester, &body);
+            assert!(request(&fixture.policy, frame.as_slice())
+                .unwrap_err()
+                .contains("requested_by"));
+            assert!(!config.control(ID).exists());
+        }
         let outside = fixture.directory.join("outside");
         private_dir(&outside, true).unwrap();
         fs::write(outside.join("sentinel"), "private").unwrap();

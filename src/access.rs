@@ -30,6 +30,8 @@ const HELP: &str = "Usage:
   sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT]
       [--expires YYYYMMDDHHMMSSZ | --discard] [--preview]
   sudo voff worker revoke submitter [--name NAME] [--preview]
+  sudo voff worker authorize submitter --name NAME --mode llm [--preview]
+  sudo voff worker revoke submitter --name NAME --mode llm [--preview]
 
 Choose a pending enrollment request by name and key fingerprint.
 Without selection flags, choose from the list in a terminal.
@@ -271,11 +273,21 @@ enum Access {
     Revoked,
 }
 
+impl Access {
+    fn active_at(&self, now: &str) -> bool {
+        match self {
+            Self::Active(expiry) => expiry.as_deref().is_none_or(|end| now < end),
+            Self::Revoked => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Binding {
     name: String,
     blob: String,
     access: Access,
+    llm: bool,
 }
 
 fn parse_ledger(contents: &str) -> Result<Vec<Binding>, String> {
@@ -302,10 +314,15 @@ fn parse_ledger(contents: &str) -> Result<Vec<Binding>, String> {
         } else {
             return Err(malformed());
         };
-        let (blob, name) = key
+        let (blob, comment) = key
             .strip_prefix("ssh-ed25519 ")
             .and_then(|key| key.split_once(' '))
             .ok_or_else(malformed)?;
+        let (name, llm) = match comment.strip_suffix(" llm") {
+            Some(name) if !matches!(access, Access::Revoked) => (name, true),
+            Some(_) => return Err(malformed()),
+            None => (comment, false),
+        };
         if !valid_name(name)
             || decode_key(blob).is_none()
             || !names.insert(name)
@@ -317,6 +334,7 @@ fn parse_ledger(contents: &str) -> Result<Vec<Binding>, String> {
             name: name.to_owned(),
             blob: blob.to_owned(),
             access,
+            llm,
         });
     }
     // Existing files must have the exact format produced by this module.
@@ -334,8 +352,9 @@ fn render_ledger(bindings: &[Binding]) -> String {
             Access::Active(Some(expiry)) => format!("restrict,expiry-time=\"{expiry}\""),
             Access::Revoked => "# revoked".to_owned(),
         };
+        let mode = if binding.llm { " llm" } else { "" };
         contents.push_str(&format!(
-            "{options} {KEY_TYPE} {} {}\n",
+            "{options} {KEY_TYPE} {} {}{mode}\n",
             binding.blob, binding.name
         ));
     }
@@ -540,6 +559,7 @@ struct Request {
     name: String,
     key: Option<String>,
     expiry: Option<String>,
+    llm: Option<bool>,
 }
 
 struct Plan {
@@ -557,7 +577,22 @@ impl Request {
     fn plan_from(&self, contents: &str, metadata: &Metadata, now: &str) -> Result<Plan, String> {
         let mut bindings = parse_ledger(contents)?;
         let existing = bindings.iter().position(|item| item.name == self.name);
-        let description = if let Some(blob) = &self.key {
+        let description = if let Some(grant) = self.llm {
+            let binding = existing
+                .map(|index| &mut bindings[index])
+                .filter(|binding| binding.access.active_at(now))
+                .ok_or("llm mode requires an active submitter authorization")?;
+            let action = if grant { "Grant" } else { "Revoke" };
+            let before = if binding.llm {
+                "standard, llm"
+            } else {
+                "standard"
+            };
+            let after = if grant { "standard, llm" } else { "standard" };
+            binding.llm = grant;
+            format!("{action} llm mode for submitter {} with key {}\n  Current modes {before}\n  Proposed modes {after}",
+                self.name, fingerprint(&binding.blob))
+        } else if let Some(blob) = &self.key {
             if self.expiry.as_deref().is_some_and(|expiry| expiry <= now) {
                 return Err("submitter authorization expiry must be in the future".into());
             }
@@ -567,10 +602,13 @@ impl Request {
             {
                 return Err("public key is already bound to a different submitter".into());
             }
+            let llm = existing
+                .is_some_and(|index| bindings[index].llm && bindings[index].access.active_at(now));
             let binding = Binding {
                 name: self.name.clone(),
                 blob: blob.clone(),
                 access: Access::Active(self.expiry.clone()),
+                llm,
             };
             if let Some(index) = existing {
                 if bindings[index].blob != *blob {
@@ -595,6 +633,7 @@ impl Request {
         } else if let Some(index) = existing {
             let binding = &mut bindings[index];
             binding.access = Access::Revoked;
+            binding.llm = false;
             format!(
                 "Revoke submitter {} with key {}",
                 self.name,
@@ -616,6 +655,7 @@ impl Request {
                 &self.name,
                 &self.key,
                 &self.expiry,
+                self.llm,
                 metadata.dev(),
                 metadata.ino(),
                 metadata.ctime(),
@@ -662,7 +702,7 @@ pub(crate) fn field(
 }
 
 pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
-    let (mut name, mut fingerprint, mut expiry) = (None, None, None);
+    let (mut name, mut fingerprint, mut expiry, mut mode) = (None, None, None, None);
     let (mut preview, mut discard) = (false, false);
     let mut remaining = args.iter().map(String::as_str);
     while let Some(flag) = remaining.next() {
@@ -680,6 +720,7 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
                 continue;
             }
             "--name" => &mut name,
+            "--mode" => &mut mode,
             "--fingerprint" if action == "authorize" => &mut fingerprint,
             "--expires" if action == "authorize" => &mut expiry,
             _ => return Err(format!("unknown or repeated option {flag}\n{HELP}")),
@@ -699,7 +740,15 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
     if name.is_some_and(|name| !valid_name(name)) {
         return Err("invalid submitter name".into());
     }
-    if action == "authorize" && name.is_some() != fingerprint.is_some() {
+    if let Some(mode) = mode {
+        if mode != "llm" {
+            return Err("--mode requires llm".into());
+        }
+        if name.is_none() || fingerprint.is_some() || expiry.is_some() || discard {
+            return Err("use --name NAME with --mode llm for an active submitter".into());
+        }
+    }
+    if mode.is_none() && action == "authorize" && name.is_some() != fingerprint.is_some() {
         return Err(
             "select a pending request with both --name NAME and --fingerprint SHA256:FINGERPRINT"
                 .into(),
@@ -718,7 +767,7 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
         );
     }
     let ledger = Ledger::installed();
-    if action == "authorize" {
+    if action == "authorize" && mode.is_none() {
         let selector = name.zip(fingerprint);
         if selector.is_none() && !interactive {
             return Err(
@@ -745,6 +794,7 @@ pub(crate) fn admin(action: &str, args: &[String]) -> Result<(), String> {
         name,
         key: None,
         expiry: None,
+        llm: mode.map(|_| action == "authorize"),
     };
     let plan = {
         let _lock = ledger.lock()?;
@@ -861,14 +911,12 @@ fn auth_blob(contents: &str) -> Result<&str, String> {
         .ok_or_else(|| "SSH session lacks a single authenticated Ed25519 key".into())
 }
 
-fn resolve(ledger: &str, auth_info: &str, now: &str) -> Result<String, String> {
+fn resolve(ledger: &str, auth_info: &str, now: &str) -> Result<Binding, String> {
     let blob = auth_blob(auth_info)?;
     for entry in parse_ledger(ledger)? {
         if entry.blob == blob {
-            if let Access::Active(expiry) = entry.access {
-                if expiry.as_deref().is_none_or(|expiry| now < expiry) {
-                    return Ok(entry.name);
-                }
+            if entry.access.active_at(now) {
+                return Ok(entry);
             }
             break;
         }
@@ -876,7 +924,7 @@ fn resolve(ledger: &str, auth_info: &str, now: &str) -> Result<String, String> {
     Err("the SSH public key has no current worker authorization".into())
 }
 
-pub(crate) fn authenticated_submitter() -> Result<String, String> {
+fn authenticated_binding() -> Result<Binding, String> {
     let path =
         env::var_os("SSH_USER_AUTH").ok_or("SSH authentication information is unavailable")?;
     let path = Path::new(&path);
@@ -906,6 +954,19 @@ pub(crate) fn authenticated_submitter() -> Result<String, String> {
     ledger.check_directory()?;
     let (contents, _) = ledger.snapshot()?;
     resolve(&contents, &auth_info, &now()?)
+}
+
+pub(crate) fn authenticated_submitter() -> Result<String, String> {
+    Ok(authenticated_binding()?.name)
+}
+
+pub(crate) fn require_llm_grant(submitter: &str) -> Result<(), String> {
+    let binding = authenticated_binding()?;
+    if binding.name == submitter && binding.llm {
+        Ok(())
+    } else {
+        Err("the worker administrator must grant llm mode to this submitter".into())
+    }
 }
 
 #[cfg(test)]
@@ -955,6 +1016,7 @@ mod tests {
             name: name.to_owned(),
             key: key.map(str::to_owned),
             expiry: expiry.map(str::to_owned),
+            llm: None,
         }
     }
 
@@ -1029,8 +1091,8 @@ mod tests {
     #[test]
     fn accepted_key_resolves_only_against_a_current_binding() {
         let ledger = format!("restrict,expiry-time=\"{LATER}\" {KEY_TYPE} {ALICE} alice\nrestrict {KEY_TYPE} {BOB} bob\n");
-        assert_eq!(resolve(&ledger, &auth(ALICE), NOW).unwrap(), "alice");
-        assert_eq!(resolve(&ledger, &auth(BOB), NOW).unwrap(), "bob");
+        assert_eq!(resolve(&ledger, &auth(ALICE), NOW).unwrap().name, "alice");
+        assert_eq!(resolve(&ledger, &auth(BOB), NOW).unwrap().name, "bob");
         assert!(resolve(&ledger, &auth(ALICE), LATER).is_err());
         assert!(resolve(&ledger, &format!("{}{}", auth(BOB), auth(ALICE)), NOW).is_err());
         assert!(resolve(&ledger, &format!("publickey {KEY_TYPE} {ALICE} bob\n"), NOW).is_err());
@@ -1077,7 +1139,7 @@ mod tests {
                 .unwrap(),
             starting
         );
-        assert_eq!(resolve(&revoked, &auth(BOB), NOW).unwrap(), "bob");
+        assert_eq!(resolve(&revoked, &auth(BOB), NOW).unwrap().name, "bob");
     }
 
     #[test]
@@ -1088,9 +1150,95 @@ mod tests {
             format!("restrict {KEY_TYPE} {ALICE} alice\r\n"),
             format!("restrict {KEY_TYPE} {ALICE} alice\n# revoked {KEY_TYPE} {ALICE} other\n"),
             format!("restrict {KEY_TYPE} {ALICE} alice\n# revoked {KEY_TYPE} {BOB} alice\n"),
+            format!("restrict {KEY_TYPE} {ALICE} alice standard\n"),
+            format!("# revoked {KEY_TYPE} {ALICE} alice llm\n"),
         ] {
             assert!(parse_ledger(&contents).is_err(), "{contents}");
         }
+    }
+
+    #[test]
+    fn explicit_llm_grant_and_revocation_preserve_the_active_ssh_binding() {
+        let fixture = Fixture::new();
+        let metadata = fs::metadata(&fixture.0).unwrap();
+        let standard = format!("restrict,expiry-time=\"{LATER}\" {KEY_TYPE} {ALICE} alice\n");
+        let other = format!("restrict {KEY_TYPE} {BOB} bob\n");
+        let ledger = format!("{standard}{other}");
+        assert!(!resolve(&ledger, &auth(ALICE), NOW).unwrap().llm);
+
+        let grant = Request {
+            llm: Some(true),
+            ..request("alice", None, None)
+        };
+        let plan = grant.plan_from(&ledger, &metadata, NOW).unwrap();
+        assert!(plan
+            .description
+            .contains("Current modes standard\n  Proposed modes standard, llm"));
+        let granted = plan.replacement.unwrap();
+        assert_eq!(
+            granted,
+            format!("{}{other}", standard.replace("alice\n", "alice llm\n"))
+        );
+        assert!(resolve(&granted, &auth(ALICE), NOW).unwrap().llm);
+        assert!(!resolve(&granted, &auth(BOB), NOW).unwrap().llm);
+        assert!(resolve(&granted, &auth(ALICE), LATER).is_err());
+        assert!(grant.plan_from(&granted, &metadata, LATER).is_err());
+        assert!(grant
+            .plan_from(&granted, &metadata, NOW)
+            .unwrap()
+            .replacement
+            .is_none());
+
+        let reenroll = request("alice", Some(ALICE), Some(LATER));
+        assert!(reenroll
+            .plan_from(&granted, &metadata, NOW)
+            .unwrap()
+            .replacement
+            .is_none());
+        let reactivated = request("alice", Some(ALICE), None)
+            .plan_from(&granted, &metadata, LATER)
+            .unwrap()
+            .replacement
+            .unwrap();
+        assert!(!resolve(&reactivated, &auth(ALICE), LATER).unwrap().llm);
+
+        let revoke_mode = Request {
+            llm: Some(false),
+            ..request("alice", None, None)
+        };
+        assert_eq!(
+            revoke_mode
+                .plan_from(&granted, &metadata, NOW)
+                .unwrap()
+                .replacement
+                .unwrap(),
+            ledger
+        );
+        assert_ne!(
+            plan.token,
+            revoke_mode
+                .plan_from(&ledger, &metadata, NOW)
+                .unwrap()
+                .token
+        );
+        let revoked = request("alice", None, None)
+            .plan_from(&granted, &metadata, NOW)
+            .unwrap()
+            .replacement
+            .unwrap();
+        assert_eq!(
+            revoked,
+            format!("# revoked {KEY_TYPE} {ALICE} alice\n{other}")
+        );
+        assert!(grant.plan_from(&revoked, &metadata, NOW).is_err());
+        assert_eq!(
+            reenroll
+                .plan_from(&revoked, &metadata, NOW)
+                .unwrap()
+                .replacement
+                .unwrap(),
+            ledger
+        );
     }
 
     #[test]
