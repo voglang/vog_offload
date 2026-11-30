@@ -980,7 +980,7 @@ exec "{install}/nono" wrap --silent --no-diagnostics --profile "{install}/lifecy
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(
-        plan.contains("Replace the previous bundled standard launcher"),
+        summary_rows(&plan, PREVIEW_END).contains(&"Replace standard launcher"),
         "{plan}"
     );
     assert!(
@@ -1074,12 +1074,13 @@ esac
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     for expected in [
-        "Replace the previous bundled Claude policy",
-        "to enable Homebrew reads",
-        "to support the Homebrew read group",
         "The default standard profile and Claude policy grant read-only Homebrew access",
-        "Restart the enrollment listener",
-        "Keep the dedicated Claude token",
+        &format!("Claude policy at {}", installed.display()),
+        &format!("Dedicated Claude token at {}", installed_token.display()),
+        &format!(
+            "Installed controller SHA-256 {:x}",
+            Sha256::digest(previous_controller)
+        ),
         &format!(
             "Installed Claude policy SHA-256 {:x}",
             Sha256::digest(&previous)
@@ -1091,6 +1092,15 @@ esac
     ] {
         assert!(plan.contains(expected), "{plan}");
     }
+    assert_eq!(
+        summary_rows(&plan, PREVIEW_END),
+        [
+            "Replace controller and Claude policy",
+            "Restart enrollment listener",
+            "Keep Claude token and Remote Login access",
+        ],
+        "{plan}"
+    );
     assert_eq!(fs::read_to_string(&installed).unwrap(), previous);
     assert_eq!(fs::read(&controller).unwrap(), previous_controller);
 
@@ -1161,7 +1171,16 @@ esac
 
     let repeated = fixture.run(None);
     assert!(repeated.status.success(), "{repeated:?}");
-    assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes applied."));
+    let plan = String::from_utf8_lossy(&repeated.stdout);
+    assert_eq!(
+        summary_rows(&plan, APPLY_PLAN_PROMPT),
+        [
+            "Verify managed files and restore missing items",
+            "Keep Claude token and Remote Login access",
+        ],
+        "{plan}"
+    );
+    assert!(plan.contains("No changes applied."), "{plan}");
     assert_eq!(installed_token.metadata().unwrap().ino(), token_inode);
     assert_eq!(installed_token.metadata().unwrap().mode() & 0o7777, 0o640);
     assert_eq!(fs::read_to_string(&installed_token).unwrap(), token);
@@ -1197,7 +1216,11 @@ fn claude_token_import_retention_and_rotation_are_private() {
 
     let preview = command().arg("--preview").output().unwrap();
     assert!(preview.status.success(), "{preview:?}");
-    assert!(String::from_utf8_lossy(&preview.stdout).contains("Import a dedicated Claude token"));
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        summary_rows(&plan, PREVIEW_END).contains(&"Import Claude token"),
+        "{plan}"
+    );
     assert_private(&preview);
     assert!(!installed.exists());
 
@@ -1211,7 +1234,12 @@ fn claude_token_import_retention_and_rotation_are_private() {
 
     let repeated = fixture.run(None);
     assert!(repeated.status.success(), "{repeated:?}");
-    assert!(String::from_utf8_lossy(&repeated.stdout).contains("Keep the dedicated Claude token"));
+    let plan = String::from_utf8_lossy(&repeated.stdout);
+    assert!(
+        summary_rows(&plan, APPLY_PLAN_PROMPT)
+            .contains(&"Keep Claude token and Remote Login access"),
+        "{plan}"
+    );
     assert_private(&repeated);
     assert_eq!(installed.metadata().unwrap().ino(), meta.ino());
 
@@ -1228,15 +1256,31 @@ fn claude_token_import_retention_and_rotation_are_private() {
     fs::write(&source, second.trim_end()).unwrap();
     let rotated = WorkerFixture::confirm(&mut command());
     assert!(rotated.status.success(), "{rotated:?}");
-    assert!(String::from_utf8_lossy(&rotated.stdout).contains("Rotate the dedicated Claude token"));
+    let plan = String::from_utf8_lossy(&rotated.stdout);
+    assert!(
+        summary_rows(&plan, APPLY_PLAN_PROMPT).contains(&"Rotate Claude token"),
+        "{plan}"
+    );
     assert_private(&rotated);
     assert_ne!(installed.metadata().unwrap().ino(), meta.ino());
     assert_eq!(fs::read_to_string(&installed).unwrap(), second);
 }
 
 const APPLY_PLAN_PROMPT: &str = "Apply this plan?";
+const PREVIEW_END: &str = "Preview only. No changes applied.";
 const CLAUDE_TOKEN_PROMPT: &str =
     "Paste the Claude setup token (input hidden). Finish with Return on an empty line:";
+
+fn summary_rows<'a>(plan: &'a str, ending: &str) -> Vec<&'a str> {
+    let (details, summary) = plan.split_once("\nSummary\n").expect(plan);
+    let (summary, rest) = summary.split_once(ending).expect(plan);
+    assert!(summary.ends_with('\n'), "{plan}");
+    assert!(
+        !details.contains(ending) && !rest.contains(ending),
+        "{plan}"
+    );
+    summary.trim_end().lines().map(str::trim_start).collect()
+}
 
 #[test]
 fn interactive_claude_preview_and_decline_do_not_run_setup() {
@@ -1249,8 +1293,10 @@ fn interactive_claude_preview_and_decline_do_not_run_setup() {
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    assert!(plan.contains("Set up a dedicated Claude token"), "{plan}");
-    assert!(plan.contains("Preview only"), "{plan}");
+    assert!(
+        summary_rows(&plan, PREVIEW_END).contains(&"Set up Claude token"),
+        "{plan}"
+    );
 
     let declined = provision_in_terminal(
         &mut fixture.interactive_claude(),
@@ -1306,7 +1352,11 @@ fn interactive_claude_installs_a_hidden_paste_and_retains_it_on_rerun() {
     let retained = WorkerFixture::confirm(fixture.interactive_claude().env_remove("SUDO_UID"));
     assert!(retained.status.success(), "{retained:?}");
     let plan = String::from_utf8_lossy(&retained.stdout);
-    assert!(plan.contains("Keep the dedicated Claude token"), "{plan}");
+    assert!(
+        summary_rows(&plan, APPLY_PLAN_PROMPT)
+            .contains(&"Keep Claude token and Remote Login access"),
+        "{plan}"
+    );
     assert!(!plan.contains(CLAUDE_TOKEN_PROMPT), "{plan}");
     assert!(!plan.contains(&token), "{plan}");
     assert_eq!(installed.metadata().unwrap().ino(), metadata.ino());
@@ -1553,7 +1603,7 @@ fn worker_upgrades_only_the_exact_reviewed_lifecycle_recipe() {
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(
-        plan.contains("Replace the previous bundled lifecycle recipe"),
+        summary_rows(&plan, PREVIEW_END).contains(&"Replace lifecycle recipe"),
         "{plan}"
     );
     assert!(
@@ -1643,7 +1693,7 @@ fn worker_reprovisions_the_shipped_0_1_4_lifecycle_recipe() {
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(
-        plan.contains("Replace the previous bundled lifecycle recipe"),
+        summary_rows(&plan, PREVIEW_END).contains(&"Replace lifecycle recipe"),
         "{plan}"
     );
     assert!(
@@ -1689,15 +1739,37 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     assert!(preview.stderr.is_empty(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(plan.contains("Worker FGX-test\n"), "{plan}");
-    assert!(plan.contains("voffworker"), "{plan}");
-    for (description, path) in [
-        ("Worker controller at", fixture.install().join("voff")),
-        ("account-private state", fixture.root.join("data/state")),
+    let (_, details) = plan.split_once("\nAccount and paths\n").expect(&plan);
+    let (account, details) = details.split_once("\nJob permissions\n").expect(&plan);
+    let (permissions, details) = details.split_once("\nSSH and enrollment\n").expect(&plan);
+    let (ssh, details) = details.split_once("\nVerification hashes\n").expect(&plan);
+    let (hashes, _) = details.split_once("\nSummary\n").expect(&plan);
+    assert!(
+        account.contains("Dedicated local non-admin account and group voffworker"),
+        "{plan}"
+    );
+    assert!(
+        permissions.contains("Standard jobs have a private workspace and blocked network access"),
+        "{plan}"
+    );
+    for (section, description, path) in [
         (
+            account,
+            "Worker controller at",
+            fixture.install().join("voff"),
+        ),
+        (
+            account,
+            "account-private state",
+            fixture.root.join("data/state"),
+        ),
+        (
+            ssh,
             "Account-only SSH rule",
             fixture.root.join("ssh/sshd_config.d/000-voff.conf"),
         ),
         (
+            ssh,
             "via",
             fixture
                 .root
@@ -1705,16 +1777,27 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
         ),
     ] {
         assert!(
-            plan.contains(&format!("{description} {}\n", path.display())),
+            section.contains(&format!("{description} {}\n", path.display())),
             "{plan}"
         );
     }
     let profile_hash = Sha256::digest(PROFILE);
     assert!(
-        plan.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
+        hashes.contains(&format!("Bundled nono policy SHA-256 {profile_hash:x}")),
         "{plan}"
     );
-    assert!(plan.contains("Preview only"), "{plan}");
+    let rows = summary_rows(&plan, PREVIEW_END);
+    assert_eq!(
+        rows,
+        [
+            "Create voffworker account and group",
+            "Create worker directories",
+            "Install controller and worker files",
+            "Start enrollment listener",
+            "Add voffworker to the local Remote Login access list",
+        ],
+        "{plan}"
+    );
     assert!(!plan.contains("Apply this plan?"), "{plan}");
     assert!(!plan.contains("voff-workers.jsonc"), "{plan}");
 
@@ -1726,7 +1809,7 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
         "{confirmation}"
     );
     let output = String::from_utf8_lossy(&apply.stdout);
-    assert!(output.contains("Apply this plan?"), "{output}");
+    assert_eq!(summary_rows(&output, APPLY_PLAN_PROMPT), rows, "{output}");
     assert!(output.contains("No changes applied."), "{output}");
     assert!(!fixture.install().exists());
     assert_eq!(fs::read_dir(submitter_home).unwrap().count(), 0);
@@ -2118,12 +2201,16 @@ esac
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    assert!(
-        plan.contains("to support the Homebrew read group"),
+    assert_eq!(
+        summary_rows(&plan, PREVIEW_END),
+        [
+            "Replace controller",
+            "Restart enrollment listener",
+            "Keep Remote Login access"
+        ],
         "{plan}"
     );
     assert!(plan.contains("TCP port 41773 as voffworker"), "{plan}");
-    assert!(plan.contains("Restart the enrollment listener"), "{plan}");
     assert_eq!(fs::read(&controller).unwrap(), old_controller);
     assert!(plist.is_file() && loaded.is_file() && !stops.exists());
 
@@ -2256,8 +2343,15 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
     assert!(preview.status.success(), "{preview:?}");
     assert!(preview.stderr.is_empty(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
+    let summary = summary_rows(&plan, PREVIEW_END);
     assert!(
-        plan.contains("Add voffworker to the existing local Remote Login access list"),
+        summary.contains(&"Add voffworker to the local Remote Login access list"),
+        "{plan}"
+    );
+    assert!(
+        !summary
+            .iter()
+            .any(|row| row.contains("controller") || row.contains("listener")),
         "{plan}"
     );
     let installed_hash = Sha256::digest(&installed_bytes);
@@ -2266,10 +2360,7 @@ fn worker_repairs_remote_login_membership_without_replacing_deployment() {
         "{plan}"
     );
     assert!(
-        plan.contains(&format!(
-            "Keep the installed controller at {}",
-            installed.display()
-        )),
+        plan.contains(&format!("Worker controller at {}", installed.display())),
         "{plan}"
     );
     assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
@@ -2390,7 +2481,11 @@ fn worker_repairs_reviewed_directory_permissions_without_touching_contents() {
     ] {
         assert!(plan.contains(&line), "{plan}");
     }
-    assert!(plan.contains("Preview only"), "{plan}");
+    assert!(
+        summary_rows(&plan, PREVIEW_END)
+            .contains(&"Repair home, job state and enrollment directories"),
+        "{plan}"
+    );
     assert_review_only();
 
     let declined = run_in_terminal(&mut fixture.configured_command(), b"n\n");
@@ -2583,6 +2678,16 @@ fn worker_keeps_unrestricted_remote_login_and_accepts_masked_preview_password() 
     };
     let masked = masked_preview("********", "no");
     assert!(masked.status.success(), "{masked:?}");
+    let plan = String::from_utf8_lossy(&masked.stdout);
+    assert_eq!(
+        summary_rows(&plan, PREVIEW_END),
+        [
+            "Verify managed files and restore missing items",
+            "Keep Remote Login settings",
+            "Verify worker password state with administrator privileges before applying",
+        ],
+        "{plan}"
+    );
     for rejected in [
         masked_preview("***", "no"),
         masked_preview("********", "yes"),

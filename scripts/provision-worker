@@ -977,6 +977,115 @@ check_retirement() {
     fi
 }
 
+print_plan_action() {
+    local action=$1 suffix=$2 separator=''
+    shift 2
+    [ "$#" -gt 0 ] || return 0
+    if [ "$suffix" = ' directory' ] && [ "$#" -gt 1 ]; then suffix=' directories'; fi
+    printf '  %s' "$action"
+    while [ "$#" -gt 1 ]; do
+        printf '%s %s' "$separator" "$1"
+        separator=,
+        shift
+    done
+    if [ -n "$separator" ]; then printf ' and'; fi
+    printf ' %s%s\n' "$1" "$suffix"
+}
+
+directory_ownership_pending() {
+    # These root-owned directories are left by interrupted provisioning.
+    [[ "$1" = *' 0 0 700' ]]
+}
+
+print_plan_summary() {
+    local -a create=(Create ' directory') repair=(Repair ' directory')
+    local -a install=(Install '') replace=(Replace '') keep=(Keep '')
+
+    printf '\nSummary\n'
+    if [ -z "$group_record" ]; then
+        printf '  Create %s account and group\n' "$account"
+    elif [ -z "$user_record" ]; then
+        printf '  Create %s account\n' "$account"
+    fi
+
+    if [ -z "$install_metadata" ] && ! exists "$data_dir"; then
+        printf '  Create worker directories\n'
+    else
+        if [ -z "$install_metadata" ]; then create+=(installation); fi
+        if ! exists "$data_dir"; then create+=(data); fi
+        if [ -z "$home_metadata" ]; then create+=(home); fi
+        if [ -z "$state_metadata" ]; then create+=('job state'); fi
+        if [ -z "$claude_supervisor_metadata" ]; then create+=('Claude broker state'); fi
+        if [ -z "$enrollment_metadata" ]; then create+=(enrollment); fi
+        print_plan_action "${create[@]}"
+    fi
+
+    if [ "$install_repair" = yes ]; then repair+=(installation); fi
+    if [ "$home_repair" = yes ]; then repair+=(home); fi
+    if [ "$state_repair" = yes ] || directory_ownership_pending "$state_metadata"; then
+        repair+=('job state')
+    fi
+    if [ "$claude_supervisor_repair" = yes ] || directory_ownership_pending "$claude_supervisor_metadata"; then
+        repair+=('Claude broker state')
+    fi
+    if [ "$enrollment_repair" = yes ] || directory_ownership_pending "$enrollment_metadata"; then
+        repair+=(enrollment)
+    fi
+    print_plan_action "${repair[@]}"
+
+    if [ -z "$install_metadata" ]; then
+        printf '  Install controller and worker files\n'
+    else
+        case "$binary_action" in install) install+=(controller) ;; upgrade) replace+=(controller) ;; esac
+        case "$recipe_action" in
+            install) install+=('lifecycle recipe') ;;
+            upgrade) replace+=('lifecycle recipe') ;;
+        esac
+        case "$standard_launcher_action" in
+            install) install+=('standard launcher') ;;
+            upgrade) replace+=('standard launcher') ;;
+        esac
+        case "$claude_profile_action" in
+            install) install+=('Claude policy') ;;
+            upgrade) replace+=('Claude policy') ;;
+        esac
+        print_plan_action "${install[@]}"
+        print_plan_action "${replace[@]}"
+        if [ "$binary_action" != upgrade ]; then
+            printf '  Verify managed files and restore missing items\n'
+        fi
+    fi
+
+    if [ "$enrollment_loaded" = no ]; then
+        printf '  Start enrollment listener\n'
+    elif [ "$binary_action" = upgrade ]; then
+        printf '  Restart enrollment listener\n'
+    fi
+
+    if [ "$planned_membership" = missing ]; then
+        printf '  Add %s to the local Remote Login access list\n' "$account"
+    fi
+    if [ -n "$claude_token_source" ]; then
+        if [ -n "$planned_claude_token_metadata" ]; then
+            printf '  Rotate Claude token\n'
+        else
+            printf '  Import Claude token\n'
+        fi
+    elif [ -n "$planned_claude_token_metadata" ]; then
+        keep+=('Claude token')
+    elif [ "$claude_setup" = yes ]; then
+        printf '  Set up Claude token\n'
+    fi
+    case "$planned_membership" in
+        member) keep+=('Remote Login access') ;;
+        unrestricted) keep+=('Remote Login settings') ;;
+    esac
+    print_plan_action "${keep[@]}"
+    if [ "$password_redacted" = yes ]; then
+        printf '  Verify worker password state with administrator privileges before applying\n'
+    fi
+}
+
 if [ "$platform" = Darwin ]; then
     root_path / directory
     root_path "$library" directory
@@ -1026,37 +1135,17 @@ fi
 cat <<PLAN
 Worker provisioning plan
   Worker $worker
-  Administrator-managed submitter access at $key_file
+
+Account and paths
   Dedicated local non-admin account and group $account
+  Worker data at $data_dir
   Admin-owned home $home and account-private state $state
   Worker controller at $installed_binary
-  Authorized submitters can stage up to 1 GiB per snapshot
-  Existing and new authorized submitters can run standard commands inside nono
-  Standard jobs have a private workspace and blocked network access
-  The submitted standard profile supplies the job PATH
-  The default standard profile and Claude policy grant read-only Homebrew access
-  LLM mode requires a separate grant from this worker administrator and a configured broker
   Claude broker launcher and policy at $install_dir
   Account-private Claude broker state at $claude_supervisor
-  Binary SHA-256 $binary_hash
-  nono SHA-256 $nono_hash from $nono
-  Bundled nono policy SHA-256 $profile_hash
-  Bundled lifecycle recipe SHA-256 $recipe_hash
-  Account-only SSH rule $sshd_rule
-  Public-key authentication, a forced command, no forwarding or PTY
-  Private enrollment inbox $enrollment_dir for $account
-  Enrollment listener on TCP port 41773 as $account via $enrollment_plist
 PLAN
-if [ -n "$claude_token_source" ]; then
-    if [ -n "$planned_claude_token_metadata" ]; then
-        printf '  Rotate the dedicated Claude token at %s\n' "$installed_claude_token"
-    else
-        printf '  Import a dedicated Claude token at %s\n' "$installed_claude_token"
-    fi
-elif [ -n "$planned_claude_token_metadata" ]; then
-    printf '  Keep the dedicated Claude token at %s\n' "$installed_claude_token"
-elif [ "$claude_setup" = yes ]; then
-    printf '  Set up a dedicated Claude token at %s\n' "$installed_claude_token"
+if [ -n "$planned_claude_token_metadata$claude_token_source" ] || [ "$claude_setup" = yes ]; then
+    printf '  Dedicated Claude token at %s\n' "$installed_claude_token"
 else
     printf '  Claude broker credentials are unconfigured\n'
 fi
@@ -1066,48 +1155,68 @@ fi
 if [ "$home_repair" = yes ]; then
     print_directory_repair home "$home" "$home_metadata" root:wheel 0 755
 fi
-if [ "$state_repair" = yes ]; then
+if [ "$state_repair" = yes ] || directory_ownership_pending "$state_metadata"; then
     print_directory_repair state "$state" "$state_metadata" "$account:$account" "$uid" 700
 fi
-if [ "$claude_supervisor_repair" = yes ]; then
+if [ "$claude_supervisor_repair" = yes ] || directory_ownership_pending "$claude_supervisor_metadata"; then
     print_directory_repair 'Claude broker state' "$claude_supervisor" "$claude_supervisor_metadata" "$account:$account" "$uid" 700
 fi
-if [ "$enrollment_repair" = yes ]; then
+if [ "$enrollment_repair" = yes ] || directory_ownership_pending "$enrollment_metadata"; then
     print_directory_repair enrollment "$enrollment_dir" "$enrollment_metadata" "$account:$account" "$uid" 700
 fi
 if [ "$recipe_action" = upgrade ]; then
-    printf '  Replace the previous bundled lifecycle recipe at %s\n' "$installed_recipe"
+    printf '  Lifecycle recipe at %s\n' "$installed_recipe"
+fi
+if [ "$standard_launcher_action" = upgrade ]; then
+    printf '  Standard launcher at %s\n' "$installed_standard_launcher"
+fi
+if [ "$claude_profile_action" = upgrade ]; then
+    printf '  Claude policy at %s\n' "$installed_claude_profile"
+fi
+cat <<PLAN
+
+Job permissions
+  Authorized submitters can stage up to 1 GiB per snapshot
+  Existing and new authorized submitters can run standard commands inside nono
+  Standard jobs have a private workspace and blocked network access
+  The submitted standard profile supplies the job PATH
+  The default standard profile and Claude policy grant read-only Homebrew access
+  LLM mode requires a separate grant from this worker administrator and a configured broker
+
+SSH and enrollment
+  Administrator-managed submitter access at $key_file
+  Account-only SSH rule $sshd_rule
+  Public-key authentication, a forced command, no forwarding or PTY
+  Private enrollment inbox $enrollment_dir for $account
+  Enrollment listener on TCP port 41773 as $account via $enrollment_plist
+  Host-wide Remote Login is managed in System Settings
+PLAN
+if [ -n "$planned_group" ]; then
+    printf '  Local Remote Login access group %s\n' "$ssh_access_group"
+fi
+cat <<PLAN
+
+Verification hashes
+  Binary SHA-256 $binary_hash
+  nono SHA-256 $nono_hash from $nono
+  Bundled nono policy SHA-256 $profile_hash
+  Bundled lifecycle recipe SHA-256 $recipe_hash
+PLAN
+if [ "$binary_action" = upgrade ]; then
+    printf '  Installed controller SHA-256 %s\n' "$binary_old_hash"
+fi
+if [ "$recipe_action" = upgrade ]; then
     printf '  Installed lifecycle recipe SHA-256 %s\n' "$installed_recipe_hash"
 fi
 if [ "$standard_launcher_action" = upgrade ]; then
-    printf '  Replace the previous bundled standard launcher at %s\n' "$installed_standard_launcher"
     printf '  Installed standard launcher SHA-256 %s\n' "$installed_standard_launcher_hash"
     printf '  Bundled standard launcher SHA-256 %s\n' "$standard_launcher_hash"
 fi
 if [ "$claude_profile_action" = upgrade ]; then
-    printf '  Replace the previous bundled Claude policy at %s to enable Homebrew reads\n' "$installed_claude_profile"
     printf '  Installed Claude policy SHA-256 %s\n' "$installed_claude_profile_hash"
     printf '  Bundled Claude policy SHA-256 %s\n' "$claude_profile_hash"
 fi
-if [ "$binary_action" = retain ]; then
-    printf '  Keep the installed controller at %s\n' "$installed_binary"
-elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s to support the Homebrew read group and other worker features\n' "$installed_binary"
-fi
-if [ "$enrollment_loaded" = no ]; then
-    printf '  Start the enrollment listener at %s\n' "$enrollment_service"
-elif [ "$binary_action" = upgrade ]; then
-    printf '  Restart the enrollment listener at %s with the replacement controller\n' "$enrollment_service"
-fi
-if [ "$password_redacted" = yes ]; then
-    printf '  Verify worker password state with administrator privileges before applying\n'
-fi
-case "$planned_membership" in
-    missing) printf '  Add %s to the existing local Remote Login access list (%s)\n' "$account" "$ssh_access_group" ;;
-    member) printf '  Keep existing Remote Login access for %s\n' "$account" ;;
-    unrestricted) printf '  Leave Remote Login access policy as configured\n' ;;
-esac
-printf '  Leave the host-wide Remote Login setting as configured\n'
+print_plan_summary
 
 if [ "$preview" = yes ]; then
     printf '%s\n' 'Preview only. No changes applied.'
