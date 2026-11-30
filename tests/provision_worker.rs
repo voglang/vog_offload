@@ -426,7 +426,7 @@ case "$*" in
     'bootout system/org.voglang.voff.enrollment')
         [ -f "$FIXTURE/account/enrollment-loaded" ]
         "$FIXTURE/library/Application Support/org.voglang.voff/voff" __enrollment-serve --check
-        ! "$FIXTURE/library/Application Support/org.voglang.voff/voff" __check-standard-profile
+        ! "$FIXTURE/library/Application Support/org.voglang.voff/voff" __check-standard-homebrew-tools
         if [ "${FAIL_ENROLLMENT_BOOTOUT-}" = yes ]; then exit 99; fi
         rm "$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-stops"
@@ -821,17 +821,29 @@ printf '%s' "$1"
 }
 
 #[test]
-#[ignore = "requires macOS sandbox access and Homebrew installations of nono and uv"]
-fn provisioned_standard_profile_sets_path_without_granting_homebrew_access() {
+#[ignore = "requires macOS sandbox access and Homebrew installations of nono, uv and rustup"]
+fn provisioned_standard_profile_runs_selected_homebrew_tools_and_denies_brew() {
     let nono = Path::new("/opt/homebrew/bin/nono");
-    let uv = Path::new("/opt/homebrew/bin/uv");
-    let host_uv = Command::new(uv)
-        .arg("--version")
-        .output()
-        .expect("install Homebrew uv before running this acceptance check");
-    assert!(host_uv.status.success(), "{host_uv:?}");
-
+    let uv = "/opt/homebrew/bin/uv";
+    let rustup = "/opt/homebrew/bin/rustup";
+    let brew = "/opt/homebrew/bin/brew";
     let fixture = WorkerFixture::new();
+    for (program, args) in [
+        (uv, &["--offline", "--no-config", "cache", "dir"][..]),
+        (rustup, &["toolchain", "list"][..]),
+        (brew, &["--version"][..]),
+        ("/bin/bash", &[brew, "--version"][..]),
+    ] {
+        let host = Command::new(program)
+            .env_clear()
+            .env("HOME", &fixture.root)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(host.status.success(), "{program} {args:?}: {host:?}");
+    }
+
     let result = WorkerFixture::confirm(
         fixture
             .command()
@@ -847,32 +859,54 @@ fn provisioned_standard_profile_sets_path_without_granting_homebrew_access() {
     fs::create_dir_all(&control).unwrap();
     fs::write(&profile, include_str!("../scripts/standard-profile.json")).unwrap();
 
-    let output = Command::new(fixture.install().join("launch-standard"))
-        .env_clear()
-        .args([&workspace, &profile])
-        .args([
-            "/bin/bash",
-            "-ec",
-            r#"
-[[ ":$PATH:" == *:/opt/homebrew/bin:* ]]
+    let run = |args: &[&str]| {
+        Command::new(fixture.install().join("launch-standard"))
+            .env_clear()
+            .args([&workspace, &profile])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let tools = run(&[
+        "/bin/bash",
+        "-ec",
+        r#"
 [[ ! -r "$1" ]]
-printf '%s\n' 'PATH and control directory checks passed'
-exec /opt/homebrew/bin/uv --version
+[[ "$(command -v uv)" == "$2" ]]
+[[ "$(command -v rustup)" == "$3" ]]
+[[ "$(XDG_CACHE_HOME="$PWD/cache" uv --offline --no-config cache dir)" == "$PWD/cache/uv" ]]
+rustup toolchain list
 "#,
-            "fixture",
-        ])
-        .arg(&profile)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(126), "{output:?}");
-    assert_eq!(output.stdout, b"PATH and control directory checks passed\n");
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
+        "fixture",
+        profile.to_str().unwrap(),
+        uv,
+        rustup,
+    ]);
+    assert!(tools.status.success(), "{tools:?}");
+    assert_eq!(tools.stdout, b"no installed toolchains\n");
+
+    let from_path = run(&["brew", "--version"]);
     assert!(
-        diagnostic.contains("/opt/homebrew/bin/uv")
-            && (diagnostic.contains("Permission denied")
-                || diagnostic.contains("Operation not permitted")),
-        "{diagnostic}"
+        matches!(from_path.status.code(), Some(126 | 127)),
+        "{from_path:?}"
     );
+    assert!(from_path.stdout.is_empty(), "{from_path:?}");
+
+    for args in [
+        &[brew, "--version"][..],
+        &["/bin/bash", brew, "--version"][..],
+    ] {
+        let denied = run(args);
+        assert!(!denied.status.success(), "{args:?}: {denied:?}");
+        assert!(denied.stdout.is_empty(), "{args:?}: {denied:?}");
+        let diagnostic = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            diagnostic.contains(brew)
+                && (diagnostic.contains("Permission denied")
+                    || diagnostic.contains("Operation not permitted")),
+            "{args:?}: {diagnostic}"
+        );
+    }
 }
 
 #[test]
@@ -1878,7 +1912,7 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
 }
 
 #[test]
-fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap() {
+fn enrollment_provision_upgrades_a_running_0_1_24_controller_and_resumes_bootstrap() {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);
     assert!(initial.status.success(), "{initial:?}");
@@ -1891,7 +1925,12 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
     let stops = fixture.root.join("account/enrollment-stops");
     let ledger = fixture.install().join("authorized_keys");
     let ledger_before = fs::read(&ledger).unwrap();
-    let old_controller = b"#!/bin/sh\ncase \"$*\" in '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec'|'__check-job-cancel'|'__check-event-watch'|'__check-claude-broker') exit 0;; *) exit 1;; esac\n";
+    let old_controller = br#"#!/bin/sh
+case "$*" in
+    '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec'|'__check-standard-profile'|'__check-job-cancel'|'__check-event-watch'|'__check-claude-broker') exit 0 ;;
+    *) exit 1 ;;
+esac
+"#;
     fs::write(&controller, old_controller).unwrap();
 
     let preview = fixture
@@ -1902,7 +1941,7 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     assert!(
-        plan.contains("to support submitted standard profiles"),
+        plan.contains("to support the updated standard tool policy"),
         "{plan}"
     );
     assert!(plan.contains("TCP port 41773 as voffworker"), "{plan}");
@@ -1923,7 +1962,7 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
     ]));
     assert!(!unsupported.status.success(), "{unsupported:?}");
     assert!(String::from_utf8_lossy(&unsupported.stderr)
-        .contains("supplied controller does not support submitted standard profiles"));
+        .contains("supplied controller does not support the updated standard tool policy"));
     assert_eq!(fs::read(&controller).unwrap(), old_controller);
     assert!(loaded.is_file() && !stops.exists());
 

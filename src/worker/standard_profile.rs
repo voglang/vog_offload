@@ -30,6 +30,9 @@ const READ_DIRS: &[&str] = &[
 const READ_FILES: &[&str] = &[
     "/Library/Developer/CommandLineTools/usr/bin/make",
     "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+    "/opt/homebrew/bin/uv",
+    "/opt/homebrew/bin/rustup",
+    "/opt/homebrew/opt/rustup/libexec/bin/rustup",
 ];
 const PATH_DIRS: &[&str] = &[
     "/usr/bin",
@@ -244,6 +247,25 @@ mod tests {
     fn admits_default_and_narrower_permissions_with_exact_byte_digests() {
         assert_eq!(admit(DEFAULT), crate::digest(DEFAULT.as_bytes()));
         let mut narrow: Value = serde_json::from_str(DEFAULT).unwrap();
+        assert_eq!(
+            narrow["filesystem"]["read_file"],
+            json!([
+                "/Library/Developer/CommandLineTools/usr/bin/make",
+                "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+                "/opt/homebrew/bin/uv",
+                "/opt/homebrew/bin/rustup",
+                "/opt/homebrew/opt/rustup/libexec/bin/rustup",
+            ])
+        );
+        narrow["filesystem"]["read_file"] = json!([
+            "/Library/Developer/CommandLineTools/usr/bin/make",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+        ]);
+        let previous_default = narrow.to_string();
+        assert_eq!(
+            admit(&previous_default),
+            crate::digest(previous_default.as_bytes())
+        );
         narrow["filesystem"] = json!({"read": ["/bin"]});
         narrow["environment"]["set_vars"]["VOFF_JOB_PATH"] = json!("/bin:/opt/homebrew/bin");
         let compact = narrow.to_string();
@@ -362,6 +384,18 @@ mod tests {
                 "read_file",
                 json!(["/usr/bin"]),
                 "filesystem.read_file",
+            ),
+            (
+                "filesystem",
+                "read_file",
+                json!(["/opt/homebrew/bin/brew"]),
+                "disallows \"/opt/homebrew/bin/brew\"",
+            ),
+            (
+                "filesystem",
+                "read_file",
+                json!(["/opt/homebrew/bin"]),
+                "disallows \"/opt/homebrew/bin\"",
             ),
             ("meta", "name", json!("blank\nname"), "meta.name"),
             (

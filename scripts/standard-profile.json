@@ -25,7 +25,10 @@
     ],
     "read_file": [
       "/Library/Developer/CommandLineTools/usr/bin/make",
-      "/Applications/Xcode.app/Contents/Developer/usr/bin/make"
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+      "/opt/homebrew/bin/uv",
+      "/opt/homebrew/bin/rustup",
+      "/opt/homebrew/opt/rustup/libexec/bin/rustup"
     ]
   },
   "network": {

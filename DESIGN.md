@@ -241,13 +241,13 @@ with the same job ID and different profile contents is a conflict. The
 submitter retains the dispatched contents for replay even if its defaults
 later change.
 
-For acceptance, dispatch the same staged fixture under a STANDARD profile
-that adds `/opt/homebrew/bin` to the job's `PATH`. Verify the environment
-contains the entry and the job still cannot execute an ungranted Homebrew
-tool. Request access to that tool in a separate profile and verify a
-worker that forbids it rejects the dispatch before invoking the launcher.
+On Apple Silicon, the STANDARD default grants individual Homebrew executable
+files for `uv` and `rustup`, including the executable called by the Homebrew
+`rustup` wrapper. Verify both tools perform offline operations in a fresh
+workspace and that the job cannot run `brew`. A request granting the
+Homebrew directory or the `brew` executable must fail admission before launch.
 
-**Implementation status (0.1.24).** STANDARD dispatch sends the
+**Implementation status (0.1.25).** STANDARD dispatch sends the
 submitter's resolved JSON profile and retains the bytes locally for
 retries. The worker admits a closed set of settings, records the digest,
 and launches with the admitted per-job file in its private control
