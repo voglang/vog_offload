@@ -3,6 +3,7 @@ use super::{
     WORKER_ACCOUNT,
 };
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -11,10 +12,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-const CLIENT_CONFIG_ENV: &str = "VOFF_NONO_CLIENT_CONFIG";
+const CLIENT_CONFIGS_ENV: &str = "VOFF_NONO_CLIENT_CONFIGS";
+const LEGACY_CLIENT_CONFIG_ENV: &str = "VOFF_NONO_CLIENT_CONFIG";
 
-pub(super) fn paired_client(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
-    let selected = select_paired_client(explicit, |name| env::var_os(name))?;
+pub(super) fn paired_client(
+    explicit: Option<&Path>,
+    host: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let selected = select_paired_client(explicit, host, |name| env::var_os(name))?;
     if selected.is_some() {
         crate::nono_ssh::proxy_available()?;
     }
@@ -23,24 +28,96 @@ pub(super) fn paired_client(explicit: Option<&Path>) -> Result<Option<PathBuf>, 
 
 fn select_paired_client(
     explicit: Option<&Path>,
+    host: Option<&str>,
     environment: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<PathBuf>, String> {
     if environment("NONO_CAP_FILE").is_none() && environment("NONO_PROXY_TOKEN").is_none() {
         return Ok(None);
     }
-    let pinned = environment(CLIENT_CONFIG_ENV).map(PathBuf::from);
-    if explicit.is_some() && explicit != pinned.as_deref() {
-        return Ok(None);
-    }
+    let workers = granted_workers(&environment)?;
+    let available = || {
+        workers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let selected = if let Some(explicit) = explicit {
+        let absolute;
+        let explicit = if explicit.is_absolute() || workers.is_empty() {
+            explicit
+        } else {
+            absolute = env::current_dir()
+                .map_err(|error| io_error("resolve --config path", error))?
+                .join(explicit);
+            &absolute
+        };
+        let Some((name, path)) = workers.iter().find(|(_, path)| *path == explicit) else {
+            return Ok(None);
+        };
+        if host.is_some_and(|host| host != name) {
+            return Err(format!(
+                "the nono profile selects worker {name}. Use --host {name} with this --config"
+            ));
+        }
+        path
+    } else if workers.is_empty() {
+        return Err(format!(
+            "the nono profile grants no managed workers. Generate a profile with a paired worker ({CLIENT_CONFIGS_ENV}) or use a submitter relay"
+        ));
+    } else if let Some(host) = host {
+        workers.get(host).ok_or_else(|| {
+            format!(
+                "worker {host:?} is outside the nono profile's grant. Available workers are {}",
+                available()
+            )
+        })?
+    } else if workers.len() == 1 {
+        workers.values().next().unwrap()
+    } else {
+        return Err(format!(
+            "the nono profile grants multiple workers ({}). Select one with --host NAME",
+            available()
+        ));
+    };
     let nonempty = |name| environment(name).is_some_and(|value| !value.is_empty());
     if !nonempty("NONO_PROXY_TOKEN") || !(nonempty("HTTPS_PROXY") || nonempty("HTTP_PROXY")) {
         return Err("nono has no SSH network proxy. Enable the worker route in the nono profile or use a submitter relay".into());
     }
-    pinned.map(Some).ok_or_else(|| {
-        format!(
-            "the nono profile must set {CLIENT_CONFIG_ENV} to the selected pairing's client.json"
-        )
-    })
+    Ok(Some(selected.clone()))
+}
+
+fn granted_workers(
+    environment: impl Fn(&str) -> Option<OsString>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let (variable, paths) = match (
+        environment(CLIENT_CONFIGS_ENV),
+        environment(LEGACY_CLIENT_CONFIG_ENV),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "set only one of {CLIENT_CONFIGS_ENV} and {LEGACY_CLIENT_CONFIG_ENV}"
+            ));
+        }
+        (Some(configs), None) => {
+            let paths = serde_json::from_slice::<Vec<PathBuf>>(configs.as_encoded_bytes())
+                .map_err(|_| {
+                    format!("{CLIENT_CONFIGS_ENV} must be a JSON array of path strings")
+                })?;
+            (CLIENT_CONFIGS_ENV, paths)
+        }
+        (None, Some(config)) => (LEGACY_CLIENT_CONFIG_ENV, vec![config.into()]),
+        (None, None) => return Ok(BTreeMap::new()),
+    };
+    let mut workers = BTreeMap::new();
+    for path in paths {
+        let path = storage_path(&path, variable)?;
+        let name = pinned_worker(&path, variable)?.to_owned();
+        if workers.insert(name.clone(), path).is_some() {
+            return Err(format!("{variable} contains duplicate worker {name}"));
+        }
+    }
+    Ok(workers)
 }
 
 fn checked_file(path: &Path) -> Result<File, String> {
@@ -65,7 +142,15 @@ fn checked_file(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn pinned_worker(path: &Path) -> Result<&str, String> {
+fn pinned_worker<'a>(path: &'a Path, variable: &str) -> Result<&'a str, String> {
+    if !path
+        .to_str()
+        .is_some_and(|path| !path.chars().any(char::is_control))
+    {
+        return Err(format!(
+            "{variable} must contain UTF-8 paths without control characters"
+        ));
+    }
     let worker = path
         .parent()
         .filter(|worker| {
@@ -78,14 +163,14 @@ fn pinned_worker(path: &Path) -> Result<&str, String> {
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .filter(|name| provisioned_name(name));
-    worker.ok_or_else(|| format!("{CLIENT_CONFIG_ENV} must name a managed worker's client.json"))
+    worker.ok_or_else(|| format!("{variable} must name a managed worker's client.json"))
 }
 
 pub(super) fn configure(path: &Path, host: Option<&str>) -> Result<Configured, String> {
     // The launcher grants the selected pairing's files individually. Open the
     // exact manifest it supplied without scanning or probing the XDG base.
-    let path = storage_path(path, CLIENT_CONFIG_ENV)?;
-    let name = pinned_worker(&path)?;
+    let path = storage_path(path, CLIENT_CONFIGS_ENV)?;
+    let name = pinned_worker(&path, CLIENT_CONFIGS_ENV)?;
     if host.is_some_and(|host| host != name) {
         return Err(format!(
             "the nono profile selects worker {name}. Use --host {name}"
@@ -181,42 +266,148 @@ impl Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{atomic_write, ssh_command, tests::Temp};
+    use crate::client::{atomic_write, smoke_with, ssh_command, tests::Temp};
     use serde_json::json;
-    use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
     fn only_the_managed_pairing_uses_the_nono_proxy() {
         let pinned = Path::new("/example/.config/voff/worker/client.json");
         let custom = Path::new("/example/workspace/custom.json");
-        let mut vars = BTreeMap::from([(CLIENT_CONFIG_ENV, pinned.as_os_str().to_owned())]);
-        assert!(select_paired_client(None, |name| vars.get(name).cloned())
-            .unwrap()
-            .is_none());
-        vars.insert("NONO_CAP_FILE", "/example/capabilities".into());
-        assert!(select_paired_client(None, |name| vars.get(name).cloned())
-            .unwrap_err()
-            .contains("no SSH network proxy"));
-        assert!(select_paired_client(Some(pinned), |name| vars.get(name).cloned()).is_err());
+        let mut vars = BTreeMap::from([(LEGACY_CLIENT_CONFIG_ENV, pinned.as_os_str().to_owned())]);
         assert!(
-            select_paired_client(Some(custom), |name| vars.get(name).cloned())
+            select_paired_client(None, None, |name| vars.get(name).cloned())
+                .unwrap()
+                .is_none()
+        );
+        vars.insert("NONO_CAP_FILE", "/example/capabilities".into());
+        assert!(
+            select_paired_client(None, None, |name| vars.get(name).cloned())
+                .unwrap_err()
+                .contains("no SSH network proxy")
+        );
+        assert!(select_paired_client(Some(pinned), None, |name| vars.get(name).cloned()).is_err());
+        assert!(
+            select_paired_client(Some(custom), None, |name| vars.get(name).cloned())
                 .unwrap()
                 .is_none()
         );
         vars.insert("NONO_PROXY_TOKEN", "test-token".into());
         vars.insert("HTTP_PROXY", "http://127.0.0.1:8011".into());
         assert_eq!(
-            select_paired_client(None, |name| vars.get(name).cloned()).unwrap(),
+            select_paired_client(None, None, |name| vars.get(name).cloned()).unwrap(),
             Some(pinned.into())
         );
         assert_eq!(
-            select_paired_client(Some(pinned), |name| vars.get(name).cloned()).unwrap(),
+            select_paired_client(Some(pinned), None, |name| vars.get(name).cloned()).unwrap(),
             Some(pinned.into())
         );
-        vars.remove(CLIENT_CONFIG_ENV);
-        assert!(select_paired_client(None, |name| vars.get(name).cloned())
+        vars.remove(LEGACY_CLIENT_CONFIG_ENV);
+        assert!(
+            select_paired_client(None, None, |name| vars.get(name).cloned())
+                .unwrap_err()
+                .contains(CLIENT_CONFIGS_ENV)
+        );
+    }
+
+    fn proxy_environment(configs: &str) -> BTreeMap<&str, OsString> {
+        BTreeMap::from([
+            ("NONO_CAP_FILE", "/example/capabilities".into()),
+            ("NONO_PROXY_TOKEN", "test-token".into()),
+            ("HTTP_PROXY", "http://127.0.0.1:8011".into()),
+            (CLIENT_CONFIGS_ENV, configs.into()),
+        ])
+    }
+
+    #[test]
+    fn selects_only_granted_workers_without_reading_their_directories() {
+        let alpha = Path::new("/example/xdg config/voff/alpha/client.json");
+        let beta = Path::new("/example/xdg config/voff/beta/client.json");
+        let configs = json!([beta, alpha]).to_string();
+        let vars = proxy_environment(&configs);
+        let environment = |name: &str| vars.get(name).cloned();
+        assert_eq!(
+            select_paired_client(None, Some("beta"), environment).unwrap(),
+            Some(beta.into())
+        );
+        assert_eq!(
+            select_paired_client(Some(alpha), None, environment).unwrap(),
+            Some(alpha.into())
+        );
+        assert!(select_paired_client(Some(alpha), Some("beta"), environment)
             .unwrap_err()
-            .contains(CLIENT_CONFIG_ENV));
+            .contains("Use --host alpha"));
+        assert!(select_paired_client(None, None, environment)
+            .unwrap_err()
+            .contains("multiple workers (alpha, beta). Select one with --host NAME"));
+        assert!(select_paired_client(None, Some("gamma"), environment)
+            .unwrap_err()
+            .contains("Available workers are alpha, beta"));
+
+        let single_config = json!([alpha]).to_string();
+        let vars = proxy_environment(&single_config);
+        assert_eq!(
+            select_paired_client(None, None, |name| vars.get(name).cloned()).unwrap(),
+            Some(alpha.into())
+        );
+        let vars = proxy_environment("[]");
+        assert!(
+            select_paired_client(None, None, |name| vars.get(name).cloned())
+                .unwrap_err()
+                .contains("grants no managed workers")
+        );
+    }
+
+    #[test]
+    fn refuses_a_malformed_or_duplicated_grant_before_selecting_a_worker() {
+        let path = "/example/.config/voff/worker/client.json";
+        for (configs, diagnostic) in [
+            ("null".into(), "JSON array of path strings"),
+            (json!([path, 2]).to_string(), "JSON array of path strings"),
+            (
+                json!([path, "voff/other/client.json"]).to_string(),
+                "absolute path",
+            ),
+            (
+                json!([path, "/example/../voff/other/client.json"]).to_string(),
+                "without '..'",
+            ),
+            (
+                json!([path, "/example/pairings/other/client.json"]).to_string(),
+                "managed worker's client.json",
+            ),
+            (
+                json!([path, "/example/voff/=other/client.json"]).to_string(),
+                "managed worker's client.json",
+            ),
+            (
+                json!([path, "/example\0/voff/other/client.json"]).to_string(),
+                "without control characters",
+            ),
+            (
+                json!([path, "/example/.config/voff/worker/./client.json"]).to_string(),
+                "duplicate worker worker",
+            ),
+            (
+                json!([path, "/different/base/voff/worker/client.json"]).to_string(),
+                "duplicate worker worker",
+            ),
+        ] {
+            let vars = proxy_environment(&configs);
+            assert!(
+                select_paired_client(None, Some("worker"), |name| vars.get(name).cloned())
+                    .unwrap_err()
+                    .contains(diagnostic),
+                "{configs} did not report {diagnostic:?}"
+            );
+        }
+        let mut vars = proxy_environment("[]");
+        vars.insert(LEGACY_CLIENT_CONFIG_ENV, path.into());
+        assert!(
+            select_paired_client(None, Some("worker"), |name| vars.get(name).cloned())
+                .unwrap_err()
+                .contains("set only one")
+        );
     }
 
     fn legacy_pairing(temp: &Temp) -> PathBuf {
@@ -303,9 +494,35 @@ mod tests {
     }
 
     #[test]
+    fn resuming_a_plain_ssh_receipt_uses_the_current_nono_proxy() {
+        let temp = Temp::new();
+        let config = legacy_pairing(&temp);
+        let plain = super::super::configured(&config, None).unwrap();
+        let root = plain.state_dir.join("smoke");
+        let first = smoke_with(plain, None, None, false, |route, _| {
+            assert!(route.nono.is_none());
+            Err("synthetic connection closed before dispatch".into())
+        });
+        assert!(first.unwrap_err().contains("before dispatch"));
+        let receipt = fs::read_dir(root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("receipt.json");
+        let settings = configure(&config, None).unwrap();
+        let second = smoke_with(settings, None, Some(&receipt), false, |route, _| {
+            assert!(route.nono.is_some());
+            Err("synthetic resume reached the current route".into())
+        });
+        assert!(second.unwrap_err().contains("reached the current route"));
+    }
+
+    #[test]
     fn ssh_reaches_an_executable_with_spaces_quotes_and_percent_tokens_in_its_path() {
         let temp = Temp::new();
-        let executable = temp.0.join("bin with ' %h %% $() voff");
+        let executable = temp.0.join("bin with ' %h %% $() ${UNSET} voff");
         fs::write(
             &executable,
             b"#!/bin/sh\nprintf 'received <%s> <%s> <%s>\\n' \"$1\" \"$2\" \"$3\" >&2\n",

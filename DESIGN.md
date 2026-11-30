@@ -73,7 +73,13 @@ For direct submission, the operator gives the sandbox read access to a
 worker's pairing and the submitter's dedicated SSH key. The submitter
 runs OpenSSH with the paired host key and opens the SSH connection
 through the current nono session's authenticated HTTP CONNECT proxy.
-The profile admits the paired endpoint. Job staging and artifact
+At startup the trusted launcher derives `voff-workers.jsonc` from local
+pairings. Each contributes the three pairing files, the worker's state
+and artifact directories, and its SSH destination. The sandbox uses the
+generated list of client configuration paths to resolve `--host` without
+listing the submitter's private configuration directory. The generated
+file belongs to the submitter and stays outside the checkout.
+Job staging and artifact
 collection use the same worker protocol as a terminal submission.
 Each SSH connection is opened on demand, so the worker can come online
 after the sandbox starts.

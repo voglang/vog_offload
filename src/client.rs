@@ -1592,7 +1592,7 @@ fn resolve_config(config: Option<&Path>, host: Option<&str>) -> Result<Configure
     if let Some(socket) = env::var_os(SUBMITTER_SOCKET_ENV) {
         return relayed(relay_target(socket, config, host)?);
     }
-    if let Some(pinned) = nono::paired_client(config)? {
+    if let Some(pinned) = nono::paired_client(config, host)? {
         return nono::configure(&pinned, host);
     }
     if let Some(path) = config {

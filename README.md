@@ -221,31 +221,34 @@ host key. The launcher grants read access to the **dedicated voff
 private key** to processes in the sandbox. That key can authenticate to
 every worker where you have enrolled it.
 
-From the `vog_offload` checkout in a trusted terminal on Mac2, generate
-the profile for FGX. The generator reads the paired settings and checks
-file permissions. It does not read the private key's contents. These
-commands assume the default state and data locations:
+The trusted launcher generates one commented profile for all this user's
+pairings at `${XDG_CONFIG_HOME:-$HOME/.config}/nono/profiles/voff-workers.jsonc`.
+It stays outside version control. To preview the grants, run
+`scripts/submitter-nono-profile` in a trusted terminal in the checkout.
+To install the reviewed generator on the submitter and try it once:
 
 ```sh
-worker=FGXV7L97N5-kai
-install -d -m 700 "$HOME/.local/state/voff/$worker" "$HOME/.local/share/voff/$worker"
-profiles="${XDG_CONFIG_HOME:-$HOME/.config}/nono/profiles"
-mkdir -p "$profiles"
-(
-  umask 077
-  pending=$(mktemp "$profiles/.voff-fgx.XXXXXXXX") || exit 1
-  trap 'rm -f "$pending"' EXIT
-  scripts/submitter-nono-profile --host "$worker" > "$pending" &&
-    nono profile validate --strict "$pending" &&
-    mv "$pending" "$profiles/voff-fgx.json"
-)
+install -d -m 700 "$HOME/.local/libexec/voff"
+install -m 700 scripts/submitter-nono-profile "$HOME/.local/libexec/voff/submitter-nono-profile"
+python3 -I "$HOME/.local/libexec/voff/submitter-nono-profile" --install
 ```
 
-Add `--extends voff-fgx` to the existing **nono invocation** in your
-agent launcher, alongside its usual profile. Start a new session from
-that launcher. The extension supplies the path to the approved pairing,
-read access to its files, and writable directories for worker receipts
-and artifacts. Inside the new session, run:
+In `native-agents.jsonc`, add `"voff-workers"` to the beginning of the
+existing `extends` list. For example, `"extends": "default"` becomes
+`"extends": ["voff-workers", "default"]`. If migrating from the FGX-only
+setup, remove its `--extends voff-fgx` and any manually configured
+`VOFF_NONO_CLIENT_CONFIG`. In the trusted launcher, add
+the following line immediately before starting nono:
+
+```sh
+python3 -I "$HOME/.local/libexec/voff/submitter-nono-profile" --install || exit 1
+```
+
+Keep that installed generator outside the sandbox's writable paths.
+Pairing changes take effect at the next launch. The generated profile
+grants access to specific files and tells voff which pairing files are
+available. With one worker, `voff status` selects it automatically. With
+several, select the worker by name. To qualify FGX in the new session:
 
 ```sh
 voff status --host FGXV7L97N5-kai
