@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod cancel;
 mod events;
 mod execution;
 mod logs;
@@ -349,6 +350,7 @@ fn result(receipt: &Value) -> Value {
         "claimed",
         "launcher",
         "launcher_sha256",
+        cancel::CONTROLLER_CAPABILITY,
         events::HISTORY,
     ] {
         fields.remove(private);
@@ -373,7 +375,7 @@ fn reconcile(
         value["state"] = json!("cleaning");
         return Ok(true);
     }
-    if value["state"] == "running" {
+    if matches!(value["state"].as_str(), Some("running" | "cancelling")) {
         let lease = config.control(id).join("lease.lock");
         if snapshot::exists(&lease)?
             && lease_is_live(&controlled_file(&lease, false)?).map_err(err)?
@@ -492,6 +494,7 @@ fn accept_launch(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Resul
     let binary = std::env::current_exe().map_err(err)?;
     receipt["state"] = json!("running");
     receipt["accepted_ms"] = json!(millis());
+    receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
     registry.publish(id, &receipt)?;
 
     let mut child = Command::new(binary);
@@ -588,17 +591,19 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
 fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), String> {
     let control = config.control(id);
     let workspace = config.workspace(id);
-    private_dir(&workspace, false)?;
-    let mut receipt;
-    let mut command;
-    {
+    let (submitter, mut launcher, invocations, stdout, stderr) = {
         let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
-        receipt = read_receipt(config, id)?;
+        let mut receipt = read_receipt(config, id)?;
+        if receipt["state"] == "cancelling" && receipt["claimed"] != true {
+            return cancel::publish_cancelled(&registry, id, &mut receipt);
+        }
         if receipt["state"] != "running" || receipt["claimed"] == true {
             return Err("execution already claimed or unavailable".into());
         }
-        command = if receipt["kind"] == "snapshot" {
+        private_dir(&workspace, false)?;
+        let submitter = field(&receipt, "submitter")?.to_owned();
+        let mut command = if receipt["kind"] == "snapshot" {
             match execution::command(config, id, &receipt) {
                 Ok(command) => command,
                 Err(why) => return registry.uncertain(id, &mut receipt, &why),
@@ -618,69 +623,74 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         receipt["claimed"] = json!(true);
         receipt["claimed_ms"] = json!(millis());
         registry.publish(id, &receipt)?;
-    }
-    let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
-    let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
-    let launched = command
-        .current_dir(&workspace)
-        .env_clear()
-        .env("TMPDIR", &workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut launcher = match launched {
-        Ok(child) => child,
-        Err(_) => {
-            let registry = registry(config)?;
-            return registry.uncertain(
-                id,
-                &mut receipt,
-                "could not execute the configured launcher",
-            );
-        }
-    };
-    let started = millis();
-    let invocations = mark_invocation(&control);
-    let stdout = launcher
-        .stdout
-        .take()
-        .ok_or("missing launcher stdout pipe")?;
-    let stderr = launcher
-        .stderr
-        .take()
-        .ok_or("missing launcher stderr pipe")?;
-    let stdout = std::thread::spawn(move || stdout_log.run(stdout));
-    let stderr = std::thread::spawn(move || stderr_log.run(stderr));
-    {
-        let registry = registry(config)?;
-        receipt["started_ms"] = json!(started);
+        let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
+        let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
+        command
+            .current_dir(&workspace)
+            .env_clear()
+            .env("TMPDIR", &workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut launcher = match cancel::spawn(&mut command) {
+            Ok(child) => child,
+            Err(_) => {
+                return registry.uncertain(
+                    id,
+                    &mut receipt,
+                    "could not execute the configured launcher",
+                );
+            }
+        };
+        receipt["started_ms"] = json!(millis());
+        let stdout = launcher
+            .stdout
+            .take()
+            .ok_or("missing launcher stdout pipe")?;
+        let stderr = launcher
+            .stderr
+            .take()
+            .ok_or("missing launcher stderr pipe")?;
+        let stdout = std::thread::spawn(move || stdout_log.run(stdout));
+        let stderr = std::thread::spawn(move || stderr_log.run(stderr));
+        let invocations = mark_invocation(&control);
         receipt["invocations"] = json!(invocations.as_ref().ok());
         registry.publish(id, &receipt)?;
-    }
-    let native = launcher.wait();
-    let finished = millis();
+        (submitter, launcher, invocations, stdout, stderr)
+    };
+    let ready = cancel::monitor(config, id, &submitter, &mut launcher, || {
+        stdout.is_finished() && stderr.is_finished()
+    })?;
+    let Some(cancel::ObservedExit {
+        registry,
+        mut receipt,
+        finished,
+        native,
+    }) = ready
+    else {
+        // Reap if the launcher exited before we lost evidence of the
+        // process group or the log streams.
+        let _ = launcher.try_wait();
+        return Ok(());
+    };
     let counts = [
         stdout.join().ok().and_then(Result::ok),
         stderr.join().ok().and_then(Result::ok),
     ];
-    let registry = registry(config)?;
-    receipt = owned_receipt(config, field(&receipt, "submitter")?, id)?;
-    match native {
-        Ok(status) => {
-            receipt["state"] = json!("completed");
-            receipt["finished_ms"] = json!(finished);
-            receipt["invocations"] = json!(invocations.ok());
-            receipt["exit_code"] = json!(status.code());
-            receipt["signal"] = json!(status.signal());
-            receipt["stdout_bytes"] = json!(counts[0]);
-            receipt["stderr_bytes"] = json!(counts[1]);
-            if counts.iter().any(Option::is_none) || receipt["invocations"].is_null() {
-                receipt["diagnostic"] = json!("private execution evidence is incomplete");
-            }
-            registry.publish(id, &receipt)
-        }
-        Err(_) => registry.uncertain(id, &mut receipt, "could not establish launcher exit"),
+    receipt["invocations"] = json!(invocations.ok());
+    receipt["exit_code"] = json!(native.code());
+    receipt["signal"] = json!(native.signal());
+    receipt["stdout_bytes"] = json!(counts[0]);
+    receipt["stderr_bytes"] = json!(counts[1]);
+    if counts.iter().any(Option::is_none) || receipt["invocations"].is_null() {
+        receipt["diagnostic"] = json!("private execution evidence is incomplete");
+    }
+    if receipt["state"] == "cancelling" {
+        cancel::publish_cancelled(&registry, id, &mut receipt)
+    } else {
+        receipt["state"] = json!("completed");
+        receipt["finished_ms"] = json!(finished);
+        registry.publish(id, &receipt)
     }
 }
 
@@ -890,6 +900,9 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     }
     if op == "exec-snapshot" {
         return execution::launch(config, &authenticated, job_id(request)?, request);
+    }
+    if op == "cancel" {
+        return cancel::request(config, submitter, job_id(request)?);
     }
     if matches!(op, "collect-snapshot" | "read-output" | "clean-snapshot") {
         return outputs::request(config, submitter, job_id(request)?, request);
@@ -1919,6 +1932,64 @@ exec "$@"
             unsafe_root.contains("Workspace entries unavailable"),
             "{unsafe_root}"
         );
+    }
+
+    #[test]
+    fn cancellation_before_the_controller_claim_prevents_launch() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let control = config.control(ID);
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        lock(&lease, false).unwrap();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["state"] = json!("running");
+        receipt["launcher"] = json!(config.launcher);
+        receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+
+        let request = json!({"v":1,"op":"cancel","id":ID});
+        let accepted = dispatch(&config, &request).unwrap();
+        assert_eq!(accepted["state"], "cancelling");
+        assert_eq!(dispatch(&config, &request).unwrap(), accepted);
+        assert!(accepted.get(cancel::CONTROLLER_CAPABILITY).is_none());
+        execute_accepted(&config, ID, lease).unwrap();
+
+        let cancelled = dispatch(&config, &request).unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(
+            cancelled["cancel_requested_ms"],
+            accepted["cancel_requested_ms"]
+        );
+        assert!(cancelled["started_ms"].is_null());
+        assert!(cancelled["finished_ms"].is_number());
+        assert_eq!(cancelled["invocations"], 0);
+        assert!(!control.join("invocations.log").exists());
+    }
+
+    #[test]
+    fn cancellation_refuses_legacy_live_controller_and_preserves_lost_lease_uncertainty() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let lease = controlled_file(&config.control(ID).join("lease.lock"), true).unwrap();
+        lock(&lease, false).unwrap();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["state"] = json!("running");
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        let request = json!({"v":1,"op":"cancel","id":ID});
+        let why = dispatch(&config, &request).unwrap_err();
+        assert!(why.contains("running controller predates"), "{why}");
+        assert_eq!(read_receipt(&config, ID).unwrap()["state"], "running");
+
+        receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        let accepted = dispatch(&config, &request).unwrap();
+        assert_eq!(accepted["state"], "cancelling");
+        drop(lease);
+
+        let lost = dispatch(&config, &request).unwrap();
+        assert_eq!(lost["state"], "uncertain");
+        assert_eq!(accepted["cancel_requested_ms"], lost["cancel_requested_ms"]);
+        assert_eq!(dispatch(&config, &request).unwrap(), lost);
     }
 
     #[test]

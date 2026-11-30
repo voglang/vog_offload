@@ -1,0 +1,377 @@
+use super::{
+    controlled_file, err, millis, owned_receipt, registry, result, stage_lock, Config, Registry,
+};
+use serde_json::{json, Value};
+use std::fs::{self, File, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus};
+use std::time::{Duration, Instant};
+
+// Only a controller from an accepting binary that understands cancelling
+// may be asked to stop. A previous controller can still be running after
+// the worker entry point has been upgraded.
+pub(super) const CONTROLLER_CAPABILITY: &str = "controller_cancellation";
+const POLL: Duration = Duration::from_millis(100);
+const TERM_GRACE: Duration = Duration::from_millis(500);
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+pub(super) fn request(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
+    // A staged snapshot can be discarded under the staging lock. Acquire
+    // that lock before the registry, matching discard and dispatch.
+    let before = owned_receipt(config, submitter, id)?;
+    let _stage = (before["state"] == "staged")
+        .then(|| stage_lock(&config.control(id), false))
+        .transpose()?;
+    let registry = registry(config)?;
+    let mut receipt = registry.observe(submitter, id)?;
+    match receipt["state"].as_str() {
+        Some("staged") => {
+            receipt["cancel_requested_ms"] = json!(millis());
+            publish_cancelled(&registry, id, &mut receipt)?;
+        }
+        Some("running") => {
+            if receipt[CONTROLLER_CAPABILITY] != true {
+                return Err("the running controller predates job cancellation".into());
+            }
+            receipt["cancel_requested_ms"] = json!(millis());
+            receipt["state"] = json!("cancelling");
+            registry.publish(id, &receipt)?;
+        }
+        _ => {}
+    }
+    Ok(result(&receipt))
+}
+
+pub(super) fn publish_cancelled(
+    registry: &Registry<'_>,
+    id: &str,
+    receipt: &mut Value,
+) -> Result<(), String> {
+    receipt["state"] = json!("cancelled");
+    receipt["finished_ms"] = json!(millis());
+    registry.publish(id, receipt)
+}
+
+pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
+    // An independent session permits only the launcher's descendants to
+    // join the job group. The controller remains outside it.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+pub(super) struct ObservedExit<'a> {
+    pub(super) registry: Registry<'a>,
+    pub(super) receipt: Value,
+    pub(super) finished: u64,
+    pub(super) native: ExitStatus,
+}
+
+pub(super) fn monitor<'a>(
+    config: &'a Config,
+    id: &str,
+    submitter: &str,
+    launcher: &mut Child,
+    logs_drained: impl Fn() -> bool,
+) -> Result<Option<ObservedExit<'a>>, String> {
+    let group = libc::pid_t::try_from(launcher.id())
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or("invalid launcher process group")?;
+    let receipt_path = config.control(id).join("receipt.json");
+    let mut observed: Option<(Metadata, File)> = None;
+    let mut launcher_finished = None;
+    let mut native = None;
+    let mut cancelling = false;
+    let mut cancelling_since: Option<Instant> = None;
+    let mut forced = false;
+    let mut stopped = false;
+    let record_uncertain = |why: &str| {
+        let registry = registry(config)?;
+        let mut receipt = owned_receipt(config, submitter, id)?;
+        registry.uncertain(id, &mut receipt, why)?;
+        Ok(None)
+    };
+
+    loop {
+        if launcher_finished.is_none() {
+            match exited(group) {
+                Ok(true) => launcher_finished = Some(millis()),
+                Ok(false) => {}
+                Err(error) => {
+                    return record_uncertain(&format!("could not observe launcher exit: {error}"));
+                }
+            }
+        }
+
+        // Receipt replacements are atomic. Take the registry only to
+        // commit an outcome, then check for a concurrently accepted cancel.
+        if !cancelling {
+            let current = fs::symlink_metadata(&receipt_path).map_err(err)?;
+            if observed.as_ref().is_none_or(|(previous, _)| {
+                previous.dev() != current.dev() || previous.ino() != current.ino()
+            }) {
+                // Keep the observed inode open so it can't be reused between
+                // polls. owned_receipt reads this version or a later one.
+                let file = controlled_file(&receipt_path, false)?;
+                let metadata = file.metadata().map_err(err)?;
+                cancelling = owned_receipt(config, submitter, id)?["state"] == "cancelling";
+                observed = Some((metadata, file));
+            }
+        }
+        let drained = logs_drained();
+        if cancelling {
+            let started = match cancelling_since {
+                Some(started) => started,
+                None => {
+                    if let Err(error) = request_stop(group, libc::SIGTERM) {
+                        return record_uncertain(&format!(
+                            "could not stop job process group: {error}"
+                        ));
+                    }
+                    *cancelling_since.insert(Instant::now())
+                }
+            };
+            if !forced && started.elapsed() >= TERM_GRACE {
+                if let Err(error) = request_stop(group, libc::SIGKILL) {
+                    return record_uncertain(&format!(
+                        "could not force job process group to stop: {error}"
+                    ));
+                }
+                forced = true;
+            }
+            if forced && launcher_finished.is_some() && !stopped {
+                // Reap only after the last signal and a confirmed launcher exit.
+                // A reused group ID can delay verification but is never signalled.
+                if native.is_none() {
+                    match launcher.wait() {
+                        Ok(status) => native = Some(status),
+                        Err(error) => {
+                            return record_uncertain(&format!("could not reap launcher: {error}"))
+                        }
+                    }
+                }
+                match group_stopped(group) {
+                    Ok(confirmed) => stopped = confirmed,
+                    Err(error) => {
+                        return record_uncertain(&format!(
+                            "could not verify job process group stopped: {error}"
+                        ));
+                    }
+                }
+            }
+            if started.elapsed() >= STOP_LIMIT && !(stopped && drained) {
+                let why = if stopped {
+                    "execution logs did not close after stopping the job process group"
+                } else {
+                    "job process group did not stop within the cancellation deadline"
+                };
+                return record_uncertain(why);
+            }
+        }
+
+        if let Some(finished) = launcher_finished.filter(|_| drained && (!cancelling || stopped)) {
+            let registry = registry(config)?;
+            let mut receipt = owned_receipt(config, submitter, id)?;
+            match receipt["state"].as_str() {
+                Some("running") => {}
+                Some("cancelling") if stopped => {}
+                Some("cancelling") => {
+                    cancelling = true;
+                    continue;
+                }
+                _ => return Err("execution receipt changed unexpectedly".into()),
+            }
+            let native = match native.map_or_else(|| launcher.wait(), Ok) {
+                Ok(status) => status,
+                Err(error) => {
+                    registry.uncertain(
+                        id,
+                        &mut receipt,
+                        &format!("could not reap launcher: {error}"),
+                    )?;
+                    return Ok(None);
+                }
+            };
+            return Ok(Some(ObservedExit {
+                registry,
+                receipt,
+                finished,
+                native,
+            }));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn exited(pid: libc::pid_t) -> io::Result<bool> {
+    // WNOWAIT observes the exit without releasing the child PID. Keep it
+    // reserved until the last possible group signal, even while draining
+    // logs after the launcher has exited.
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } == 0 {
+            return Ok(unsafe { info.si_pid() } == pid);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn group_signal(group: libc::pid_t, code: libc::c_int) -> io::Result<bool> {
+    if unsafe { libc::killpg(group, code) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(false);
+    }
+    Err(error)
+}
+
+fn request_stop(group: libc::pid_t, code: libc::c_int) -> io::Result<()> {
+    // The group is the launcher's own session and its leader is unreaped.
+    // Darwin can return EPERM when the remaining group members are zombies.
+    // Verify absence independently after reaping.
+    match group_signal(group, code) {
+        Ok(_) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn group_stopped(group: libc::pid_t) -> io::Result<bool> {
+    match group_signal(group, 0) {
+        Ok(false) => Ok(true),
+        Ok(true) => {
+            // On Linux, orphaned zombies may remain under a container's PID 1.
+            // Verify that any remaining members are dead.
+            #[cfg(target_os = "linux")]
+            {
+                linux_group_stopped(group)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(false)
+            }
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_group_stopped(group: libc::pid_t) -> io::Result<bool> {
+    let mut observed_member = false;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let current_group = unsafe { libc::getpgid(pid) };
+        if current_group == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        if current_group != group {
+            continue;
+        }
+        let stat = match std::fs::read(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(error) => return Err(error),
+        };
+        // /proc/PID/stat starts with PID and a parenthesized command name.
+        // Start from the last ")" because the name can contain parentheses.
+        let end = stat
+            .iter()
+            .rposition(|byte| *byte == b')')
+            .ok_or_else(|| io::Error::other("invalid process status"))?;
+        let mut fields = stat[end + 1..]
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let state = fields
+            .next()
+            .ok_or_else(|| io::Error::other("missing process state"))?;
+        let member = fields
+            .nth(1)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.parse::<libc::pid_t>().ok())
+            .ok_or_else(|| io::Error::other("missing process group"))?;
+        if member != group {
+            continue;
+        }
+        observed_member = true;
+        if !matches!(state, b"Z" | b"X" | b"x") {
+            return Ok(false);
+        }
+        // A dead thread group leader can still have live threads. Field 20
+        // of /proc/PID/stat counts all the threads in the process.
+        let threads = fields
+            .nth(14)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.parse::<usize>().ok())
+            .ok_or_else(|| io::Error::other("missing process thread count"))?;
+        if threads > 1 {
+            return Ok(false);
+        }
+    }
+    // A missing list does not explain the group the kernel just reported.
+    // Try again if it disappeared or could not be observed during this scan.
+    Ok(observed_member)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::process::Stdio;
+
+    #[test]
+    fn exited_launcher_still_owns_its_descendants_process_group() {
+        let mut launcher = spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; /bin/sleep 10 & printf ready; exit 17"])
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let group = launcher.id() as libc::pid_t;
+        let mut pipe = launcher.stdout.take().unwrap();
+        let mut ready = [0; 5];
+        pipe.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"ready");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !exited(group).unwrap() {
+            assert!(Instant::now() < deadline, "launcher did not exit");
+            std::thread::sleep(POLL);
+        }
+        assert!(!group_stopped(group).unwrap());
+        request_stop(group, libc::SIGTERM).unwrap();
+        assert!(!group_stopped(group).unwrap());
+        request_stop(group, libc::SIGKILL).unwrap();
+        assert_eq!(launcher.wait().unwrap().code(), Some(17));
+        while !group_stopped(group).unwrap() {
+            assert!(Instant::now() < deadline, "job group did not stop");
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(pipe.read(&mut ready).unwrap(), 0);
+    }
+}

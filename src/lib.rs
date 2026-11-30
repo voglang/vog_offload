@@ -34,6 +34,7 @@ On the submitter
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--host NAME] [--config CLIENT.json]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude] [--output RELPATH]... -- PROGRAM [ARG...]
+  voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
@@ -50,8 +51,9 @@ On the worker as administrator
 Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
 Logs shows retained stdout and stderr for one job.
 Watch prints one page of your job events as JSON.
-Stage saves a directory snapshot. Discard removes a staged snapshot and keeps its receipt.
-Exec starts a staged snapshot. Collect verifies declared outputs. Clean retires the
+Stage saves a directory snapshot. Discard removes a staged or cancelled snapshot and keeps its receipt.
+Exec starts a staged snapshot. Cancel requests cancellation and keeps job evidence.
+Collect verifies declared outputs. Clean retires the
 worker's workspace after verified collection.
 With one paired worker, job commands use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
@@ -114,8 +116,8 @@ the same ID, directory contents and metadata.
 const DISCARD_USAGE: &str = "\
 Usage: voff discard JOB_ID [--host NAME] [--config CLIENT.json]
 
-Remove the staged snapshot files for one of your jobs and print its retained
-receipt as JSON. Use a new job ID to stage another snapshot.
+Remove snapshot files for one of your staged or cancelled jobs and print its
+retained receipt as JSON. Use a new job ID to stage another snapshot.
 
   voff discard 0123456789abcdef0123456789abcdef --host lab";
 
@@ -130,6 +132,14 @@ Repeat the same job ID and request after a lost reply. The worker rejects a
 different route, command or output list for the same execution.
 
   voff exec 0123456789abcdef0123456789abcdef --output result.txt -- /bin/cp input.txt result.txt";
+
+const CANCEL_USAGE: &str = "\
+Usage: voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
+
+Request cancellation of one of your jobs and print its receipt as JSON.
+The worker keeps the job's workspace and logs. A cancelling receipt confirms
+the request was accepted. Check voff status JOB_ID for the final outcome.
+After a lost reply, repeat the request for the same job on the same worker.";
 
 const COLLECT_USAGE: &str = "\
 Usage: voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
@@ -444,6 +454,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if matches!(
                 arg.as_str(),
                 "__check-job-logs"
+                    | "__check-job-cancel"
                     | "__check-snapshot-stage"
                     | "__check-standard-exec"
                     | "__check-event-watch"
@@ -577,14 +588,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 return stage_directory(directory, opts);
             }
         }
-        [cmd, args @ ..] if cmd == "discard" => {
+        [cmd, args @ ..] if matches!(cmd.as_str(), "discard" | "cancel") => {
+            let usage = if cmd == "discard" {
+                DISCARD_USAGE
+            } else {
+                CANCEL_USAGE
+            };
             let (id, opts) = leading_positional(args);
             if matches!(opts, [flag] if is_help(flag)) {
-                println!("{DISCARD_USAGE}");
+                println!("{usage}");
             } else {
-                let id = id.ok_or_else(|| format!("missing JOB_ID\n{DISCARD_USAGE}"))?;
+                let id = id.ok_or_else(|| format!("missing JOB_ID\n{usage}"))?;
                 let args = options(opts, false)?;
-                return client::snapshot::discard(args.config, args.host, id);
+                return if cmd == "discard" {
+                    client::snapshot::discard(args.config, args.host, id)
+                } else {
+                    client::execution::cancel(args.config, args.host, id)
+                };
             }
         }
         [cmd, args @ ..] if matches!(cmd.as_str(), "exec" | "collect" | "clean") => {
@@ -715,11 +735,13 @@ mod tests {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
             run(&args)
         };
-        for cmd in ["exec", "collect", "clean"] {
+        for cmd in ["exec", "cancel", "collect", "clean"] {
             assert!(run_args(&[cmd, "--help"]).is_ok());
         }
         assert!(run_args(&["__check-standard-exec"]).is_ok());
         assert!(run_args(&["__check-standard-exec", "extra"]).is_err());
+        assert!(run_args(&["__check-job-cancel"]).is_ok());
+        assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
         for (args, message) in [
@@ -728,6 +750,11 @@ mod tests {
                 "separate the command with --",
             ),
             (vec!["exec", id, "--"], "supply a program"),
+            (vec!["cancel"], "missing JOB_ID"),
+            (
+                vec!["cancel", "invalid", "--config", "/missing"],
+                "32 lowercase hexadecimal",
+            ),
             (
                 vec!["exec", id, "--mode", "unknown", "--", "/bin/true"],
                 "--mode must be standard or llm",

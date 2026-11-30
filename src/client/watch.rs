@@ -29,7 +29,14 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
         .filter(|state| {
             matches!(
                 *state,
-                "staged" | "running" | "completed" | "uncertain" | "cleaning" | "cleaned"
+                "staged"
+                    | "running"
+                    | "cancelling"
+                    | "cancelled"
+                    | "completed"
+                    | "uncertain"
+                    | "cleaning"
+                    | "cleaned"
             )
         })
         .ok_or("invalid state in worker watch event")?;
@@ -69,6 +76,11 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
         "event_id": event_id, "job_id": job_id, "kind": kind, "state": state,
         "observed_ms": observed_ms, "exit_code": exit_code, "signal": signal,
     });
+    if let Some(started_ms) = event.get("started_ms") {
+        view["started_ms"] = json!(started_ms
+            .as_u64()
+            .ok_or("invalid start time in worker watch event")?);
+    }
     if let Some(collected) = event.get("collected") {
         view["collected"] = json!(collected
             .as_bool()
@@ -282,6 +294,33 @@ mod tests {
         assert!(page_view(page, Some("start-token")).is_err());
         page["has_more"] = json!(true);
         assert!(page_view(page, None).is_err());
+    }
+
+    #[test]
+    fn cancellation_events_keep_available_start_and_exit_evidence() {
+        let mut event = response()["result"]["events"][0].clone();
+        event["state"] = json!("cancelling");
+        event["kind"] = json!("cancelling");
+        event["exit_code"] = Value::Null;
+        event["started_ms"] = json!(111);
+        let view = event_view(&event, "event").unwrap();
+        assert_eq!(view["started_ms"], 111);
+        assert_eq!(view["kind"], "cancelling");
+
+        event["state"] = json!("cancelled");
+        event["kind"] = json!("cancelled");
+        event["signal"] = json!(15);
+        let view = event_view(&event, "event").unwrap();
+        assert_eq!(view["signal"], 15);
+
+        event["signal"] = Value::Null;
+        event.as_object_mut().unwrap().remove("started_ms");
+        let view = event_view(&event, "event").unwrap();
+        assert!(view.get("started_ms").is_none());
+        assert!(view["exit_code"].is_null());
+        assert!(view["signal"].is_null());
+        event["started_ms"] = json!(-1);
+        assert!(event_view(&event, "event").is_err());
     }
 
     #[test]

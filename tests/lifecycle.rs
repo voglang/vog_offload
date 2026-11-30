@@ -2,9 +2,11 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::Write;
+use std::ffi::CString;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -256,6 +258,258 @@ fn wait_exit(config: &Path, id: &str) -> Value {
         assert!(Instant::now() < end, "job failed to complete: {status}");
         sleep(Duration::from_millis(30));
     }
+}
+
+fn stage_task(config: &Path, id: &str, script: &[u8]) {
+    let manifest = serde_json::to_vec(&json!({"files":[{
+        "path":"task", "size":script.len(), "sha256":format!("{:x}", Sha256::digest(script)),
+        "executable":false,
+    }]}))
+    .unwrap();
+    let request = json!({
+        "v":1,"op":"stage-snapshot","id":id,"topic":"cancellation","reason":"fixture",
+        "requested_by":"fixture","manifest_bytes":manifest.len(),
+        "manifest_sha256":format!("{:x}", Sha256::digest(&manifest)),
+    });
+    let body = [manifest.as_slice(), script].concat();
+    let response = endpoint_stream(config, &request, &body, false).unwrap();
+    assert_eq!(response["result"]["state"], "staged", "{response}");
+}
+
+fn cancellation_worker(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+    let launcher = fixture.write("launch-lifecycle", "#!/bin/sh\nexit 99\n", 0o700);
+    fixture.write("launch-standard", "#!/bin/sh\nshift\nexec \"$@\"\n", 0o700);
+    fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
+    fixture.write(
+        "lifecycle-profile.json",
+        "{\"network\":{\"block\":true}}\n",
+        0o600,
+    );
+    let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(account.status.success(), "{account:?}");
+    let account = String::from_utf8(account.stdout).unwrap();
+    let state = fixture.0.join("state");
+    let mut policy = json!({"state_dir":state,"worker":"test-worker","submitter":"test-owner",
+        "account":account.trim(),"launcher":launcher});
+    let owner = fixture.write("owner.json", &policy.to_string(), 0o600);
+    policy["submitter"] = json!("foreign-owner");
+    let foreign = fixture.write("foreign.json", &policy.to_string(), 0o600);
+    (state, owner, foreign)
+}
+
+fn process_pipe(workspace: &Path) -> File {
+    let path = workspace.join("processes");
+    let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // The fixture owns the workspace and keeps the encoded path alive during mkfifo.
+    let created = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+    assert_eq!(
+        created,
+        0,
+        "{}: {}",
+        path.display(),
+        io::Error::last_os_error()
+    );
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap()
+}
+
+fn pipe_has_writer(pipe: &mut File) -> bool {
+    // The workload and its descendants hold the writable end without writing.
+    // EOF shows that they have all closed it or exited.
+    match pipe.read(&mut [0; 1]) {
+        Ok(0) => false,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
+        unexpected => panic!("unexpected read from process pipe: {unexpected:?}"),
+    }
+}
+
+fn wait_for_receipt(state: &Path, id: &str, expected: &str) -> Value {
+    let path = state.join("control").join(id).join("receipt.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if receipt["state"] == expected {
+            return receipt;
+        }
+        assert!(
+            matches!(receipt["state"].as_str(), Some("running" | "cancelling"))
+                && Instant::now() < deadline,
+            "job {id} did not reach {expected}: {receipt}"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn running_cancellation_stops_descendants_and_survives_reconnect() {
+    let fixture = Fixture::new();
+    let (state, owner, foreign) = cancellation_worker(&fixture);
+    let script = br#"set -eu
+exec 3>processes
+case "$1" in
+cancel)
+    printf 'primary started\n'
+    # The child's lifetime does not keep the controller's log streams open.
+    /bin/sh "$0" child </dev/null >/dev/null 2>&1 &
+    wait "$!"
+    ;;
+child)
+    trap 'printf "received TERM\n" >> child-term' TERM
+    : > child-ready
+    remaining=600
+    while [ -d "$PWD" ] && [ "$remaining" -gt 0 ]; do
+        /bin/sleep 0.05 || :
+        remaining=$((remaining - 1))
+    done
+    exit 99
+    ;;
+sibling)
+    remaining=600
+    until [ -f release ]; do
+        [ -d "$PWD" ] && [ "$remaining" -gt 0 ] || exit 98
+        /bin/sleep 0.05
+        remaining=$((remaining - 1))
+    done
+    printf 'sibling finished\n' > result.txt
+    ;;
+esac
+"#;
+    let workspaces = state.join("workspaces");
+    let workspace = workspaces.join(FIRST);
+    let sibling = workspaces.join(SECOND);
+    stage_task(&owner, FIRST, script);
+    stage_task(&owner, SECOND, script);
+    let mut cancelled_processes = process_pipe(&workspace);
+    let mut sibling_processes = process_pipe(&sibling);
+    for (id, role) in [(FIRST, "cancel"), (SECOND, "sibling")] {
+        let execution = rpc(
+            &owner,
+            json!({"v":1,"op":"exec-snapshot","id":id,
+            "mode":"standard","argv":["/bin/sh","task",role],"outputs":["result.txt"]}),
+        );
+        assert_eq!(execution["state"], "running", "{execution}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !workspace.join("child-ready").exists() || !pipe_has_writer(&mut sibling_processes) {
+        assert!(Instant::now() < deadline, "workloads did not start");
+        sleep(Duration::from_millis(20));
+    }
+    assert!(pipe_has_writer(&mut cancelled_processes));
+    let baseline = rpc(&owner, json!({"v":1,"op":"watch"}));
+    let cursor = baseline["next_cursor"].as_str().unwrap();
+    let cancel = json!({"v":1,"op":"cancel","id":FIRST});
+    let denied = endpoint(&foreign, &cancel, false).unwrap();
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert_eq!(
+        denied["error"],
+        "job is unavailable to this submitter and worker"
+    );
+    assert_eq!(
+        rpc(&owner, json!({"v":1,"op":"status","id":FIRST}))["state"],
+        "running"
+    );
+    endpoint(&owner, &cancel, true);
+
+    // The cancel reply is lost. Let both controllers finish before reconnecting.
+    let cancelled = wait_for_receipt(&state, FIRST, "cancelled");
+    assert_eq!(cancelled["invocations"], 1, "{cancelled}");
+    assert_eq!(
+        fs::read_to_string(workspace.join("child-term")).unwrap(),
+        "received TERM\n"
+    );
+    assert!(
+        !pipe_has_writer(&mut cancelled_processes),
+        "a cancelled workload process is still running"
+    );
+    assert!(
+        pipe_has_writer(&mut sibling_processes),
+        "cancellation stopped the sibling job"
+    );
+    fs::write(sibling.join("release"), "").unwrap();
+    let completed = wait_for_receipt(&state, SECOND, "completed");
+    assert_eq!(completed["exit_code"], 0, "{completed}");
+    assert_eq!(completed["invocations"], 1, "{completed}");
+    assert_eq!(
+        fs::read(sibling.join("result.txt")).unwrap(),
+        b"sibling finished\n"
+    );
+
+    let reconnect = json!({"v":1,"op":"watch","after":cursor});
+    let page = rpc(&owner, reconnect.clone());
+    let transitions: Vec<_> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            (
+                event["job_id"].as_str().unwrap(),
+                event["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        transitions,
+        [
+            (FIRST, "cancelling"),
+            (FIRST, "cancelled"),
+            (SECOND, "completed")
+        ]
+    );
+    assert_eq!(page["has_more"], false, "{page}");
+    let retry = rpc(&owner, cancel.clone());
+    assert_eq!(retry["state"], "cancelled", "{retry}");
+    assert!(retry["cancel_requested_ms"].as_u64().is_some(), "{retry}");
+    assert_eq!(
+        retry["cancel_requested_ms"],
+        cancelled["cancel_requested_ms"]
+    );
+    assert_eq!(rpc(&owner, cancel), retry);
+    let logs = rpc(&owner, json!({"v":1,"op":"logs","id":FIRST}));
+    assert_eq!(logs["stdout"]["text"], "primary started\n", "{logs}");
+    assert_eq!(rpc(&owner, reconnect), page, "retry changed watch history");
+    assert_eq!(
+        rpc(
+            &owner,
+            json!({"v":1,"op":"watch","after":page["next_cursor"]})
+        )["events"],
+        json!([])
+    );
+}
+
+#[test]
+fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
+    let fixture = Fixture::new();
+    let (state, owner, _) = cancellation_worker(&fixture);
+    let script = b"exit 0\n";
+    stage_task(&owner, FIRST, script);
+    let cancel = json!({"v":1,"op":"cancel","id":FIRST});
+    let cancelled = rpc(&owner, cancel.clone());
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["invocations"], 0, "{cancelled}");
+    let execution = json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","argv":["/bin/sh","task"],"outputs":[]});
+    assert_eq!(endpoint(&owner, &execution, false).unwrap()["ok"], false);
+    assert_eq!(rpc(&owner, cancel), cancelled);
+    let workspace = state.join("workspaces").join(FIRST);
+    assert_eq!(fs::read(workspace.join("task")).unwrap(), script);
+    let discarded = rpc(&owner, json!({"v":1,"op":"discard-snapshot","id":FIRST}));
+    assert_eq!(discarded["state"], "cleaned", "{discarded}");
+    assert_eq!(discarded["invocations"], 0, "{discarded}");
+    assert!(!workspace.exists());
+    let page = rpc(&owner, json!({"v":1,"op":"watch"}));
+    let kinds: Vec<_> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            assert_eq!(event["job_id"], FIRST, "{event}");
+            event["kind"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(kinds, ["staged", "cancelled", "cleaning", "cleaned"]);
 }
 
 #[test]

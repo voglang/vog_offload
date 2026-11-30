@@ -239,11 +239,13 @@ impl Receipt {
             )?;
             let view = public_job(&value, &self.route, submitter, Some(&self.job_id))?;
             match view["state"].as_str() {
-                Some("completed" | "uncertain") => return Ok(view),
-                Some("running") if started.elapsed() < DEADLINE => {
+                Some("completed" | "uncertain" | "cancelled") => return Ok(view),
+                Some("running" | "cancelling") if started.elapsed() < DEADLINE => {
                     thread::sleep(Duration::from_millis(150));
                 }
-                Some("running") => return Err("Timed out observing the watch fixture job".into()),
+                Some("running" | "cancelling") => {
+                    return Err("Timed out observing the watch fixture job".into());
+                }
                 _ => return Err("Unexpected state while observing the watch fixture job".into()),
             }
         }
@@ -262,7 +264,10 @@ impl Receipt {
             let page = watch::page_on(&self.route, submitter, cursor.as_deref(), command)?;
             for event in page["events"].as_array().expect("validated watch events") {
                 if event["job_id"] == self.job_id
-                    && matches!(event["kind"].as_str(), Some("completed" | "uncertain"))
+                    && matches!(
+                        event["kind"].as_str(),
+                        Some("completed" | "uncertain" | "cancelled")
+                    )
                     && matching.replace(event.clone()).is_some()
                 {
                     return Err(

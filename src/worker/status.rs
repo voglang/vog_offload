@@ -128,20 +128,29 @@ fn read_job(
     has_workspace: Result<bool, &String>,
 ) -> Result<Job, String> {
     let mut receipt = read_receipt(config, id)?;
-    let mut running = Ok(false);
-    if receipt["state"] == "running" {
-        running = live_lease(config, id);
-        if !matches!(running, Ok(true)) {
+    let mut lease = Ok(false);
+    if matches!(receipt["state"].as_str(), Some("running" | "cancelling")) {
+        lease = live_lease(config, id);
+        if !matches!(lease, Ok(true)) {
             // Completion may have been published between the first read and the probe.
             receipt = read_receipt(config, id)?;
         }
     }
     let (state, activity) = match field(&receipt, "state")? {
-        "running" => match running {
+        "running" => match lease {
             Ok(true) => ("running", Activity::Active),
             Ok(false) => ("running (no live lease)", Activity::Uncertain),
             Err(_) => ("running (lease could not be verified)", Activity::Uncertain),
         },
+        "cancelling" => match lease {
+            Ok(true) => ("cancelling", Activity::Active),
+            Ok(false) => ("cancelling (no live lease)", Activity::Uncertain),
+            Err(_) => (
+                "cancelling (lease could not be verified)",
+                Activity::Uncertain,
+            ),
+        },
+        "cancelled" => ("cancelled", Activity::Inactive),
         "uncertain" => ("uncertain", Activity::Uncertain),
         "staged" => ("staged", Activity::Inactive),
         "completed" => ("completed", Activity::Inactive),

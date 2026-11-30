@@ -298,11 +298,11 @@ impl Receipt {
                 }
             }
             match value["state"].as_str() {
-                Some("completed" | "uncertain") => return Ok(value),
-                Some("running") if started.elapsed() < DEADLINE => {
+                Some("completed" | "uncertain" | "cancelled") => return Ok(value),
+                Some("running" | "cancelling") if started.elapsed() < DEADLINE => {
                     thread::sleep(Duration::from_millis(150))
                 }
-                Some("running") => {
+                Some("running" | "cancelling") => {
                     return Err(format!("Timed out observing isolation job {}", job.id));
                 }
                 _ => return Err(format!("Unexpected state for isolation job {}", job.id)),

@@ -781,6 +781,7 @@ controller_status() {
                 "$installed_binary" __check-job-logs >/dev/null 2>&1 &&
                 "$installed_binary" __check-snapshot-stage >/dev/null 2>&1 &&
                 "$installed_binary" __check-standard-exec >/dev/null 2>&1 &&
+                "$installed_binary" __check-job-cancel >/dev/null 2>&1 &&
                 "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
@@ -980,7 +981,7 @@ fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s for resumable job events and Claude broker support\n' "$installed_binary"
+    printf '  Replace the installed controller at %s for submitter job cancellation\n' "$installed_binary"
 fi
 if [ "$enrollment_loaded" = no ]; then
     printf '  Start the enrollment listener at %s\n' "$enrollment_service"
@@ -1116,6 +1117,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support verified snapshot staging'
     "$stage/voff" __check-standard-exec >/dev/null 2>&1 ||
         fail 'the supplied controller does not support standard command execution'
+    "$stage/voff" __check-job-cancel >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support submitter job cancellation'
     "$stage/voff" __check-event-watch >/dev/null 2>&1 ||
         fail 'the supplied controller does not support resumable job events'
     "$stage/voff" __check-claude-broker >/dev/null 2>&1 ||

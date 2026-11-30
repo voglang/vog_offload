@@ -133,11 +133,41 @@ fn execution_view(
         || !view["policy_sha256"].as_str().is_some_and(is_sha256)
         || !matches!(
             view["state"].as_str(),
-            Some("running" | "completed" | "uncertain" | "cleaned")
+            Some("running" | "cancelling" | "cancelled" | "completed" | "uncertain" | "cleaned")
         )
         || value["accepted_ms"].as_u64().is_none()
     {
         return Err("worker acknowledgment does not match the exec request".into());
+    }
+    Ok(view)
+}
+
+pub(crate) fn cancel(config: Option<&Path>, host: Option<&str>, id: &str) -> Result<(), String> {
+    validate_id(id)?;
+    let (route, submitter) = authenticated_route(config, host)?;
+    let receipt = control(
+        &route,
+        json!({"v":1, "op":"cancel", "id":id}),
+        VIEW_LIMIT,
+        &mut super::ssh_command,
+    )?;
+    let view = cancellation_view(&receipt, &route, &submitter, id)?;
+    writeln!(io::stdout().lock(), "{view}")
+        .map_err(|error| format!("write cancellation receipt: {error}"))
+}
+
+fn cancellation_view(
+    receipt: &Value,
+    route: &Route,
+    submitter: &str,
+    id: &str,
+) -> Result<Value, String> {
+    let view = public_job(receipt, route, submitter, Some(id))?;
+    if !matches!(
+        view["state"].as_str(),
+        Some("cancelling" | "cancelled" | "completed" | "uncertain" | "cleaning" | "cleaned")
+    ) {
+        return Err("worker returned an invalid state for cancellation".into());
     }
     Ok(view)
 }
@@ -730,5 +760,42 @@ mod tests {
         reply["provider"] = json!("claude");
         let view = execution_view(&reply, &route, "submitter", &request).unwrap();
         assert_eq!(view["provider"], "claude");
+        for state in ["cancelling", "cancelled"] {
+            reply["state"] = json!(state);
+            assert!(execution_view(&reply, &route, "submitter", &request).is_ok());
+        }
+    }
+
+    #[test]
+    fn cancellation_receipt_is_bound_to_the_job_and_can_report_a_prior_outcome() {
+        let route = Route {
+            worker: "worker".into(),
+            account: "account".into(),
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            relay: None,
+            nono: None,
+        };
+        let mut reply = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "state":"cancelling","started_ms":12,"cancel_requested_ms":34,"argv":["private"]
+        });
+        let view = cancellation_view(&reply, &route, "submitter", ID).unwrap();
+        assert_eq!(view["started_ms"], 12);
+        assert_eq!(view["cancel_requested_ms"], 34);
+        assert!(view.get("argv").is_none());
+        for state in ["cancelled", "completed", "uncertain", "cleaning", "cleaned"] {
+            reply["state"] = json!(state);
+            assert!(cancellation_view(&reply, &route, "submitter", ID).is_ok());
+        }
+        for field in ["id", "account", "worker", "submitter"] {
+            let mut wrong = reply.clone();
+            wrong[field] = json!("ffffffffffffffffffffffffffffffff");
+            assert!(cancellation_view(&wrong, &route, "submitter", ID).is_err());
+        }
+        for state in ["running", "staged", "unknown"] {
+            reply["state"] = json!(state);
+            assert!(cancellation_view(&reply, &route, "submitter", ID).is_err());
+        }
     }
 }

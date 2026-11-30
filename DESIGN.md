@@ -277,7 +277,11 @@ that turn's ID. Rehearse checkpoint-to-continue recovery on synthetic
 jobs before using this approach in a paid run.
 
 - In v1, the authenticated submitter can explicitly cancel a job it
-  submitted. Other cancellation policy and behavior remain open.
+  submitted. A staged job terminates without dispatch. For a running job,
+  the worker records `cancelling` before its controller stops the job's
+  process group. Status and cursor-based watch expose the resulting
+  terminal state. A retry returns the recorded outcome. Cancellation
+  preserves diagnostic evidence and the workspace until explicit cleanup.
 - Give each request a durable identity before network transmission.
   Repeating a request after a lost reply must return the existing
   operation. Keep worker exit, transfer failure and unknown execution

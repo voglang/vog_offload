@@ -321,7 +321,7 @@ fn parse_output(output: Output) -> Value {
 }
 
 #[test]
-fn unpaired_client_stages_runs_and_collects_through_the_socket() {
+fn unpaired_client_stages_runs_collects_and_cancels_through_the_socket() {
     let fixture = Fixture::new();
     let socket = fixture.0.join("relay.sock");
     let Some(listener) = bind_or_skip(&socket) else {
@@ -393,21 +393,24 @@ fn unpaired_client_stages_runs_and_collects_through_the_socket() {
         cli
     };
     let job = Path::new(JOB);
-    let staged = parse_output(
-        invoke("stage", &source)
-            .args([
-                "--id",
-                JOB,
-                "--topic",
-                "socket",
-                "--reason",
-                "integration",
-                "--requested-by",
-                "fixture",
-            ])
-            .output()
-            .unwrap(),
-    );
+    let stage = |id| {
+        parse_output(
+            invoke("stage", &source)
+                .args([
+                    "--id",
+                    id,
+                    "--topic",
+                    "socket",
+                    "--reason",
+                    "integration",
+                    "--requested-by",
+                    "fixture",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    let staged = stage(JOB);
     assert_eq!(staged["state"], "staged");
     assert_eq!(staged["submitter"], SUBMITTER);
     assert_eq!(
@@ -446,6 +449,18 @@ fn unpaired_client_stages_runs_and_collects_through_the_socket() {
         .unwrap();
     assert!(collected.status.success(), "{collected:?}");
     assert_eq!(fs::read(destination.join("result.bin")).unwrap(), bytes);
+
+    let unlaunched = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert_eq!(stage(unlaunched)["state"], "staged");
+    let cancel = || parse_output(invoke("cancel", Path::new(unlaunched)).output().unwrap());
+    let cancelled = cancel();
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    assert_eq!(cancelled["invocations"], 0, "{cancelled}");
+    assert_eq!(cancel(), cancelled);
+    assert_eq!(
+        parse_output(invoke("status", Path::new(unlaunched)).output().unwrap())["state"],
+        "cancelled"
+    );
     assert!(!fixture.0.join("empty-client-config").exists());
     done.store(true, Ordering::Relaxed);
     relay.join().unwrap();

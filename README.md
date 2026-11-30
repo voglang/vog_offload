@@ -43,7 +43,8 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff exec JOB_ID --output PATH -- PROGRAM ARG...` | Start a standard job and print its worker receipt. Repeat `--output` for additional files. |
 | Submitter | `voff collect JOB_ID --dest DIRECTORY` | Save and verify the declared output files. |
 | Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
-| Submitter | `voff discard JOB_ID` | Remove a staged snapshot and retain its receipt. |
+| Submitter | `voff cancel JOB_ID` | Stop your staged or running job and print the current receipt. |
+| Submitter | `voff discard JOB_ID` | Remove a staged or cancelled snapshot and retain its receipt. |
 | Submitter | `voff watch [--after CURSOR]` | Read one page of job events for the paired submitter. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
@@ -97,6 +98,24 @@ voff exec "$JOB_ID" --host FGX --output result.json -- /bin/sh job.sh
 voff status "$JOB_ID" --host FGX
 voff collect "$JOB_ID" --host FGX --dest ./results
 ```
+
+To stop a job you submitted, run `voff cancel "$JOB_ID" --host FGX`.
+A staged job becomes `cancelled` immediately. For a running job,
+`cancelling` means the worker recorded the request. Follow it with
+`voff status "$JOB_ID" --host FGX` or resume `voff watch` from your
+saved cursor. If completion won the race, the receipt shows `completed`.
+After a disconnect you can safely repeat the cancellation.
+
+The controller stops the launcher and children in its process group.
+A workload that starts a daemon in another group can outlive that group.
+If the controller cannot verify shutdown or the job's output pipes stay
+open after shutdown, the worker reports `uncertain`.
+
+Cancellation retains the job's receipt, logs and workspace. To remove a
+cancelled snapshot's workspace, run `voff discard "$JOB_ID" --host FGX`.
+Apply `sudo voff worker provision` on the worker to enable cancellation
+for newly launched jobs. Jobs running under the previous controller
+must finish with that controller.
 
 Run the collection command after status reports `completed`. Repeating
 the same dispatch after a lost reply returns the existing execution.

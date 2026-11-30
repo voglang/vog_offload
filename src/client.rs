@@ -621,8 +621,8 @@ fn check_dispatched(
     value: Value,
 ) -> Result<(), String> {
     match value["state"].as_str() {
-        Some("running") => Ok(()),
-        Some("completed" | "uncertain") => {
+        Some("running" | "cancelling") => Ok(()),
+        Some("completed" | "uncertain" | "cancelled") => {
             let outcome = terminal_outcome(&value);
             if outcome.is_ok() {
                 return Ok(());
@@ -668,6 +668,13 @@ fn check_exit(value: &Value) -> Result<(), String> {
 }
 
 fn terminal_outcome(value: &Value) -> Result<(), String> {
+    if value["state"] == "cancelled" {
+        let job = value["id"].as_str().unwrap_or("unknown");
+        let worker = value["worker"].as_str().unwrap_or("unknown");
+        return Err(format!(
+            "synthetic build job {job} on worker {worker:?} was cancelled."
+        ));
+    }
     if value["state"] == "uncertain" {
         let job = value["id"].as_str().unwrap_or("unknown");
         let worker = value["worker"].as_str().unwrap_or("unknown");
@@ -810,14 +817,14 @@ fn wait_completed(
     loop {
         let value = status(transport, receipt, index)?;
         match value["state"].as_str() {
-            Some("completed" | "uncertain") => {
+            Some("completed" | "uncertain" | "cancelled") => {
                 let outcome = terminal_outcome(&value);
                 return record_terminal(transport, receipt, paths, index, value, outcome);
             }
-            Some("running") if started.elapsed() < DEADLINE => {
+            Some("running" | "cancelling") if started.elapsed() < DEADLINE => {
                 thread::sleep(Duration::from_millis(150))
             }
-            Some("running") => {
+            Some("running" | "cancelling") => {
                 return Err("timed out observing synthetic build; resume the receipt".into())
             }
             _ => return Err("unexpected state while observing synthetic build".into()),
@@ -839,11 +846,13 @@ fn wait_sibling_started(
             {
                 return Ok(())
             }
-            Some("running") if started.elapsed() < DEADLINE => {
+            Some("running" | "cancelling") if started.elapsed() < DEADLINE => {
                 thread::sleep(Duration::from_millis(150))
             }
-            Some("running") => return Err("timed out waiting for sibling fixture to start".into()),
-            Some("completed" | "uncertain") => {
+            Some("running" | "cancelling") => {
+                return Err("timed out waiting for sibling fixture to start".into());
+            }
+            Some("completed" | "uncertain" | "cancelled") => {
                 let outcome = terminal_outcome(&value).and(Err(
                     "sibling fixture did not stay running before primary dispatch".into(),
                 ));
@@ -1323,6 +1332,8 @@ fn public_job(
         "reason",
         "state",
         "staged_ms",
+        "started_ms",
+        "cancel_requested_ms",
         "finished_ms",
         "exit_code",
         "signal",

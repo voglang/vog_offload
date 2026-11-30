@@ -292,11 +292,14 @@ impl Receipt {
             let state = match status["state"].as_str() {
                 Some("completed") => "completed",
                 Some("uncertain") => "uncertain",
-                Some("running") if start.elapsed() < DEADLINE => {
+                Some("cancelled") => "cancelled",
+                Some("running" | "cancelling") if start.elapsed() < DEADLINE => {
                     thread::sleep(Duration::from_millis(500));
                     continue;
                 }
-                Some("running") => return Err("Timed out observing the Claude smoke job".into()),
+                Some("running" | "cancelling") => {
+                    return Err("Timed out observing the Claude smoke job".into());
+                }
                 _ => return Err("Unexpected state while observing the Claude smoke job".into()),
             };
             return Ok(Terminal {

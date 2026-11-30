@@ -194,11 +194,13 @@ impl Stream {
             .sequence
             .checked_add(1)
             .ok_or("watch sequence exhausted")?;
+        let state = State::read(receipt)?;
         history.events.push(Event {
             sequence: self.state.sequence,
             kind,
-            state: State::read(receipt)?,
+            state,
             observed_ms: millis(),
+            started_ms: state.cancellation_start(receipt),
             exit_code: outcome(receipt, "exit_code"),
             signal: outcome(receipt, "signal"),
             collected: collected(receipt),
@@ -224,6 +226,8 @@ struct History {
 enum State {
     Staged,
     Running,
+    Cancelling,
+    Cancelled,
     Completed,
     Uncertain,
     Cleaning,
@@ -234,6 +238,13 @@ impl State {
     fn read(receipt: &Value) -> Result<Self, String> {
         serde_json::from_value(receipt["state"].clone())
             .map_err(|_| "invalid receipt state for watch".into())
+    }
+
+    fn cancellation_start(self, receipt: &Value) -> Option<u64> {
+        match self {
+            Self::Cancelling | Self::Cancelled => receipt["started_ms"].as_u64(),
+            _ => None,
+        }
     }
 }
 
@@ -251,6 +262,8 @@ struct Event {
     kind: EventKind,
     state: State,
     observed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_ms: Option<u64>,
     exit_code: Option<i32>,
     signal: Option<i32>,
     collected: bool,
@@ -260,12 +273,13 @@ impl Event {
     fn matches(&self, receipt: &Value) -> bool {
         State::read(receipt).is_ok_and(|state| self.state == state)
             && self.collected == collected(receipt)
+            && self.started_ms == self.state.cancellation_start(receipt)
             && self.exit_code == outcome(receipt, "exit_code")
             && self.signal == outcome(receipt, "signal")
     }
 
     fn view(&self, stream: &Stream, id: &str, receipt: &Value) -> Value {
-        json!({
+        let mut view = json!({
             "event_id": stream.cursor(self.sequence),
             "job_id": id,
             "kind": match self.kind {
@@ -281,7 +295,11 @@ impl Event {
             "topic": display(receipt, "topic", 120).ok(),
             "reason": display(receipt, "reason", 480).ok(),
             "requested_by": display(receipt, "requested_by", 120).ok(),
-        })
+        });
+        if let Some(started_ms) = self.started_ms {
+            view["started_ms"] = json!(started_ms);
+        }
+        view
     }
 }
 
