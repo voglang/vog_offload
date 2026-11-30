@@ -134,6 +134,13 @@ project directory and must recall the value with the same session ID
 and resolved model. This uses two live model turns. Codex and Pi/GLM
 routes remain outstanding.
 
+On 2026-11-29 the operator ran the two-turn probe on `FGXV7L97N5-kai`.
+Seed job `980d0399555948ae8d13f3c10d92ac68` and resume job
+`523684cf4d894476bc97268952745d1c` passed. In the fresh job,
+`claude-fable-5-2` recovered the exact value from the seed turn.
+The submitter receipt is
+`~/.local/state/voff/FGXV7L97N5-kai/claude-resume/run-dq4qh6ft/run.json`.
+
 For item 2, allocate a fresh job ID per turn and carry forward the
 verified Git pack, packet and resume transcript required by that turn.
 This matches the current cadence stage builder. The rehearsal must
