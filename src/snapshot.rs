@@ -8,7 +8,9 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-use std::path::{Component, Path};
+#[cfg(not(target_os = "macos"))]
+use std::path::Component;
+use std::path::Path;
 
 pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 32_768;
@@ -125,15 +127,12 @@ pub(crate) fn add_size(current: u64, additional: u64) -> Result<u64, String> {
         .ok_or_else(|| "snapshot exceeds the total file size limit".into())
 }
 
-fn open_at(parent: RawFd, name: &CStr, kind: libc::c_int) -> io::Result<File> {
-    let flags = libc::O_RDONLY
-        | libc::O_CLOEXEC
-        | libc::O_NOFOLLOW
-        | libc::O_NONBLOCK
-        | libc::O_NOCTTY
-        | kind;
-    // parent is an open directory and name is a NUL-terminated single component.
-    let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+const READ_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY;
+
+fn open_at(parent: RawFd, path: &CStr, flags: libc::c_int) -> io::Result<File> {
+    let flags = libc::O_CLOEXEC | flags;
+    // The path is NUL-terminated and relative paths are opened from parent.
+    let fd = unsafe { libc::openat(parent, path.as_ptr(), flags) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -141,32 +140,62 @@ fn open_at(parent: RawFd, name: &CStr, kind: libc::c_int) -> io::Result<File> {
 }
 
 fn directory_at(parent: RawFd, name: &OsStr) -> io::Result<File> {
-    open_at(parent, &CString::new(name.as_bytes())?, libc::O_DIRECTORY)
+    open_at(
+        parent,
+        &CString::new(name.as_bytes())?,
+        READ_FLAGS | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn open_resolved_root(path: &Path) -> io::Result<File> {
+    // The kernel checks every component for symlinks while opening only the
+    // source directory for reading. Ancestors need only traversal permission.
+    open_at(
+        libc::AT_FDCWD,
+        &CString::new(path.as_os_str().as_bytes())?,
+        READ_FLAGS | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_resolved_root(path: &Path) -> io::Result<File> {
+    // On Linux, O_PATH anchors each step without requiring read permission on
+    // ancestors. O_DIRECTORY and O_NOFOLLOW together refuse symlinks.
+    #[cfg(target_os = "linux")]
+    let ancestor_mode = libc::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let ancestor_mode = READ_FLAGS;
+    let ancestor_flags = ancestor_mode | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let mut directory = open_at(libc::AT_FDCWD, c"/", ancestor_flags)?;
+    if let Some(parent) = path.parent() {
+        for component in parent.components() {
+            if let Component::Normal(name) = component {
+                directory = open_at(
+                    directory.as_raw_fd(),
+                    &CString::new(name.as_bytes())?,
+                    ancestor_flags,
+                )?;
+            }
+        }
+    }
+    directory_at(
+        directory.as_raw_fd(),
+        path.file_name().unwrap_or(OsStr::new(".")),
+    )
 }
 
 pub(crate) fn open_root(root: &Path) -> Result<File, String> {
     let open = || -> io::Result<File> {
         // Resolve caller-selected parent aliases such as macOS /tmp. Every
         // subsequent open, including the source directory itself, refuses links.
-        let (parent, basename) = if let Some(name) = root.file_name() {
+        let resolved = if let Some(name) = root.file_name() {
             let parent = root.parent().filter(|path| !path.as_os_str().is_empty());
-            (
-                fs::canonicalize(parent.unwrap_or(Path::new(".")))?,
-                Some(name),
-            )
+            fs::canonicalize(parent.unwrap_or(Path::new(".")))?.join(name)
         } else {
-            (fs::canonicalize(root)?, None)
+            fs::canonicalize(root)?
         };
-        let mut directory = File::open("/")?;
-        for component in parent.components() {
-            if let Component::Normal(name) = component {
-                directory = directory_at(directory.as_raw_fd(), name)?;
-            }
-        }
-        if let Some(name) = basename {
-            directory = directory_at(directory.as_raw_fd(), name)?;
-        }
-        Ok(directory)
+        open_resolved_root(&resolved)
     };
     open().map_err(|error| format!("cannot open snapshot source {root:?}: {error}"))
 }
@@ -256,7 +285,7 @@ fn open_observed(
             ))
         }
     };
-    let file = open_at(parent, name, open_mode)?;
+    let file = open_at(parent, name, READ_FLAGS | libc::O_NOFOLLOW | open_mode)?;
     let metadata = file.metadata()?;
     let expected_kind = if kind == libc::S_IFDIR {
         metadata.is_dir()
@@ -591,6 +620,42 @@ mod tests {
         let mut bytes = Vec::new();
         assert!(write_files(&source, &manifest, &mut bytes).is_err());
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn snapshot_source_only_needs_search_permission_on_ancestors() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.join("parent");
+        let source = parent.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("entry"), b"payload").unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o100)).unwrap();
+
+        let mut payload = Vec::new();
+        let streamed = prepare(&source)
+            .and_then(|(manifest, _)| write_files(&source, &manifest, &mut payload));
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        streamed.unwrap();
+        assert_eq!(payload, b"payload");
+    }
+
+    #[test]
+    fn source_open_refuses_an_ancestor_replaced_after_resolution() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.join("parent");
+        let source = parent.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let resolved = source.canonicalize().unwrap();
+        open_resolved_root(&resolved).unwrap();
+
+        let renamed_parent = fixture.0.join("renamed-parent");
+        fs::rename(&parent, &renamed_parent).unwrap();
+        symlink(&renamed_parent, &parent).unwrap();
+
+        assert!(open_resolved_root(&resolved).is_err());
+        open_root(&source).unwrap();
     }
 
     #[test]
