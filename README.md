@@ -98,19 +98,18 @@ checks the profile against its permission limits before it starts the job.
 The receipt's `policy_sha256` identifies the accepted bytes. Retries use the
 saved profile even if a newer submitter has a different default.
 
-The default sets the job's `PATH` to
-`/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin`. On Apple Silicon workers
-with Homebrew installations of `uv` and `rustup`, STANDARD jobs can invoke
-both by name. The profile grants access to their executable files, including
-the binary behind the `rustup` wrapper. The `brew` command remains blocked.
-Jobs use the private workspace as their home directory and run offline.
-Any packages or toolchains they need must already be available within
-their granted paths.
+The STANDARD default and the Claude LLM profile both use nono's
+`homebrew_macos` group. On Apple Silicon this gives jobs read access to
+the whole `/opt/homebrew` installation, including tools, libraries and
+configuration. Both launchers put `/opt/homebrew/bin` on the search path.
+Jobs can use `brew` and installed tools such as `uv` and `rustup`. Only
+the worker administrator can install, update or upgrade packages in the
+shared prefix. STANDARD jobs run offline. Claude jobs require the LLM
+grant and use the configured broker.
 
-To use these tool grants, upgrade the submitter and run
-`sudo voff worker provision` with `voff` 0.1.25 or later on the worker.
-Start a fresh job so it picks up the new default. The LLM broker retains
-its worker-installed profile in this release.
+To enable this policy, upgrade the submitter and run
+`sudo voff worker provision` with `voff` 0.1.26 or later on the worker.
+Start a fresh job to pick up the new default.
 
 ```sh
 voff exec "$JOB_ID" --host FGX --output result.json -- /bin/sh job.sh

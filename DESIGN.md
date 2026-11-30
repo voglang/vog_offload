@@ -241,13 +241,14 @@ with the same job ID and different profile contents is a conflict. The
 submitter retains the dispatched contents for replay even if its defaults
 later change.
 
-On Apple Silicon, the STANDARD default grants individual Homebrew executable
-files for `uv` and `rustup`, including the executable called by the Homebrew
-`rustup` wrapper. Verify both tools perform offline operations in a fresh
-workspace and that the job cannot run `brew`. A request granting the
-Homebrew directory or the `brew` executable must fail admission before launch.
+The STANDARD default and the Claude LLM profile include nono's
+`homebrew_macos` group. It grants read access to `/opt/homebrew`,
+`/usr/local/Cellar` and `/usr/local/opt`. Workers can use newly installed
+tools without a voff release. The administrator owns changes to the shared
+installation. Check that jobs can read installed tools and that writes
+to the Homebrew prefix are denied in both modes.
 
-**Implementation status (0.1.25).** STANDARD dispatch sends the
+**Implementation status (0.1.26).** STANDARD dispatch sends the
 submitter's resolved JSON profile and retains the bytes locally for
 retries. The worker admits a closed set of settings, records the digest,
 and launches with the admitted per-job file in its private control

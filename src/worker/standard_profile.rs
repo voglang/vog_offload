@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 pub(super) const PINNED: &str = "standard_profile_pinned";
 const SIZE_LIMIT: usize = 4096;
 const FILE_NAME: &str = "standard-profile.json";
-const REQUIRED_EXCLUDES: &[&str] = &[
+const HOMEBREW_MACOS: &str = "homebrew_macos";
+const EXCLUDED_GROUPS: &[&str] = &[
     "system_read_macos",
     "system_read_linux_core",
     "system_write_macos",
     "system_write_linux",
     "user_tools",
-    "homebrew_macos",
+    HOMEBREW_MACOS,
     "homebrew_linux",
 ];
 const READ_DIRS: &[&str] = &[
@@ -30,6 +31,7 @@ const READ_DIRS: &[&str] = &[
 const READ_FILES: &[&str] = &[
     "/Library/Developer/CommandLineTools/usr/bin/make",
     "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+    // Older submitters granted these files with homebrew_macos excluded.
     "/opt/homebrew/bin/uv",
     "/opt/homebrew/bin/rustup",
     "/opt/homebrew/opt/rustup/libexec/bin/rustup",
@@ -67,6 +69,8 @@ struct Meta {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Groups {
+    #[serde(default)]
+    include: Vec<String>,
     exclude: Vec<String>,
 }
 
@@ -150,6 +154,38 @@ fn validate_subset<'a>(
     Ok(())
 }
 
+fn validate_groups(groups: &Groups) -> Result<(), String> {
+    validate_subset(
+        "groups.include",
+        groups.include.iter().map(String::as_str),
+        &[HOMEBREW_MACOS],
+    )?;
+    validate_subset(
+        "groups.exclude",
+        groups.exclude.iter().map(String::as_str),
+        EXCLUDED_GROUPS,
+    )?;
+    let excludes = |group: &str| groups.exclude.iter().any(|name| name == group);
+    for required in EXCLUDED_GROUPS
+        .iter()
+        .filter(|&&group| group != HOMEBREW_MACOS)
+    {
+        if !excludes(required) {
+            return Err(format!(
+                "standard profile groups.exclude requires {required:?}"
+            ));
+        }
+    }
+    let includes_homebrew = !groups.include.is_empty();
+    let excludes_homebrew = excludes(HOMEBREW_MACOS);
+    if includes_homebrew == excludes_homebrew {
+        return Err(format!(
+            "standard profile groups must explicitly include or exclude {HOMEBREW_MACOS:?} exactly once"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn admit(text: &str) -> Result<String, String> {
     if text.len() > SIZE_LIMIT {
         return Err(format!("standard profile exceeds {SIZE_LIMIT} bytes"));
@@ -162,19 +198,7 @@ pub(super) fn admit(text: &str) -> Result<String, String> {
         .map_err(|error| format!("invalid standard profile: {error}"))?;
     validate_meta("meta.name", &profile.meta.name, 120)?;
     validate_meta("meta.description", &profile.meta.description, 480)?;
-    let excludes = &profile.groups.exclude;
-    validate_subset(
-        "groups.exclude",
-        excludes.iter().map(String::as_str),
-        REQUIRED_EXCLUDES,
-    )?;
-    for required in REQUIRED_EXCLUDES {
-        if !excludes.iter().any(|group| group == required) {
-            return Err(format!(
-                "standard profile groups.exclude requires {required:?}"
-            ));
-        }
-    }
+    validate_groups(&profile.groups)?;
     validate_subset(
         "filesystem.read",
         profile.filesystem.read.iter().map(String::as_str),
@@ -247,19 +271,25 @@ mod tests {
     fn admits_default_and_narrower_permissions_with_exact_byte_digests() {
         assert_eq!(admit(DEFAULT), crate::digest(DEFAULT.as_bytes()));
         let mut narrow: Value = serde_json::from_str(DEFAULT).unwrap();
+        assert_eq!(narrow["groups"]["include"], json!(["homebrew_macos"]));
         assert_eq!(
             narrow["filesystem"]["read_file"],
             json!([
                 "/Library/Developer/CommandLineTools/usr/bin/make",
                 "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
-                "/opt/homebrew/bin/uv",
-                "/opt/homebrew/bin/rustup",
-                "/opt/homebrew/opt/rustup/libexec/bin/rustup",
             ])
         );
+        narrow["groups"].as_object_mut().unwrap().remove("include");
+        narrow["groups"]["exclude"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("homebrew_macos"));
         narrow["filesystem"]["read_file"] = json!([
             "/Library/Developer/CommandLineTools/usr/bin/make",
             "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+            "/opt/homebrew/bin/uv",
+            "/opt/homebrew/bin/rustup",
+            "/opt/homebrew/opt/rustup/libexec/bin/rustup",
         ]);
         let previous_default = narrow.to_string();
         assert_eq!(
@@ -285,9 +315,11 @@ mod tests {
             ),
             (
                 "groups",
-                r#"{"include":["user_tools"]}"#,
-                "unknown field `include`",
+                r#"{"include":[],"include":["homebrew_macos"],"exclude":[]}"#,
+                "duplicate field `include`",
             ),
+            ("groups", r#"{"include":null,"exclude":[]}"#, "sequence"),
+            ("groups", r#"{"include":[]}"#, "missing field `exclude`"),
             (
                 "filesystem",
                 r#"{"read":[],"read":[]}"#,
@@ -348,6 +380,49 @@ mod tests {
             ("[]".into(), "a JSON object"),
         ] {
             assert!(admit(&text).unwrap_err().contains(expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn requires_an_explicit_homebrew_choice_and_rejects_other_includes() {
+        let mut omitted: Value = serde_json::from_str(DEFAULT).unwrap();
+        omitted["groups"].as_object_mut().unwrap().remove("include");
+        assert!(admit(&omitted.to_string())
+            .unwrap_err()
+            .contains("explicitly include or exclude"));
+        for (includes, exclude_homebrew, expected) in [
+            (json!([]), false, "explicitly include or exclude"),
+            (
+                json!(["homebrew_macos"]),
+                true,
+                "explicitly include or exclude",
+            ),
+            (
+                json!(["homebrew_macos", "homebrew_macos"]),
+                false,
+                "groups.include repeats \"homebrew_macos\"",
+            ),
+            (
+                json!(["homebrew_macos", "user_tools"]),
+                false,
+                "groups.include disallows \"user_tools\"",
+            ),
+            (
+                json!(["homebrew_linux"]),
+                true,
+                "groups.include disallows \"homebrew_linux\"",
+            ),
+        ] {
+            let mut profile: Value = serde_json::from_str(DEFAULT).unwrap();
+            profile["groups"]["include"] = includes;
+            if exclude_homebrew {
+                profile["groups"]["exclude"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("homebrew_macos"));
+            }
+            let error = admit(&profile.to_string()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
         }
     }
 

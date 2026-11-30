@@ -1,16 +1,16 @@
 {
   "meta": {
     "name": "voff-standard",
-    "description": "System reads and search path for STANDARD jobs"
+    "description": "System reads, Homebrew reads, and search path for STANDARD jobs"
   },
   "groups": {
+    "include": ["homebrew_macos"],
     "exclude": [
       "system_read_macos",
       "system_read_linux_core",
       "system_write_macos",
       "system_write_linux",
       "user_tools",
-      "homebrew_macos",
       "homebrew_linux"
     ]
   },
@@ -25,10 +25,7 @@
     ],
     "read_file": [
       "/Library/Developer/CommandLineTools/usr/bin/make",
-      "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
-      "/opt/homebrew/bin/uv",
-      "/opt/homebrew/bin/rustup",
-      "/opt/homebrew/opt/rustup/libexec/bin/rustup"
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/make"
     ]
   },
   "network": {

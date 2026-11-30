@@ -188,7 +188,7 @@ printf 'verified stderr\n' >&2
         .contains("unsupported snapshot execution mode"));
     let mut rejected = execute.clone();
     let mut invasive: Value = serde_json::from_str(&profile).unwrap();
-    invasive["filesystem"]["read"] = json!(["/opt/homebrew"]);
+    invasive["filesystem"]["write"] = json!(["/opt/homebrew"]);
     rejected["profile"] = json!(invasive.to_string());
     let rejected = endpoint(&config, &rejected, false).unwrap();
     assert_eq!(rejected["ok"], false, "{rejected}");
@@ -196,7 +196,7 @@ printf 'verified stderr\n' >&2
         rejected["error"]
             .as_str()
             .unwrap()
-            .contains("/opt/homebrew"),
+            .contains("unknown field `write`"),
         "{rejected}"
     );
     let mut malicious = execute.clone();
