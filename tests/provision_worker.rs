@@ -279,6 +279,10 @@ if [ -n "${FIXTURE_REPLACEMENT_RECIPE-}" ]; then
     [ "$*" = '-s -t 0 8' ]
     /bin/cat "$FIXTURE_REPLACEMENT_RECIPE" >"$FIXTURE/library/Application Support/org.voglang.voff/lifecycle-nono"
 fi
+if [ -n "${FIXTURE_REPLACEMENT_STANDARD_LAUNCHER-}" ]; then
+    [ "$*" = '-s -t 0 8' ]
+    /bin/cat "$FIXTURE_REPLACEMENT_STANDARD_LAUNCHER" >"$FIXTURE/library/Application Support/org.voglang.voff/launch-standard"
+fi
 exec /usr/bin/lockf "$@"
 "#,
         );
@@ -745,6 +749,7 @@ set -eu
 [[ "$6" == --workdir && "$7" == "$9" && "$8" == --allow ]]
 [[ "${10}" == --block-net && "${11}" == -- && "${12}" == /bin/bash ]]
 shift 11
+export PATH=/usr/bin:/bin
 exec "$@"
 "#,
     )
@@ -757,7 +762,11 @@ exec "$@"
         .args([
             "/bin/bash",
             "-ec",
-            r#"[[ "$PWD" == "$HOME" && "$PWD" == "$TMPDIR" ]] && printf '%s' "$1""#,
+            r#"
+[[ "$PWD" == "$HOME" && "$PWD" == "$TMPDIR" ]]
+[[ "$PATH" == /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin ]]
+printf '%s' "$1"
+"#,
             "fixture",
             value,
         ])
@@ -765,6 +774,98 @@ exec "$@"
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, value.as_bytes());
+}
+
+#[test]
+fn worker_upgrades_only_the_exact_reviewed_standard_launcher() {
+    let fixture = WorkerFixture::new();
+    let result = fixture.run(None);
+    assert!(result.status.success(), "{result:?}");
+    let install = fixture.install();
+    let installed = install.join("launch-standard");
+    let bundled = fs::read(&installed).unwrap();
+    let previous = format!(
+        r#"#!/bin/bash
+set -eu
+[ "$#" -ge 2 ] || exit 2
+workspace=$1
+shift
+case "$workspace" in /*) ;; *) exit 2 ;; esac
+export HOME="{home}" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+unset TMPDIR
+cd "$HOME"
+exec "{install}/nono" wrap --silent --no-diagnostics --profile "{install}/lifecycle-profile.json" \
+    --workdir "$workspace" --allow "$workspace" --block-net -- /bin/bash --noprofile --norc -ec '
+        cd -- "$1"
+        shift
+        export HOME="$PWD" TMPDIR="$PWD"
+        exec -- "$@"
+    ' voff-standard "$workspace" "$@"
+"#,
+        install = install.display(),
+        home = fixture.root.join("data/home").display(),
+    );
+    fs::write(&installed, &previous).unwrap();
+
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Replace the previous bundled standard launcher"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Standard job PATH /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains(&format!(
+            "Installed standard launcher SHA-256 {:x}",
+            Sha256::digest(&previous)
+        )),
+        "{plan}"
+    );
+    assert_eq!(fs::read_to_string(&installed).unwrap(), previous);
+
+    let edited = previous.trim_end_matches('\n');
+    fs::write(&installed, edited).unwrap();
+    let refused = fixture.run(None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("existing file differs"));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), edited);
+
+    fs::write(&installed, &previous).unwrap();
+    let replacement = fixture.root.join("replacement-standard-launcher");
+    fs::write(&replacement, &bundled).unwrap();
+    let raced = WorkerFixture::confirm(
+        fixture
+            .configured_command()
+            .env("FIXTURE_REPLACEMENT_STANDARD_LAUNCHER", &replacement),
+    );
+    assert!(!raced.status.success(), "{raced:?}");
+    assert!(String::from_utf8_lossy(&raced.stderr)
+        .contains("installed standard launcher changed after preview"));
+    assert_eq!(fs::read(&installed).unwrap(), bundled);
+
+    fs::write(&installed, &previous).unwrap();
+    let mut previous_file = File::open(&installed).unwrap();
+    let applied = fixture.run(None);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(fs::read(&installed).unwrap(), bundled);
+    assert_eq!(fs::metadata(&installed).unwrap().mode() & 0o7777, 0o755);
+    let mut previous_contents = String::new();
+    previous_file
+        .read_to_string(&mut previous_contents)
+        .unwrap();
+    assert_eq!(previous_contents, previous);
+
+    let repeated = fixture.run(None);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes applied."));
 }
 
 #[test]

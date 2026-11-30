@@ -108,6 +108,8 @@ access_initializing=$install_dir/.access-initializing
 identity=$install_dir/account-identity
 installed_binary=$install_dir/voff
 installed_recipe=$install_dir/lifecycle-nono
+installed_standard_launcher=$install_dir/launch-standard
+standard_job_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
 installed_claude_token=$install_dir/claude-token
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
@@ -198,6 +200,10 @@ check_inputs() {
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
     recipe_hash=$(printf '%s' "$recipe" | digest) || fail 'cannot hash bundled lifecycle recipe'
+    standard_launcher_hash=$(render_standard_launcher "$standard_job_path" | digest) ||
+        fail 'cannot hash bundled standard launcher'
+    previous_standard_launcher_hash=$(render_standard_launcher '' | digest) ||
+        fail 'cannot hash previous standard launcher'
 }
 
 # Existing destinations must be the expected kind, protected from writes by
@@ -358,6 +364,11 @@ LAUNCHER
 }
 
 render_standard_launcher() {
+    local job_path=$1 path_export=
+    # The previous launcher omitted the PATH assignment inside nono.
+    if [ -n "$job_path" ]; then
+        path_export="        export PATH=$job_path"$'\n'
+    fi
     cat <<LAUNCHER
 #!/bin/bash
 set -eu
@@ -373,7 +384,7 @@ exec "$install_dir/nono" wrap --silent --no-diagnostics --profile "$install_dir/
         cd -- "\$1"
         shift
         export HOME="\$PWD" TMPDIR="\$PWD"
-        exec -- "\$@"
+${path_export}        exec -- "\$@"
     ' voff-standard "\$workspace" "\$@"
 LAUNCHER
 }
@@ -826,6 +837,28 @@ check_recipe_plan() {
         fail 'the installed lifecycle recipe changed after preview. Review a new plan'
 }
 
+standard_launcher_status() {
+    installed_standard_launcher_hash=
+    if ! exists "$installed_standard_launcher"; then
+        standard_launcher_action=install
+        return
+    fi
+    file_permissions "$installed_standard_launcher" 755
+    installed_standard_launcher_hash=$(digest <"$installed_standard_launcher") ||
+        fail "cannot read $installed_standard_launcher"
+    case "$installed_standard_launcher_hash" in
+        "$standard_launcher_hash") standard_launcher_action=retain ;;
+        "$previous_standard_launcher_hash") standard_launcher_action=upgrade ;;
+        *) fail "existing file differs from the requested installation at $installed_standard_launcher" ;;
+    esac
+}
+
+check_standard_launcher_plan() {
+    [ "$standard_launcher_action" = "$planned_standard_launcher_action" ] &&
+    [ "$installed_standard_launcher_hash" = "$planned_standard_launcher_hash" ] ||
+        fail 'the installed standard launcher changed after preview. Review a new plan'
+}
+
 preflight() {
     local path
     for path in / "$library" "${install_dir%/*}" /private /private/var /private/var/db /private/etc /private/etc/ssh "$sshd_dir"; do
@@ -854,7 +887,7 @@ preflight() {
     recipe_status
     file_status "$worker_config" 644 "$(render_config "$worker" | digest)"
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
-    file_status "$install_dir/launch-standard" 755 "$(render_standard_launcher | digest)"
+    standard_launcher_status
     file_status "$install_dir/launch-claude" 755 "$(render_claude_launcher | digest)"
     file_status "$install_dir/claude-profile.json" 644 "$(printf '%s' "$claude_profile" | digest)"
     claude_token_status
@@ -910,6 +943,8 @@ planned_enrollment_metadata=$enrollment_metadata
 planned_identity="$uid $user_guid $group_guid"
 planned_recipe_action=$recipe_action
 planned_recipe_hash=$installed_recipe_hash
+planned_standard_launcher_action=$standard_launcher_action
+planned_standard_launcher_hash=$installed_standard_launcher_hash
 planned_claude_token_metadata=$claude_token_metadata
 claude_setup=no
 if [ "$claude" = yes ] && [ -z "$planned_claude_token_metadata" ]; then
@@ -934,6 +969,7 @@ Worker provisioning plan
   Authorized submitters can stage up to 1 GiB per snapshot
   Existing and new authorized submitters can run standard commands inside nono
   Standard jobs have a private workspace and blocked network access
+  Standard job PATH $standard_job_path
   LLM mode requires a separate grant from this worker administrator and a configured broker
   Claude broker launcher and policy at $install_dir
   Account-private Claude broker state at $claude_supervisor
@@ -977,6 +1013,11 @@ fi
 if [ "$recipe_action" = upgrade ]; then
     printf '  Replace the previous bundled lifecycle recipe at %s\n' "$installed_recipe"
     printf '  Installed lifecycle recipe SHA-256 %s\n' "$installed_recipe_hash"
+fi
+if [ "$standard_launcher_action" = upgrade ]; then
+    printf '  Replace the previous bundled standard launcher at %s\n' "$installed_standard_launcher"
+    printf '  Installed standard launcher SHA-256 %s\n' "$installed_standard_launcher_hash"
+    printf '  Bundled standard launcher SHA-256 %s\n' "$standard_launcher_hash"
 fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
@@ -1041,6 +1082,7 @@ check_retirement
 check_previous_installation
 preflight
 check_recipe_plan
+check_standard_launcher_plan
 [ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
     fail 'the installed Claude token changed after preview. Review a new plan'
 [ "$install_metadata" = "$planned_install_metadata" ] &&
@@ -1129,7 +1171,7 @@ printf '%s' "$profile" >"$stage/lifecycle-profile.json"
 printf '%s' "$recipe" >"$stage/lifecycle-nono"
 render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
-render_standard_launcher >"$stage/launch-standard"
+render_standard_launcher "$standard_job_path" >"$stage/launch-standard"
 render_claude_launcher >"$stage/launch-claude"
 printf '%s' "$claude_profile" >"$stage/claude-profile.json"
 render_entry >"$stage/ssh-entry"
@@ -1297,13 +1339,24 @@ else
 fi
 publish "$install_dir/worker.json" 644 "$stage/worker.json"
 publish "$install_dir/launch-lifecycle" 755 "$stage/launch-lifecycle"
-publish "$install_dir/launch-standard" 755 "$stage/launch-standard"
+standard_launcher_status
+check_standard_launcher_plan
+if [ "$standard_launcher_action" = upgrade ]; then
+    chmod 755 "$stage/launch-standard"
+    file_status "$stage/launch-standard" 755 "$standard_launcher_hash"
+    mv -f "$stage/launch-standard" "$installed_standard_launcher" ||
+        fail 'cannot replace the installed standard launcher'
+    changed=1
+else
+    publish "$installed_standard_launcher" 755 "$stage/launch-standard"
+fi
 publish "$install_dir/launch-claude" 755 "$stage/launch-claude"
 publish "$install_dir/claude-profile.json" 644 "$stage/claude-profile.json"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
 [ "$recipe_action" = retain ] || fail 'cannot verify the installed lifecycle recipe'
+[ "$standard_launcher_action" = retain ] || fail 'cannot verify the installed standard launcher'
 verify_managed_directory_permissions
 verify_sshd "$sshd_main"
 if ! exists "$access_lock"; then
