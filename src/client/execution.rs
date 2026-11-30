@@ -669,6 +669,7 @@ mod tests {
             ssh_alias: "worker".into(),
             ssh_config: None,
             relay: None,
+            nono: None,
         };
         let request =
             json!({"id":ID,"mode":"standard","argv":["/bin/echo",""],"outputs":["nested/output"]});
@@ -711,6 +712,7 @@ mod tests {
             ssh_alias: "fixture".into(),
             ssh_config: None,
             relay: None,
+            nono: None,
         };
         let argv = ["/bin/true".into()];
         let standard = exec_request(ID, "standard", None, &[], &argv).unwrap();

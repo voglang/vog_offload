@@ -798,6 +798,7 @@ mod tests {
             worker: "relay-fixture".into(),
             account: account.into(),
             relay: None,
+            nono: None,
         }
     }
 

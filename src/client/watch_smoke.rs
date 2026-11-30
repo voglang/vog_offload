@@ -323,6 +323,7 @@ mod tests {
             worker: "fixture-worker".into(),
             account: account.into(),
             relay: None,
+            nono: None,
         };
         let settings = Configured {
             host: "synthetic".into(),

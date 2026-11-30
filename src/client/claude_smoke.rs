@@ -418,6 +418,7 @@ mod tests {
                 worker: "fixture-worker".into(),
                 account: "fixture-account".into(),
                 relay: None,
+                nono: None,
             },
         }
     }

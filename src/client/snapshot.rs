@@ -448,6 +448,7 @@ mod tests {
             worker: "worker-fixture".into(),
             account: account.into(),
             relay: None,
+            nono: None,
         };
         let config = temp.0.join("worker.json");
         fs::write(

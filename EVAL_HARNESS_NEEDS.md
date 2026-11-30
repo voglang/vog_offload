@@ -141,10 +141,14 @@ Seed job `980d0399555948ae8d13f3c10d92ac68` and resume job
 The submitter receipt is
 `~/.local/state/voff/FGXV7L97N5-kai/claude-resume/run-dq4qh6ft/run.json`.
 
-For an agent supervised inside nono, start the
-[submitter socket service](README.md#submit-from-a-nono-session) and give the
-session access to the FGX socket. The remaining live check is to run
-`voff status` and the same two-job probe from that sandboxed session.
+For an agent supervised inside nono, use the
+[direct submitter profile](README.md#submit-from-a-nono-session) for FGX.
+The remaining live check is to run `voff status` and the same two-job
+probe from a session with the FGX pairing grants.
+On 2026-11-29 the 0.1.17 submitter received FGX's SSH banner through
+the active nono proxy. A separate `voff status` check with a synthetic
+pairing and an intentionally unrelated host key reached FGX and stopped
+at OpenSSH's host-key check, before submitter authentication.
 
 For item 2, allocate a fresh job ID per turn and carry forward the
 verified Git pack, packet and resume transcript required by that turn.

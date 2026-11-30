@@ -585,7 +585,13 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     let config_home = fixture.0.join("config");
     let command = || {
         let mut command = Command::new(binary());
-        command.arg("smoke").env("XDG_CONFIG_HOME", &config_home);
+        command
+            .arg("smoke")
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env_remove("NONO_CAP_FILE")
+            .env_remove("NONO_PROXY_TOKEN")
+            .env_remove("VOFF_NONO_CLIENT_CONFIG")
+            .env_remove("VOFF_SUBMITTER_SOCKET");
         command
     };
     let error = command().output().unwrap();

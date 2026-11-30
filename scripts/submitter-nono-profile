@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Emit the nono profile extension for an existing voff worker pairing."""
+
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import sys
+
+
+def absolute_path(value, label):
+    # Match the literal path characters accepted by provision-submitter.
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"/[A-Za-z0-9_./@+ -]*", value)
+        or any(part in {".", ".."} for part in value.split("/"))
+    ):
+        raise ValueError(f"{label} must be an absolute path supported by pairing")
+    return Path(value)
+
+
+def check_path(path, *, directory=False, mode=None):
+    details = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(details.st_mode) or details.st_uid != os.geteuid():
+        expected = "directory" if directory else "regular file"
+        raise ValueError(f"expected an owned {expected} at {path}")
+    if details.st_mode & 0o022 or (mode is not None and stat.S_IMODE(details.st_mode) != mode):
+        raise ValueError(f"unexpected permissions on {path}")
+
+
+def check_ancestors(path):
+    for parent in reversed(path.parents):
+        details = parent.lstat()
+        if not stat.S_ISDIR(details.st_mode) or details.st_uid not in {0, os.geteuid()}:
+            raise ValueError(f"untrusted directory in paired path: {parent}")
+        root_sticky = details.st_uid == 0 and details.st_mode & stat.S_ISVTX
+        if not root_sticky and details.st_mode & 0o022:
+            raise ValueError(f"untrusted permissions in paired path: {parent}")
+
+
+def paired_address(ssh_config, alias, identity, known_hosts):
+    # Parse the fixed pairing format without evaluating SSH Include or Match.
+    settings = {}
+    for line in ssh_config.read_text(encoding="utf-8").splitlines():
+        fields = shlex.split(line, comments=True)
+        if not fields:
+            continue
+        if len(fields) != 2 or fields[0].lower() in settings:
+            raise ValueError(f"unexpected SSH setting in {ssh_config}")
+        settings[fields[0].lower()] = fields[1]
+
+    address = settings.pop("hostname", "")
+    if settings != {
+        "host": alias,
+        "port": "22",
+        "user": "voffworker",
+        "batchmode": "yes",
+        "preferredauthentications": "publickey",
+        "identitiesonly": "yes",
+        "identityagent": "none",
+        "identityfile": str(identity),
+        "hostkeyalias": alias,
+        "hostkeyalgorithms": "ssh-ed25519",
+        "stricthostkeychecking": "yes",
+        "userknownhostsfile": str(known_hosts),
+        "globalknownhostsfile": "/dev/null",
+        "updatehostkeys": "no",
+        "requesttty": "no",
+        "clearallforwardings": "yes",
+    }:
+        raise ValueError(f"expected the generated pairing settings in {ssh_config}")
+    if ":" in address:
+        # The HTTP CONNECT authority and nono allowlist use brackets for IPv6.
+        return f"[{ipaddress.IPv6Address(address)}]"
+    labels = address.removesuffix(".").split(".")
+    if len(address) > 253 or not all(
+        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+        for label in labels
+    ):
+        raise ValueError(f"invalid paired SSH hostname in {ssh_config}")
+    return address
+
+
+def storage_root(value, label, host):
+    path = absolute_path(value, label)
+    if path.parts[-2:] != ("voff", host):
+        raise ValueError(f"{label} must be the paired worker directory ending in voff/{host}")
+    try:
+        check_ancestors(path)
+        check_path(path.parent.parent, directory=True)
+        check_path(path.parent, directory=True)
+        check_path(path, directory=True, mode=0o700)
+    except FileNotFoundError as error:
+        raise ValueError(f"create the paired {label} directory at {path} with mode 0700 first") from error
+    return path
+
+
+def profile(host):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}", host):
+        raise ValueError("invalid --host NAME")
+    home = absolute_path(os.environ.get("HOME"), "HOME")
+    if home == Path("/"):
+        raise ValueError("HOME must be the submitter's home directory")
+    config_home = os.environ.get("XDG_CONFIG_HOME", "")
+    config_base = home / ".config"
+    if config_home.startswith("/"):
+        config_base = absolute_path(config_home, "XDG_CONFIG_HOME")
+    config_root = config_base / "voff"
+    pairing = config_root / host
+    client_config = pairing / "client.json"
+    ssh_config = pairing / "ssh_config"
+    known_hosts = pairing / "known_hosts"
+    ssh_dir = home / ".ssh"
+    identity = ssh_dir / "voff" / "id_ed25519"
+    public_key = identity.with_suffix(".pub")
+
+    check_ancestors(client_config)
+    check_ancestors(identity)
+    for path in (home, config_base, config_root, ssh_dir):
+        check_path(path, directory=True)
+    for path in (pairing, identity.parent):
+        check_path(path, directory=True, mode=0o700)
+    for path in (client_config, ssh_config, known_hosts, identity, public_key):
+        check_path(path, mode=0o600)
+
+    # Pairing writes a single route and pins the two SSH files beside it.
+    client = json.loads(client_config.read_text(encoding="utf-8"))
+    alias = f"voff-{host}"
+    if not isinstance(client, dict) or set(client) != {"state_dir", "artifact_dir", "hosts"}:
+        raise ValueError(f"invalid generated client configuration in {client_config}")
+    if client["hosts"] != {
+        host: {
+            "ssh_alias": alias,
+            "ssh_config": str(ssh_config),
+            "worker": host,
+            "account": "voffworker",
+        }
+    }:
+        raise ValueError(f"expected the generated route for {host} in {client_config}")
+    state = storage_root(client["state_dir"], "state_dir", host)
+    artifacts = storage_root(client["artifact_dir"], "artifact_dir", host)
+    roots = (state.resolve(), artifacts.resolve())
+    if roots[0] == roots[1]:
+        raise ValueError("paired state and artifact directories must be distinct")
+    for root in roots:
+        for protected in (config_root.resolve(), ssh_dir.resolve()):
+            if root.is_relative_to(protected) or protected.is_relative_to(root):
+                raise ValueError(f"paired storage at {root} overlaps protected files at {protected}")
+
+    address = paired_address(ssh_config, alias, identity, known_hosts)
+    return {
+        "meta": {"name": f"voff-{host}", "description": f"Direct voff submitter access for {host}"},
+        "filesystem": {
+            "read_file": [str(p) for p in (client_config, ssh_config, known_hosts, identity, public_key)],
+            "allow": [str(state), str(artifacts)],
+            "bypass_protection": [str(identity), str(public_key)],
+        },
+        "network": {"allow_domain": [address]},
+        "environment": {"set_vars": {"VOFF_NONO_CLIENT_CONFIG": str(client_config)}},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", required=True, help="name of an already paired worker")
+    args = parser.parse_args()
+    try:
+        result = profile(args.host)
+    except (OSError, ValueError) as error:
+        print(f"submitter-nono-profile: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

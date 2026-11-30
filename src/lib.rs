@@ -5,6 +5,7 @@ mod enrollment_interface;
 mod enrollment_network;
 mod enrollment_server;
 mod local_address;
+mod nono_ssh;
 mod provision;
 mod snapshot;
 mod watch;
@@ -507,6 +508,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let name = client::discover_worker(Path::new(config), submitter)?;
             println!("{name}");
         }
+        [cmd, host, port] if cmd == "__nono-ssh-proxy" => return nono_ssh::run(host, port),
         [cmd, address] if cmd == "__is-local-address" => {
             println!(
                 "{}",

@@ -215,6 +215,49 @@ verified artifact creates its artifact directory.
 
 ### Submit from a nono session
 
+An already paired submitter can use OpenSSH through the nono session's
+network proxy. The worker uses its existing authorization and pinned SSH
+host key. The launcher grants read access to the **dedicated voff
+private key** to processes in the sandbox. That key can authenticate to
+every worker where you have enrolled it.
+
+From the `vog_offload` checkout in a trusted terminal on Mac2, generate
+the profile for FGX. The generator reads the paired settings and checks
+file permissions. It does not read the private key's contents. These
+commands assume the default state and data locations:
+
+```sh
+worker=FGXV7L97N5-kai
+install -d -m 700 "$HOME/.local/state/voff/$worker" "$HOME/.local/share/voff/$worker"
+profiles="${XDG_CONFIG_HOME:-$HOME/.config}/nono/profiles"
+mkdir -p "$profiles"
+(
+  umask 077
+  pending=$(mktemp "$profiles/.voff-fgx.XXXXXXXX") || exit 1
+  trap 'rm -f "$pending"' EXIT
+  scripts/submitter-nono-profile --host "$worker" > "$pending" &&
+    nono profile validate --strict "$pending" &&
+    mv "$pending" "$profiles/voff-fgx.json"
+)
+```
+
+Add `--extends voff-fgx` to the existing **nono invocation** in your
+agent launcher, alongside its usual profile. Start a new session from
+that launcher. The extension supplies the path to the approved pairing,
+read access to its files, and writable directories for worker receipts
+and artifacts. Inside the new session, run:
+
+```sh
+voff status --host FGXV7L97N5-kai
+/Users/kai/github.com/voglang/vog_offload/scripts/smoke-claude-resume
+```
+
+The second command sends two live Claude requests. It verifies native
+session resume across two independently staged jobs.
+
+### Optional socket service
+
+Use the service when the SSH key should stay outside the sandbox.
 On the paired submitter, start the service in a trusted terminal as your
 ordinary user. From the `vog_offload` checkout with the reviewed
 release built, install a copy outside the sandbox's writable directories

@@ -199,6 +199,7 @@ mod tests {
             worker: "fixture-worker".into(),
             account: "voffworker".into(),
             relay: None,
+            nono: None,
         }
     }
 

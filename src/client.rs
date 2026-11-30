@@ -17,6 +17,7 @@ mod claude_smoke;
 pub(super) mod execution;
 mod isolation;
 pub(super) mod logs;
+mod nono;
 mod relay;
 pub(super) mod snapshot;
 pub(super) mod watch;
@@ -53,7 +54,7 @@ const FIXTURES: [Fixture; 2] = [
     },
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -64,7 +65,23 @@ struct Route {
     account: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relay: Option<RelayRoute>,
+    #[serde(skip)]
+    nono: Option<nono::Proxy>,
 }
+
+impl PartialEq for Route {
+    fn eq(&self, other: &Self) -> bool {
+        // A receipt identifies the paired endpoint independently of how the
+        // current session transports SSH to it.
+        self.ssh_alias == other.ssh_alias
+            && self.ssh_config == other.ssh_config
+            && self.worker == other.worker
+            && self.account == other.account
+            && self.relay == other.relay
+    }
+}
+
+impl Eq for Route {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -410,6 +427,9 @@ fn ssh_command(route: &Route) -> Command {
     let mut command = Command::new("/usr/bin/ssh");
     if let Some(config) = &route.ssh_config {
         command.arg("-F").arg(config);
+    }
+    if let Some(proxy) = &route.nono {
+        proxy.apply(&mut command);
     }
     command
         .args([
@@ -969,7 +989,10 @@ fn collect_and_clean(
 }
 
 fn configured(config: &Path, host: Option<&str>) -> Result<Configured, String> {
-    let mut config: Config = read_record(config)?;
+    select_configured(read_record(config)?, host)
+}
+
+fn select_configured(mut config: Config, host: Option<&str>) -> Result<Configured, String> {
     let (host, route) = match host {
         Some(host) => config
             .hosts
@@ -1123,8 +1146,9 @@ fn smoke_with(
         .lock()
         .map_err(|e| io_error("lock smoke receipt", e))?;
     let mut receipt = if resume.is_some() {
-        let receipt: Receipt = read_record(&path)?;
+        let mut receipt: Receipt = read_record(&path)?;
         validate_saved(&receipt, &host, &route, &artifacts)?;
+        receipt.route = route;
         receipt
     } else {
         let receipt = Receipt {
@@ -1350,6 +1374,7 @@ fn discover_worker_with(
         worker: String::new(),
         account: WORKER_ACCOUNT.into(),
         relay: None,
+        nono: None,
     };
     let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
     route.worker = identity["worker"]
@@ -1558,6 +1583,7 @@ fn relayed(target: RelayRoute) -> Result<Configured, String> {
             worker: worker.to_owned(),
             account: account.to_owned(),
             relay: Some(target),
+            nono: None,
         },
     })
 }
@@ -1565,6 +1591,9 @@ fn relayed(target: RelayRoute) -> Result<Configured, String> {
 fn resolve_config(config: Option<&Path>, host: Option<&str>) -> Result<Configured, String> {
     if let Some(socket) = env::var_os(SUBMITTER_SOCKET_ENV) {
         return relayed(relay_target(socket, config, host)?);
+    }
+    if let Some(pinned) = nono::paired_client(config)? {
+        return nono::configure(&pinned, host);
     }
     if let Some(path) = config {
         configured(path, host)
@@ -2430,6 +2459,7 @@ mod tests {
             worker: "worker".into(),
             account: "account".into(),
             relay: None,
+            nono: None,
         };
         let id = "00112233445566778899aabbccddeeff";
         let record = json!({"id":id,"worker":"worker","account":"account","submitter":"alice",

@@ -69,6 +69,21 @@ private repository. A checkout must work in tests with temporary fixtures.
 
 ### Submitting from inside nono
 
+For direct submission, the operator gives the sandbox read access to a
+worker's pairing and the submitter's dedicated SSH key. The submitter
+runs OpenSSH with the paired host key and opens the SSH connection
+through the current nono session's authenticated HTTP CONNECT proxy.
+The profile admits the paired endpoint. Job staging and artifact
+collection use the same worker protocol as a terminal submission.
+Each SSH connection is opened on demand, so the worker can come online
+after the sandbox starts.
+
+The key grant is a trust decision about the whole submitter sandbox.
+Processes there can read the private key and, if they retain it,
+authenticate wherever that key is authorized until it is revoked.
+For a session that should only receive access to one worker while the
+key stays private, use the socket service below.
+
 The submitter operator can delegate access to one paired worker through
 a local Unix socket. The operator starts a foreground service under the
 paired account and chooses the worker at startup. The service holds the
