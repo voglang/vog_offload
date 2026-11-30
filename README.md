@@ -92,6 +92,10 @@ On an upgraded worker, every authorized submitter can run standard
 commands. Existing pairings gain this capability when the administrator
 applies the provisioning plan. The default mode runs commands inside
 nono with network access blocked. Each job runs in its staged workspace.
+The bundled STANDARD launcher sets `PATH=/usr/bin:/bin:/usr/sbin:/sbin`
+and its sandbox profile excludes Homebrew. A host installation of `uv`
+under `/opt/homebrew` is therefore unavailable to STANDARD jobs,
+including by absolute path.
 
 ```sh
 voff exec "$JOB_ID" --host FGX --output result.json -- /bin/sh job.sh
