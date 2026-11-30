@@ -331,7 +331,11 @@ fn unpaired_client_stages_runs_collects_and_cancels_through_the_socket() {
     listener.set_nonblocking(true).unwrap();
     let account = account();
     let launcher = fixture.write("launch-lifecycle", "#!/bin/sh\nexit 99\n", 0o700);
-    fixture.write("launch-standard", "#!/bin/sh\nshift\nexec \"$@\"\n", 0o700);
+    fixture.write(
+        "launch-standard",
+        "#!/bin/sh\nshift 2\nexec \"$@\"\n",
+        0o700,
+    );
     fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
     fixture.write(
         "lifecycle-profile.json",

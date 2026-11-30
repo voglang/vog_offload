@@ -92,11 +92,21 @@ On an upgraded worker, every authorized submitter can run standard
 commands. Existing pairings gain this capability when the administrator
 applies the provisioning plan. The default mode runs commands inside
 nono with network access blocked. Each job runs in its staged workspace.
-The bundled STANDARD launcher sets the job’s `PATH` to
-`/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin`
-and its sandbox profile excludes Homebrew. A host installation of `uv`
-under `/opt/homebrew` is therefore unavailable to STANDARD jobs,
-including by absolute path.
+For STANDARD jobs, the submitter saves its resolved default profile before
+dispatch and sends those exact JSON bytes with the command. The worker
+checks the profile against its permission limits before it starts the job.
+The receipt's `policy_sha256` identifies the accepted bytes. Retries use the
+saved profile even if a newer submitter has a different default.
+
+The default sets the job's `PATH` to
+`/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin`. Homebrew tools such
+as `uv` remain outside the granted paths. The worker supplies the private
+workspace and blocks network access. An unsupported setting or a filesystem
+grant outside the worker's allowed paths rejects the job before launch.
+
+Upgrade the submitter and provision the worker with `voff` 0.1.24 or later
+before starting new STANDARD jobs. The LLM broker retains its worker-installed
+profile in this release.
 
 ```sh
 voff exec "$JOB_ID" --host FGX --output result.json -- /bin/sh job.sh

@@ -109,7 +109,6 @@ identity=$install_dir/account-identity
 installed_binary=$install_dir/voff
 installed_recipe=$install_dir/lifecycle-nono
 installed_standard_launcher=$install_dir/launch-standard
-standard_job_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
 installed_claude_token=$install_dir/claude-token
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
@@ -200,9 +199,11 @@ check_inputs() {
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
     recipe_hash=$(printf '%s' "$recipe" | digest) || fail 'cannot hash bundled lifecycle recipe'
-    standard_launcher_hash=$(render_standard_launcher "$standard_job_path" | digest) ||
+    standard_launcher_hash=$(render_standard_launcher | digest) ||
         fail 'cannot hash bundled standard launcher'
-    previous_standard_launcher_hash=$(render_standard_launcher '' | digest) ||
+    standard_launcher_0_1_23_hash=$(render_previous_standard_launcher /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin | digest) ||
+        fail 'cannot hash the standard launcher from 0.1.23'
+    previous_standard_launcher_hash=$(render_previous_standard_launcher '' | digest) ||
         fail 'cannot hash previous standard launcher'
 }
 
@@ -364,8 +365,40 @@ LAUNCHER
 }
 
 render_standard_launcher() {
+    cat <<LAUNCHER
+#!/bin/bash
+set -eu
+fail() { printf 'Standard launcher: %s\\n' "\$*" >&2; exit 2; }
+[ "\$#" -ge 3 ] || fail 'expected a job workspace, profile and command'
+workspace=\$1 profile=\$2
+shift 2
+id=\${workspace##*/}
+[[ "\$id" =~ ^[a-f0-9]{32}\$ && "\$workspace" = "$state/workspaces/\$id" ]] &&
+    [ "\$(cd -- "\$workspace" && pwd -P)" = "\$workspace" ] ||
+    fail 'expected a physical workspace under the managed state directory'
+control="$state/control/\$id"
+[ "\$profile" = "\$control/standard-profile.json" ] &&
+    [ "\$(cd -- "\$control" && pwd -P)" = "\$control" ] &&
+    [ -f "\$profile" ] && [ ! -L "\$profile" ] ||
+    fail 'expected the managed standard profile for this job'
+export HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+unset TMPDIR VOFF_JOB_PATH
+cd "\$HOME"
+exec "$install_dir/nono" wrap --silent --no-diagnostics --profile "\$profile" \\
+    --workdir "\$workspace" --allow "\$workspace" --block-net -- /bin/bash --noprofile --norc -ec '
+        cd -- "\$1"
+        shift
+        export HOME="\$PWD" TMPDIR="\$PWD"
+        export PATH="\${VOFF_JOB_PATH:?missing job PATH}"
+        unset VOFF_JOB_PATH
+        exec -- "\$@"
+    ' voff-standard "\$workspace" "\$@"
+LAUNCHER
+}
+
+# Render exact shipped bytes for the administrator-reviewed upgrade check.
+render_previous_standard_launcher() {
     local job_path=$1 path_export=
-    # The previous launcher omitted the PATH assignment inside nono.
     if [ -n "$job_path" ]; then
         path_export="        export PATH=$job_path"$'\n'
     fi
@@ -792,6 +825,7 @@ controller_status() {
                 "$installed_binary" __check-job-logs >/dev/null 2>&1 &&
                 "$installed_binary" __check-snapshot-stage >/dev/null 2>&1 &&
                 "$installed_binary" __check-standard-exec >/dev/null 2>&1 &&
+                "$installed_binary" __check-standard-profile >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-cancel >/dev/null 2>&1 &&
                 "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1; then
@@ -848,7 +882,7 @@ standard_launcher_status() {
         fail "cannot read $installed_standard_launcher"
     case "$installed_standard_launcher_hash" in
         "$standard_launcher_hash") standard_launcher_action=retain ;;
-        "$previous_standard_launcher_hash") standard_launcher_action=upgrade ;;
+        "$standard_launcher_0_1_23_hash"|"$previous_standard_launcher_hash") standard_launcher_action=upgrade ;;
         *) fail "existing file differs from the requested installation at $installed_standard_launcher" ;;
     esac
 }
@@ -969,7 +1003,7 @@ Worker provisioning plan
   Authorized submitters can stage up to 1 GiB per snapshot
   Existing and new authorized submitters can run standard commands inside nono
   Standard jobs have a private workspace and blocked network access
-  Standard job PATH $standard_job_path
+  The submitted standard profile supplies the job PATH
   LLM mode requires a separate grant from this worker administrator and a configured broker
   Claude broker launcher and policy at $install_dir
   Account-private Claude broker state at $claude_supervisor
@@ -1022,7 +1056,7 @@ fi
 if [ "$binary_action" = retain ]; then
     printf '  Keep the installed controller at %s\n' "$installed_binary"
 elif [ "$binary_action" = upgrade ]; then
-    printf '  Replace the installed controller at %s for submitter job cancellation\n' "$installed_binary"
+    printf '  Replace the installed controller at %s to support submitted standard profiles and other worker features\n' "$installed_binary"
 fi
 if [ "$enrollment_loaded" = no ]; then
     printf '  Start the enrollment listener at %s\n' "$enrollment_service"
@@ -1159,6 +1193,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support verified snapshot staging'
     "$stage/voff" __check-standard-exec >/dev/null 2>&1 ||
         fail 'the supplied controller does not support standard command execution'
+    "$stage/voff" __check-standard-profile >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support submitted standard profiles'
     "$stage/voff" __check-job-cancel >/dev/null 2>&1 ||
         fail 'the supplied controller does not support submitter job cancellation'
     "$stage/voff" __check-event-watch >/dev/null 2>&1 ||
@@ -1171,7 +1207,7 @@ printf '%s' "$profile" >"$stage/lifecycle-profile.json"
 printf '%s' "$recipe" >"$stage/lifecycle-nono"
 render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
-render_standard_launcher "$standard_job_path" >"$stage/launch-standard"
+render_standard_launcher >"$stage/launch-standard"
 render_claude_launcher >"$stage/launch-claude"
 printf '%s' "$claude_profile" >"$stage/claude-profile.json"
 render_entry >"$stage/ssh-entry"

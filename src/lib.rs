@@ -16,6 +16,8 @@ mod worker;
 use sha2::{Digest, Sha256};
 use std::{env, ffi::OsString, io, mem::MaybeUninit, path::Path, process::ExitCode, ptr};
 
+pub(crate) const WORKER_REQUEST_LIMIT: usize = 16 * 1024;
+
 const WORKER_INSTALL_DIR: &str = "/Library/Application Support/org.voglang.voff";
 
 const USAGE: &str = "\
@@ -456,6 +458,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 "__check-job-logs"
                     | "__check-job-cancel"
                     | "__check-snapshot-stage"
+                    | "__check-standard-profile"
                     | "__check-standard-exec"
                     | "__check-event-watch"
                     | "__check-claude-broker"
@@ -738,6 +741,8 @@ mod tests {
         for cmd in ["exec", "cancel", "collect", "clean"] {
             assert!(run_args(&[cmd, "--help"]).is_ok());
         }
+        assert!(run_args(&["__check-standard-profile"]).is_ok());
+        assert!(run_args(&["__check-standard-profile", "extra"]).is_err());
         assert!(run_args(&["__check-standard-exec"]).is_ok());
         assert!(run_args(&["__check-standard-exec", "extra"]).is_err());
         assert!(run_args(&["__check-job-cancel"]).is_ok());

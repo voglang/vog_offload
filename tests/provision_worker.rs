@@ -426,7 +426,7 @@ case "$*" in
     'bootout system/org.voglang.voff.enrollment')
         [ -f "$FIXTURE/account/enrollment-loaded" ]
         "$FIXTURE/library/Application Support/org.voglang.voff/voff" __enrollment-serve --check
-        ! "$FIXTURE/library/Application Support/org.voglang.voff/voff" __check-job-cancel
+        ! "$FIXTURE/library/Application Support/org.voglang.voff/voff" __check-standard-profile
         if [ "${FAIL_ENROLLMENT_BOOTOUT-}" = yes ]; then exit 99; fi
         rm "$FIXTURE/account/enrollment-loaded"
         printf '%s\n' "$*" >>"$FIXTURE/account/enrollment-stops"
@@ -736,20 +736,32 @@ fn provisioned_standard_launcher_passes_literal_arguments_through_nono() {
     let result = fixture.run(None);
     assert!(result.status.success(), "{result:?}");
     let install = fixture.install();
-    let workspace = fixture.root.join("job with spaces");
-    fs::create_dir(&workspace).unwrap();
+    let id = "0123456789abcdef0123456789abcdef";
+    let workspace = fixture.root.join("data/state/workspaces").join(id);
+    let control = fixture.root.join("data/state/control").join(id);
+    let profile = control.join("standard-profile.json");
+    let job_path = "/fixture tools/bin:/usr/bin:/bin";
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&control).unwrap();
+    fs::write(
+        &profile,
+        serde_json::json!({"environment": {"set_vars": {"VOFF_JOB_PATH": job_path}}}).to_string(),
+    )
+    .unwrap();
     // Stand in for the installed nono only inside this disposable fixture.
     fs::write(
         install.join("nono"),
         r#"#!/bin/bash
 set -eu
-[[ "$PWD" == "$HOME" && -z "${TMPDIR+x}" ]]
+[[ "$PWD" == "$HOME" && -z "${TMPDIR+x}${VOFF_JOB_PATH+x}" ]]
+[[ "$PATH" == /usr/bin:/bin:/usr/sbin:/sbin ]]
 [[ "$1" == wrap && "$2" == --silent && "$3" == --no-diagnostics ]]
-[[ "$4" == --profile && "$5" == "${0%/*}/lifecycle-profile.json" ]]
+[[ "$4" == --profile && "$5" == "${7%/workspaces/*}/control/${7##*/}/standard-profile.json" ]]
 [[ "$6" == --workdir && "$7" == "$9" && "$8" == --allow ]]
 [[ "${10}" == --block-net && "${11}" == -- && "${12}" == /bin/bash ]]
+job_path=$(/usr/bin/perl -MJSON::PP -0777 -ne 'print decode_json($_)->{environment}{set_vars}{VOFF_JOB_PATH}' "$5")
+if [ -n "$job_path" ]; then export VOFF_JOB_PATH="$job_path"; fi
 shift 11
-export PATH=/usr/bin:/bin
 exec "$@"
 "#,
     )
@@ -758,22 +770,109 @@ exec "$@"
     let output = Command::new(install.join("launch-standard"))
         .env_clear()
         .env("TMPDIR", &workspace)
+        .env("VOFF_JOB_PATH", "/inherited/path")
         .arg(&workspace)
+        .arg(&profile)
         .args([
             "/bin/bash",
             "-ec",
             r#"
 [[ "$PWD" == "$HOME" && "$PWD" == "$TMPDIR" ]]
-[[ "$PATH" == /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin ]]
+[[ "$PATH" == "$2" && -z "${VOFF_JOB_PATH+x}" ]]
 printf '%s' "$1"
 "#,
             "fixture",
             value,
+            job_path,
         ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, value.as_bytes());
+
+    let run = |workspace: &Path, profile: &Path| {
+        Command::new(install.join("launch-standard"))
+            .env_clear()
+            .args([workspace, profile, Path::new("/usr/bin/true")])
+            .output()
+            .unwrap()
+    };
+    let other_control = fixture
+        .root
+        .join("data/state/control/00000000000000000000000000000000");
+    let other_profile = other_control.join("standard-profile.json");
+    fs::create_dir(&other_control).unwrap();
+    fs::copy(&profile, &other_profile).unwrap();
+    let rejected = run(&workspace, &other_profile);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("managed standard profile"));
+
+    fs::remove_file(&profile).unwrap();
+    symlink(&other_profile, &profile).unwrap();
+    let rejected = run(&workspace, &profile);
+    assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("managed standard profile"));
+
+    fs::remove_file(&profile).unwrap();
+    fs::write(&profile, "{}").unwrap();
+    let missing_path = run(&workspace, &profile);
+    assert!(!missing_path.status.success(), "{missing_path:?}");
+    assert!(String::from_utf8_lossy(&missing_path.stderr).contains("missing job PATH"));
+}
+
+#[test]
+#[ignore = "requires macOS sandbox access and Homebrew installations of nono and uv"]
+fn provisioned_standard_profile_sets_path_without_granting_homebrew_access() {
+    let nono = Path::new("/opt/homebrew/bin/nono");
+    let uv = Path::new("/opt/homebrew/bin/uv");
+    let host_uv = Command::new(uv)
+        .arg("--version")
+        .output()
+        .expect("install Homebrew uv before running this acceptance check");
+    assert!(host_uv.status.success(), "{host_uv:?}");
+
+    let fixture = WorkerFixture::new();
+    let result = WorkerFixture::confirm(
+        fixture
+            .command()
+            .args(["--name", "FGX-test", "--nono"])
+            .arg(nono),
+    );
+    assert!(result.status.success(), "{result:?}");
+    let id = "0123456789abcdef0123456789abcdef";
+    let workspace = fixture.root.join("data/state/workspaces").join(id);
+    let control = fixture.root.join("data/state/control").join(id);
+    let profile = control.join("standard-profile.json");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&control).unwrap();
+    fs::write(&profile, include_str!("../scripts/standard-profile.json")).unwrap();
+
+    let output = Command::new(fixture.install().join("launch-standard"))
+        .env_clear()
+        .args([&workspace, &profile])
+        .args([
+            "/bin/bash",
+            "-ec",
+            r#"
+[[ ":$PATH:" == *:/opt/homebrew/bin:* ]]
+[[ ! -r "$1" ]]
+printf '%s\n' 'PATH and control directory checks passed'
+exec /opt/homebrew/bin/uv --version
+"#,
+            "fixture",
+        ])
+        .arg(&profile)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(126), "{output:?}");
+    assert_eq!(output.stdout, b"PATH and control directory checks passed\n");
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("/opt/homebrew/bin/uv")
+            && (diagnostic.contains("Permission denied")
+                || diagnostic.contains("Operation not permitted")),
+        "{diagnostic}"
+    );
 }
 
 #[test]
@@ -805,7 +904,11 @@ exec "{install}/nono" wrap --silent --no-diagnostics --profile "{install}/lifecy
         install = install.display(),
         home = fixture.root.join("data/home").display(),
     );
-    fs::write(&installed, &previous).unwrap();
+    let previous_0_1_23 = previous.replace(
+        "        exec -- \"$@\"",
+        "        export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin\n        exec -- \"$@\"",
+    );
+    fs::write(&installed, &previous_0_1_23).unwrap();
 
     let preview = fixture
         .configured_command()
@@ -819,17 +922,17 @@ exec "{install}/nono" wrap --silent --no-diagnostics --profile "{install}/lifecy
         "{plan}"
     );
     assert!(
-        plan.contains("Standard job PATH /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"),
+        plan.contains("The submitted standard profile supplies the job PATH"),
         "{plan}"
     );
     assert!(
         plan.contains(&format!(
             "Installed standard launcher SHA-256 {:x}",
-            Sha256::digest(&previous)
+            Sha256::digest(&previous_0_1_23)
         )),
         "{plan}"
     );
-    assert_eq!(fs::read_to_string(&installed).unwrap(), previous);
+    assert_eq!(fs::read_to_string(&installed).unwrap(), previous_0_1_23);
 
     let edited = previous.trim_end_matches('\n');
     fs::write(&installed, edited).unwrap();
@@ -851,17 +954,19 @@ exec "{install}/nono" wrap --silent --no-diagnostics --profile "{install}/lifecy
         .contains("installed standard launcher changed after preview"));
     assert_eq!(fs::read(&installed).unwrap(), bundled);
 
-    fs::write(&installed, &previous).unwrap();
-    let mut previous_file = File::open(&installed).unwrap();
-    let applied = fixture.run(None);
-    assert!(applied.status.success(), "{applied:?}");
-    assert_eq!(fs::read(&installed).unwrap(), bundled);
-    assert_eq!(fs::metadata(&installed).unwrap().mode() & 0o7777, 0o755);
-    let mut previous_contents = String::new();
-    previous_file
-        .read_to_string(&mut previous_contents)
-        .unwrap();
-    assert_eq!(previous_contents, previous);
+    for previous in [&previous, &previous_0_1_23] {
+        fs::write(&installed, previous).unwrap();
+        let mut previous_file = File::open(&installed).unwrap();
+        let applied = fixture.run(None);
+        assert!(applied.status.success(), "{applied:?}");
+        assert_eq!(fs::read(&installed).unwrap(), bundled);
+        assert_eq!(fs::metadata(&installed).unwrap().mode() & 0o7777, 0o755);
+        let mut previous_contents = String::new();
+        previous_file
+            .read_to_string(&mut previous_contents)
+            .unwrap();
+        assert_eq!(&previous_contents, previous);
+    }
 
     let repeated = fixture.run(None);
     assert!(repeated.status.success(), "{repeated:?}");
@@ -1786,7 +1891,7 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
     let stops = fixture.root.join("account/enrollment-stops");
     let ledger = fixture.install().join("authorized_keys");
     let ledger_before = fs::read(&ledger).unwrap();
-    let old_controller = b"#!/bin/sh\ncase \"$*\" in '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec'|'__check-event-watch'|'__check-claude-broker') exit 0;; *) exit 1;; esac\n";
+    let old_controller = b"#!/bin/sh\ncase \"$*\" in '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec'|'__check-job-cancel'|'__check-event-watch'|'__check-claude-broker') exit 0;; *) exit 1;; esac\n";
     fs::write(&controller, old_controller).unwrap();
 
     let preview = fixture
@@ -1796,7 +1901,10 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    assert!(plan.contains("for submitter job cancellation"), "{plan}");
+    assert!(
+        plan.contains("to support submitted standard profiles"),
+        "{plan}"
+    );
     assert!(plan.contains("TCP port 41773 as voffworker"), "{plan}");
     assert!(plan.contains("Restart the enrollment listener"), "{plan}");
     assert_eq!(fs::read(&controller).unwrap(), old_controller);
@@ -1804,6 +1912,18 @@ fn enrollment_provision_upgrades_a_running_old_controller_and_resumes_bootstrap(
 
     let declined = run_in_terminal(&mut fixture.configured_command(), b"n\n");
     assert!(declined.status.success(), "{declined:?}");
+    assert_eq!(fs::read(&controller).unwrap(), old_controller);
+    assert!(loaded.is_file() && !stops.exists());
+
+    let unsupported = WorkerFixture::confirm(fixture.command_for(&controller).args([
+        "--name",
+        "FGX-test",
+        "--nono",
+        "/usr/bin/true",
+    ]));
+    assert!(!unsupported.status.success(), "{unsupported:?}");
+    assert!(String::from_utf8_lossy(&unsupported.stderr)
+        .contains("supplied controller does not support submitted standard profiles"));
     assert_eq!(fs::read(&controller).unwrap(), old_controller);
     assert!(loaded.is_file() && !stops.exists());
 

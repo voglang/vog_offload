@@ -247,12 +247,18 @@ contains the entry and the job still cannot execute an ungranted Homebrew
 tool. Request access to that tool in a separate profile and verify a
 worker that forbids it rejects the dispatch before invoking the launcher.
 
-**Implementation status (0.1.23).** The CLI currently sends the mode
-and optional provider. Provisioning installs the job profiles on the
-worker and the controller records its local policy digest. Sending the
-resolved profile, admitting it and binding its digest to retries are
-pending. Provisioning discovers the nono executable and accepts an
-explicit `--nono PATH`.
+**Implementation status (0.1.24).** STANDARD dispatch sends the
+submitter's resolved JSON profile and retains the bytes locally for
+retries. The worker admits a closed set of settings, records the digest,
+and launches with the admitted per-job file in its private control
+directory. Nono reserves `PATH` in its profile environment, so the
+profile sets `VOFF_JOB_PATH` and the STANDARD job shell exports that
+value as `PATH` inside the sandbox. The CLI selects the bundled default.
+Explicit experiment-specific overrides remain future work.
+
+LLM dispatch still selects a worker-installed broker profile by provider.
+Provisioning continues to manage the broker and the fixed lifecycle smoke
+recipe, discovers the nono executable and accepts an explicit `--nono PATH`.
 
 The first route adapts Surplex’s Claude subscription proxy. Each accepted
 Claude job gets its own nono session and a substitute OAuth credential.

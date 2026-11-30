@@ -133,7 +133,7 @@ fn run_with(
         .flush()
         .map_err(|error| io_error("publish isolation receipt path", error))?;
 
-    let result = receipt.run(&state, &path, config, &mut command);
+    let result = receipt.run(&settings.state_dir, &state, &path, config, &mut command);
     receipt.elapsed_ms = Some(start.elapsed().as_millis());
     receipt.outcome = if result.is_ok() { "passed" } else { "failed" };
     receipt.error = result.err();
@@ -178,6 +178,7 @@ fn upgrade_hint(error: String, staging: bool) -> String {
 impl Receipt {
     fn run(
         &mut self,
+        state_dir: &Path,
         state: &Path,
         path: &Path,
         config: Option<&Path>,
@@ -214,8 +215,14 @@ impl Receipt {
             ];
             let request = execution::exec_request(&job.id, "standard", None, &[OUTPUT], &argv)?;
             self.jobs[index].dispatch = Some(
-                execution::execute_on(&self.route, &submitter, &request, command)
-                    .map_err(|error| upgrade_hint(error, false))?,
+                execution::execute_standard_on(
+                    &self.route,
+                    &submitter,
+                    state_dir,
+                    request,
+                    command,
+                )
+                .map_err(|error| upgrade_hint(error, false))?,
             );
             save(path, self)?;
         }
@@ -420,13 +427,12 @@ exec /bin/cat "$@"
         executable(&legacy, "#!/bin/sh\nexit 99\n");
         executable(&temp.0.join("nono"), "#!/bin/sh\nexit 99\n");
         executable(&temp.0.join("cat"), STAND_IN_CAT);
-        fs::write(temp.0.join("lifecycle-profile.json"), "{}").unwrap();
         if mode != "no-standard-launcher" {
             let launcher = if mode == "startup" {
                 "#!/bin/sh\nprintf 'nono: Operation not permitted\\n' >&2\nexit 126\n".into()
             } else {
                 let bin = super::super::quote_argument(&temp.0.to_string_lossy());
-                format!("#!/bin/sh\nexport PATH={bin}:/usr/bin:/bin VOFF_TEST_PROBE={mode}\nshift\nexec \"$@\"\n")
+                format!("#!/bin/sh\nexport PATH={bin}:/usr/bin:/bin VOFF_TEST_PROBE={mode}\nshift 2\nexec \"$@\"\n")
             };
             executable(&standard, &launcher);
         }

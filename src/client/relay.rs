@@ -3,6 +3,7 @@ use super::{
     StorageAccess,
 };
 use crate::snapshot::{MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK, MAX_TOTAL_BYTES};
+use crate::WORKER_REQUEST_LIMIT;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -27,7 +28,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WORKER_REQUEST_LIMIT: usize = 8192;
 const REQUEST_LIMIT: usize = WORKER_REQUEST_LIMIT + 512;
 const WORKER_REPLY_LIMIT: usize = MAX_MANIFEST_BYTES + 16 * 1024;
 const REPLY_LIMIT: usize = WORKER_REPLY_LIMIT + 1024;
@@ -296,7 +296,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             "manifest_sha256",
         ],
         "launch" => &["id", "token", "target"],
-        "exec-snapshot" => &["id", "mode", "provider", "argv", "outputs"],
+        "exec-snapshot" => &["id", "mode", "provider", "argv", "outputs", "profile"],
         "read-output" => &["id", "path", "offset", "limit"],
         "clean-snapshot" => &["id", "manifest_sha256"],
         "clean" => &["id", "digest"],

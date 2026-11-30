@@ -94,7 +94,7 @@ fn run_with(
     let result = io::stdout()
         .flush()
         .map_err(|error| io_error("publish watch receipt path", error))
-        .and_then(|()| receipt.run(&state, &path, &mut command));
+        .and_then(|()| receipt.run(&settings.state_dir, &state, &path, &mut command));
     receipt.elapsed_ms = Some(start.elapsed().as_millis());
     receipt.outcome = if result.is_ok() { "passed" } else { "failed" }.into();
     receipt.error = result.err();
@@ -123,6 +123,7 @@ fn run_with(
 impl Receipt {
     fn run(
         &mut self,
+        state_dir: &Path,
         state: &Path,
         path: &Path,
         command: &mut impl FnMut(&Route) -> Command,
@@ -148,7 +149,8 @@ impl Receipt {
         let script = format!("/bin/cp input.txt {OUTPUT} || exit 1\nexit {EXIT_CODE}");
         let argv = ["/bin/sh".into(), "-c".into(), script];
         let request = execution::exec_request(&self.job_id, "standard", None, &[OUTPUT], &argv)?;
-        let dispatch = execution::execute_on(&self.route, &submitter, &request, command)?;
+        let dispatch =
+            execution::execute_standard_on(&self.route, &submitter, state_dir, request, command)?;
         let terminal = self.wait_terminal(&submitter, command)?;
         let expected_exit = terminal["state"] == "completed"
             && terminal["exit_code"] == EXIT_CODE
@@ -301,7 +303,7 @@ mod tests {
         let temp = Temp::new();
         let worker_state = temp.0.join("worker-state");
         for (file, script) in [
-            ("launch-standard", "#!/bin/sh\nshift\nexec \"$@\"\n"),
+            ("launch-standard", "#!/bin/sh\nshift 2\nexec \"$@\"\n"),
             ("launch-lifecycle", "#!/bin/sh\nexit 99\n"),
             ("nono", "#!/bin/sh\nexit 99\n"),
         ] {
@@ -309,7 +311,6 @@ mod tests {
             fs::write(&path, script).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        fs::write(temp.0.join("lifecycle-profile.json"), "{}").unwrap();
         let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
         let account = std::str::from_utf8(&account.stdout).unwrap().trim();
         let worker = temp.0.join("worker.json");

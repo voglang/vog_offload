@@ -1,0 +1,39 @@
+{
+  "meta": {
+    "name": "voff-standard",
+    "description": "System reads and search path for STANDARD jobs"
+  },
+  "groups": {
+    "exclude": [
+      "system_read_macos",
+      "system_read_linux_core",
+      "system_write_macos",
+      "system_write_linux",
+      "user_tools",
+      "homebrew_macos",
+      "homebrew_linux"
+    ]
+  },
+  "filesystem": {
+    "read": [
+      "/bin",
+      "/usr/bin",
+      "/usr/lib",
+      "/usr/libexec",
+      "/usr/share",
+      "/System/Library"
+    ],
+    "read_file": [
+      "/Library/Developer/CommandLineTools/usr/bin/make",
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/make"
+    ]
+  },
+  "network": {
+    "block": true
+  },
+  "environment": {
+    "set_vars": {
+      "VOFF_JOB_PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+    }
+  }
+}

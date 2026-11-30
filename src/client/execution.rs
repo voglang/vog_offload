@@ -1,12 +1,14 @@
 use super::{
-    check_identity, private_dir, public_job, random_id, require_private, result, rpc,
-    snapshot::{authenticated_route, control_request, validate_id},
-    Route,
+    check_identity, io_error, private_dir, public_job, random_id, require_private, resolve_config,
+    result, rpc,
+    snapshot::{authenticated_route, authenticated_submitter, control_request, validate_id},
+    ssh_command, storage_root, Configured, Route,
 };
 use crate::snapshot::{
     prepare, validate_manifest, validate_paths, Entry, Manifest, MAX_MANIFEST_BYTES,
     MAX_OUTPUT_CHUNK,
 };
+use crate::WORKER_REQUEST_LIMIT;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,7 +16,7 @@ use std::{
     collections::HashSet,
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -26,7 +28,8 @@ use std::{
     process::Command,
 };
 
-const CONTROL_LIMIT: usize = 8192;
+const EXEC_ARGUMENTS_LIMIT: usize = 8192;
+const STANDARD_PROFILE: &str = include_str!("../../scripts/standard-profile.json");
 pub(super) const VIEW_LIMIT: usize = 16 * 1024;
 
 fn is_sha256(value: &str) -> bool {
@@ -59,8 +62,15 @@ pub(crate) fn execute(
     argv: &[String],
 ) -> Result<(), String> {
     let request = exec_request(id, mode, provider, outputs, argv)?;
-    let (route, submitter) = authenticated_route(config, host)?;
-    let view = execute_on(&route, &submitter, &request, &mut super::ssh_command)?;
+    let Configured {
+        route, state_dir, ..
+    } = resolve_config(config, host)?;
+    let submitter = authenticated_submitter(&route, &mut ssh_command)?;
+    let view = if mode == "standard" {
+        execute_standard_on(&route, &submitter, &state_dir, request, &mut ssh_command)?
+    } else {
+        execute_on(&route, &submitter, &request, &mut ssh_command)?
+    };
     println!("{view}");
     Ok(())
 }
@@ -90,9 +100,7 @@ pub(super) fn exec_request(
     if let Some(provider) = provider {
         request["provider"] = json!(provider);
     }
-    if request.to_string().len() >= CONTROL_LIMIT {
-        return Err("exec request exceeds the worker request size limit".into());
-    }
+    check_request_size(&request, EXEC_ARGUMENTS_LIMIT)?;
     validate_paths(
         &outputs
             .iter()
@@ -100,6 +108,135 @@ pub(super) fn exec_request(
             .collect::<Vec<_>>(),
     )?;
     Ok(request)
+}
+
+fn check_request_size(request: &Value, limit: usize) -> Result<(), String> {
+    if request.to_string().len() >= limit {
+        return Err("exec request exceeds the worker request size limit".into());
+    }
+    Ok(())
+}
+
+fn read_profile(path: &Path) -> Result<Option<String>, String> {
+    let path_error = |error| {
+        io_error(
+            &format!("read retained STANDARD profile {}", path.display()),
+            error,
+        )
+    };
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(path_error(error)),
+    };
+    let metadata = file.metadata().map_err(path_error)?;
+    require_private(&metadata, false)
+        .map_err(|_| format!("unsafe retained STANDARD profile {}", path.display()))?;
+    let mut profile = String::new();
+    file.take(WORKER_REQUEST_LIMIT as u64)
+        .read_to_string(&mut profile)
+        .map_err(path_error)?;
+    if profile.is_empty() || profile.len() == WORKER_REQUEST_LIMIT {
+        return Err(format!(
+            "invalid retained STANDARD profile length at {}",
+            path.display()
+        ));
+    }
+    Ok(Some(profile))
+}
+
+fn publish_profile(parent: &File, path: &Path, contents: &str) -> Result<bool, String> {
+    let temp = path.with_file_name(format!(".write-{}", random_id()?));
+    let path_error = |error| {
+        io_error(
+            &format!("retain STANDARD profile {}", path.display()),
+            error,
+        )
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(path_error)?;
+    let result = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| publish(parent, &temp, path));
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Ok(false)
+            } else {
+                Err(path_error(error))
+            }
+        }
+    }
+}
+
+fn bind_standard_profile(
+    route: &Route,
+    submitter: &str,
+    state_dir: &Path,
+    request: &mut Value,
+    default_profile: &str,
+) -> Result<(), String> {
+    let root = storage_root(state_dir, "dispatches", true)?
+        .ok_or("configured dispatch storage is missing")?;
+    let parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&root)
+        .map_err(|error| io_error("open dispatch storage", error))?;
+    // Keep the key independent of changes to the serialized Route or its SSH proxy.
+    let relay = route
+        .relay
+        .as_ref()
+        .map(|relay| (&relay.host, &relay.socket));
+    let route_bytes = serde_json::to_vec(&(
+        &route.worker,
+        &route.account,
+        &route.ssh_alias,
+        &route.ssh_config,
+        relay,
+        submitter,
+    ))
+    .map_err(|error| error.to_string())?;
+    let route_digest = crate::digest(&route_bytes)?;
+    let id = request["id"].as_str().expect("validated request ID");
+    let path = root.join(format!("{id}-{route_digest}.json"));
+    if let Some(profile) = read_profile(&path)? {
+        request["profile"] = json!(profile);
+    } else {
+        request["profile"] = json!(default_profile);
+        check_request_size(request, WORKER_REQUEST_LIMIT)?;
+        if !publish_profile(&parent, &path, default_profile)? {
+            // A different submitter process may have retained another version's default.
+            let profile = read_profile(&path)?.ok_or("retained STANDARD profile disappeared")?;
+            request["profile"] = json!(profile);
+        }
+    }
+    check_request_size(request, WORKER_REQUEST_LIMIT)?;
+    parent
+        .sync_all()
+        .map_err(|error| io_error("sync retained STANDARD profile", error))
+}
+
+pub(super) fn execute_standard_on(
+    route: &Route,
+    submitter: &str,
+    state_dir: &Path,
+    mut request: Value,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
+    bind_standard_profile(route, submitter, state_dir, &mut request, STANDARD_PROFILE)?;
+    execute_on(route, submitter, &request, command)
 }
 
 pub(super) fn execute_on(
@@ -125,6 +262,14 @@ fn execution_view(
 ) -> Result<Value, String> {
     let id = request["id"].as_str().expect("validated request ID");
     let view = public_job(value, route, submitter, Some(id))?;
+    if request["mode"] == "standard" {
+        let profile = request["profile"]
+            .as_str()
+            .ok_or("missing dispatched STANDARD profile")?;
+        if view["policy_sha256"] != crate::digest(profile.as_bytes())? {
+            return Err("worker acknowledged a different STANDARD profile digest".into());
+        }
+    }
     if view["kind"] != "snapshot"
         || view["mode"] != request["mode"]
         || view["provider"] != request["provider"]
@@ -372,16 +517,8 @@ impl Drop for Staging {
 
 fn publish(parent: &File, old: &Path, new: &Path) -> io::Result<()> {
     let name = |path: &Path| {
-        CString::new(
-            path.file_name()
-                .expect("collection directory name")
-                .as_bytes(),
-        )
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "NUL in collection directory name",
-            )
+        CString::new(path.file_name().expect("file or directory name").as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL in file or directory name")
         })
     };
     let old = name(old)?;
@@ -399,7 +536,7 @@ fn publish(parent: &File, old: &Path, new: &Path) -> io::Result<()> {
         let _ = (fd, old, new);
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "exclusive directory rename unavailable",
+            "exclusive rename unavailable",
         ));
     };
     if result == 0 {
@@ -614,7 +751,7 @@ pub(super) fn collect_on(
 mod tests {
     use super::*;
     use crate::client::tests::Temp;
-    use std::os::unix::fs::symlink;
+    use std::{os::unix::fs::symlink, sync::Barrier, thread};
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -627,6 +764,91 @@ mod tests {
                 executable: true,
             }],
         }
+    }
+
+    fn fixture_route() -> Route {
+        Route {
+            worker: "worker".into(),
+            account: "account".into(),
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            relay: None,
+            nono: None,
+        }
+    }
+
+    #[test]
+    fn standard_retry_uses_exact_profile_retained_before_the_first_dispatch() {
+        let temp = Temp::new();
+        let route = fixture_route();
+        let argv = ["/bin/true".into()];
+        let request = exec_request(ID, "standard", None, &[], &argv).unwrap();
+        let retained = temp.0.join("dispatches");
+        let error = execute_standard_on(&route, "submitter", &temp.0, request, &mut |_| {
+            let path = fs::read_dir(&retained)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert_eq!(fs::read(&path).unwrap(), STANDARD_PROFILE.as_bytes());
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+            Command::new(temp.0.join("unavailable-transport"))
+        })
+        .unwrap_err();
+        assert!(error.contains("start SSH"), "{error}");
+
+        let mut retry = exec_request(ID, "standard", None, &[], &argv).unwrap();
+        let changed_default = " ".repeat(WORKER_REQUEST_LIMIT);
+        bind_standard_profile(&route, "submitter", &temp.0, &mut retry, &changed_default).unwrap();
+        assert_eq!(
+            retry["profile"].as_str().unwrap().as_bytes(),
+            STANDARD_PROFILE.as_bytes()
+        );
+
+        let updated = "{\n  \"meta\": {\"name\": \"updated\"}\n}\n";
+        let next_id = "123456789abcdef0123456789abcdef0";
+        let mut next = exec_request(next_id, "standard", None, &[], &argv).unwrap();
+        bind_standard_profile(&route, "submitter", &temp.0, &mut next, updated).unwrap();
+        assert_eq!(next["profile"], updated);
+        bind_standard_profile(&route, "another-submitter", &temp.0, &mut retry, updated).unwrap();
+        assert_eq!(retry["profile"], updated);
+
+        let relay = Route {
+            ssh_alias: String::new(),
+            relay: Some(super::super::RelayRoute {
+                socket: temp.0.join("relay.sock"),
+                host: "fixture".into(),
+            }),
+            ..route
+        };
+        bind_standard_profile(&relay, "submitter", &temp.0, &mut retry, updated).unwrap();
+        assert_eq!(retry["profile"], updated);
+        bind_standard_profile(&relay, "submitter", &temp.0, &mut retry, STANDARD_PROFILE).unwrap();
+        assert_eq!(retry["profile"], updated);
+    }
+
+    #[test]
+    fn concurrent_first_dispatches_use_one_retained_standard_profile() {
+        let temp = Temp::new();
+        let route = fixture_route();
+        let barrier = Barrier::new(2);
+        let bind = |profile| {
+            let argv = ["/bin/true".into()];
+            let mut request = exec_request(ID, "standard", None, &[], &argv).unwrap();
+            barrier.wait();
+            bind_standard_profile(&route, "submitter", &temp.0, &mut request, profile).unwrap();
+            request["profile"].as_str().unwrap().to_owned()
+        };
+        let updated = "{\"meta\":{\"name\":\"updated\"}}\n";
+        let (first, second) = thread::scope(|scope| {
+            let first = scope.spawn(|| bind(STANDARD_PROFILE));
+            let second = scope.spawn(|| bind(updated));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_eq!(first, second);
+        assert!([STANDARD_PROFILE, updated].contains(&first.as_str()));
+        assert_eq!(fs::read_dir(temp.0.join("dispatches")).unwrap().count(), 1);
     }
 
     #[test]
@@ -693,21 +915,21 @@ mod tests {
 
     #[test]
     fn authenticated_reply_checks_command_output_manifest_and_chunk_bindings() {
-        let route = Route {
-            worker: "worker".into(),
-            account: "account".into(),
-            ssh_alias: "worker".into(),
-            ssh_config: None,
-            relay: None,
-            nono: None,
-        };
-        let request =
-            json!({"id":ID,"mode":"standard","argv":["/bin/echo",""],"outputs":["nested/output"]});
+        let route = fixture_route();
+        let request = json!({
+            "id":ID,"mode":"standard","argv":["/bin/echo",""],"outputs":["nested/output"],
+            "profile": STANDARD_PROFILE,
+        });
         let mut reply = json!({
             "id":ID,"worker":"worker","account":"account","submitter":"submitter",
             "kind":"snapshot","state":"running","accepted_ms":0,"mode":"standard",
             "argv":request["argv"],"outputs":request["outputs"],"policy_sha256":"a".repeat(64)
         });
+        assert_eq!(
+            execution_view(&reply, &route, "submitter", &request).unwrap_err(),
+            "worker acknowledged a different STANDARD profile digest"
+        );
+        reply["policy_sha256"] = json!(crate::digest(STANDARD_PROFILE.as_bytes()).unwrap());
         assert!(execution_view(&reply, &route, "submitter", &request).is_ok());
         reply["argv"] = json!(["/bin/echo"]);
         assert!(execution_view(&reply, &route, "submitter", &request).is_err());

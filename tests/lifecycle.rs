@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const STANDARD_PROFILE: &str = include_str!("../scripts/standard-profile.json");
 const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const TOKEN: &str = "11111111111111111111111111111111";
@@ -116,14 +117,16 @@ test "$PWD" = "$1"
 test "$TMPDIR" = "$1"
 test -z "${SSH_USER_AUTH-}"
 test -z "${VOFF_TEST_CALLER_ENV-}"
-shift
+test "$2" = "${1%/workspaces/*}/control/${1##*/}/standard-profile.json"
+test -f "$2"
+shift 2
 printf 'managed launch\n' >> .managed-launches
 exec "$@"
 "#,
         0o700,
     );
-    let profile = "{\"network\":{\"block\":true}}\n";
-    fixture.write("lifecycle-profile.json", profile, 0o600);
+    // This fixture has no worker-installed STANDARD profile.
+    let profile = format!("{STANDARD_PROFILE}\n");
     fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
     fixture.write("claude-token", "synthetic marker\n", 0o640);
     let account = Command::new("/usr/bin/id").arg("-un").output().unwrap();
@@ -161,13 +164,14 @@ printf 'verified stderr\n' >&2
     assert_eq!(staged["result"]["state"], "staged", "{staged}");
     let argv = json!(["./task", "space and ; punctuation", ""]);
     let outputs = json!(["artifact.bin"]);
-    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,"mode":"standard","argv":argv,"outputs":outputs});
+    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,"mode":"standard","profile":profile,"argv":argv,"outputs":outputs});
     let denied = endpoint(&other, &execute, false).unwrap();
     assert_eq!(
         denied["error"],
         "job is unavailable to this submitter and worker"
     );
     let mut llm = execute.clone();
+    llm.as_object_mut().unwrap().remove("profile");
     llm["mode"] = json!("llm");
     llm["provider"] = json!("claude");
     let denied = endpoint(&config, &llm, false).unwrap();
@@ -182,6 +186,19 @@ printf 'verified stderr\n' >&2
         .as_str()
         .unwrap()
         .contains("unsupported snapshot execution mode"));
+    let mut rejected = execute.clone();
+    let mut invasive: Value = serde_json::from_str(&profile).unwrap();
+    invasive["filesystem"]["read"] = json!(["/opt/homebrew"]);
+    rejected["profile"] = json!(invasive.to_string());
+    let rejected = endpoint(&config, &rejected, false).unwrap();
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("/opt/homebrew"),
+        "{rejected}"
+    );
     let mut malicious = execute.clone();
     malicious["launcher"] = json!("/usr/bin/true");
     assert_eq!(endpoint(&config, &malicious, false).unwrap()["ok"], false);
@@ -208,10 +225,27 @@ printf 'verified stderr\n' >&2
     assert!(complete.get("provider").is_none());
     assert_eq!(
         complete["policy_sha256"],
-        format!("{:x}", Sha256::digest(profile))
+        format!("{:x}", Sha256::digest(profile.as_bytes()))
     );
     assert_eq!(rpc(&config, execute.clone()), complete);
     assert_eq!(endpoint(&config, &llm, false).unwrap()["code"], "conflict");
+    assert_eq!(
+        fs::read(
+            fixture
+                .0
+                .join("state/control")
+                .join(FIRST)
+                .join("standard-profile.json")
+        )
+        .unwrap(),
+        profile.as_bytes()
+    );
+    let mut changed_profile = execute.clone();
+    changed_profile["profile"] = json!(STANDARD_PROFILE);
+    assert_eq!(
+        endpoint(&config, &changed_profile, false).unwrap()["code"],
+        "conflict"
+    );
     let mut changed_outputs = execute.clone();
     changed_outputs["outputs"] = json!(["another.bin"]);
     assert_eq!(
@@ -278,7 +312,11 @@ fn stage_task(config: &Path, id: &str, script: &[u8]) {
 
 fn cancellation_worker(fixture: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
     let launcher = fixture.write("launch-lifecycle", "#!/bin/sh\nexit 99\n", 0o700);
-    fixture.write("launch-standard", "#!/bin/sh\nshift\nexec \"$@\"\n", 0o700);
+    fixture.write(
+        "launch-standard",
+        "#!/bin/sh\nshift 2\nexec \"$@\"\n",
+        0o700,
+    );
     fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
     fixture.write(
         "lifecycle-profile.json",
@@ -388,7 +426,7 @@ esac
         let execution = rpc(
             &owner,
             json!({"v":1,"op":"exec-snapshot","id":id,
-            "mode":"standard","argv":["/bin/sh","task",role],"outputs":["result.txt"]}),
+            "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task",role],"outputs":["result.txt"]}),
         );
         assert_eq!(execution["state"], "running", "{execution}");
     }
@@ -490,7 +528,7 @@ fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
     assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
     assert_eq!(cancelled["invocations"], 0, "{cancelled}");
     let execution = json!({"v":1,"op":"exec-snapshot","id":FIRST,
-        "mode":"standard","argv":["/bin/sh","task"],"outputs":[]});
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],"outputs":[]});
     assert_eq!(endpoint(&owner, &execution, false).unwrap()["ok"], false);
     assert_eq!(rpc(&owner, cancel), cancelled);
     let workspace = state.join("workspaces").join(FIRST);

@@ -15,10 +15,11 @@ mod execution;
 mod logs;
 mod outputs;
 mod snapshot;
+mod standard_profile;
 mod status;
 pub(crate) use status::local_status;
 
-const REQUEST_LIMIT: u64 = 8192;
+const REQUEST_LIMIT: u64 = crate::WORKER_REQUEST_LIMIT as u64;
 const ARTIFACT_LIMIT: u64 = 4096;
 const LEASE_ENV: &str = "VOFF_EXECUTION_LEASE";
 const STAGE_LOCK: &str = "stage.lock";
@@ -350,6 +351,7 @@ fn result(receipt: &Value) -> Value {
         "claimed",
         "launcher",
         "launcher_sha256",
+        standard_profile::PINNED,
         cancel::CONTROLLER_CAPABILITY,
         events::HISTORY,
     ] {
@@ -1079,6 +1081,130 @@ mod tests {
         wire.push(b'\n');
         wire.extend_from_slice(body);
         wire
+    }
+
+    #[test]
+    fn standard_dispatch_admits_pins_and_replays_only_the_exact_profile() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        let launcher = fixture.directory.join("launch-standard");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+[ "$PWD" = "$1" ]
+/bin/cat "$2" > received-profile
+shift 2
+printf 'standard launched\n' >> .launches
+exec "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+        let mut execute = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "standard",
+            "argv": ["/bin/sh", "-c", "printf '%s\n' \"$1\" > output", "test", "two words"],
+            "outputs": ["output"],
+        });
+        assert!(dispatch(&config, &execute)
+            .unwrap_err()
+            .contains("requires profile as a JSON string"));
+        let default = include_str!("../scripts/standard-profile.json");
+        let mut forbidden: Value = serde_json::from_str(default).unwrap();
+        forbidden["filesystem"]["read"] = json!(["/opt/homebrew"]);
+        execute["profile"] = json!(forbidden.to_string());
+        assert!(dispatch(&config, &execute)
+            .unwrap_err()
+            .contains("filesystem.read disallows \"/opt/homebrew\""));
+        let pinned = config.control(ID).join("standard-profile.json");
+        assert!(!pinned.exists());
+        assert!(!config.workspace(ID).join(".launches").exists());
+        assert_eq!(read_receipt(&config, ID).unwrap()["state"], "staged");
+
+        let exact = format!("{default}\n");
+        execute["profile"] = json!(exact);
+        let accepted = dispatch(&config, &execute).unwrap();
+        assert_eq!(accepted["state"], "running");
+        assert_eq!(
+            accepted["policy_sha256"],
+            crate::digest(exact.as_bytes()).unwrap()
+        );
+        assert!(accepted.get("profile").is_none());
+        assert!(accepted.get(standard_profile::PINNED).is_none());
+        assert_eq!(fs::read(&pinned).unwrap(), exact.as_bytes());
+        assert_eq!(fs::metadata(&pinned).unwrap().mode() & 0o777, 0o600);
+
+        let stored = read_receipt(&config, ID).unwrap();
+        fs::write(&pinned, default).unwrap();
+        assert_eq!(
+            execution::command(&config, ID, &stored).unwrap_err(),
+            "pinned standard profile failed its integrity check"
+        );
+        fs::write(&pinned, &exact).unwrap();
+
+        let lease = controlled_file(&config.control(ID).join("lease.lock"), false).unwrap();
+        lock(&lease, false).unwrap();
+        execute_accepted(&config, ID, lease).unwrap();
+        let completed = result(&read_receipt(&config, ID).unwrap());
+        assert_eq!(completed["exit_code"], 0);
+        assert_eq!(completed["invocations"], 1);
+        assert_eq!(
+            fs::read(config.workspace(ID).join("received-profile")).unwrap(),
+            exact.as_bytes()
+        );
+        assert_eq!(
+            fs::read(config.workspace(ID).join("output")).unwrap(),
+            b"two words\n"
+        );
+        assert_eq!(dispatch(&config, &execute).unwrap(), completed);
+        execute["profile"] = json!(default);
+        assert_eq!(
+            dispatch(&config, &execute).unwrap_err(),
+            "conflict: snapshot execution profile changed"
+        );
+        execute.as_object_mut().unwrap().remove("profile");
+        assert_eq!(
+            dispatch(&config, &execute).unwrap_err(),
+            "conflict: snapshot execution profile changed"
+        );
+        assert_eq!(
+            fs::read(config.workspace(ID).join(".launches")).unwrap(),
+            b"standard launched\n"
+        );
+    }
+
+    #[test]
+    fn legacy_standard_attempt_replays_historical_receipt_but_cannot_launch() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        let mut execute = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "standard",
+            "argv": ["/bin/true"], "outputs": [],
+        });
+        let default = include_str!("../scripts/standard-profile.json");
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["mode"] = json!("standard");
+        receipt["argv"] = execute["argv"].clone();
+        receipt["outputs"] = execute["outputs"].clone();
+        receipt["policy_sha256"] = json!(crate::digest(default.as_bytes()).unwrap());
+        receipt["state"] = json!("completed");
+        write_receipt(&config.control(ID), &receipt).unwrap();
+        assert_eq!(dispatch(&config, &execute).unwrap(), result(&receipt));
+        execute["profile"] = json!(default);
+        assert_eq!(
+            dispatch(&config, &execute).unwrap_err(),
+            "conflict: snapshot execution profile changed"
+        );
+        assert_eq!(read_receipt(&config, ID).unwrap(), receipt);
+        assert_eq!(
+            execution::command(&config, ID, &receipt).unwrap_err(),
+            "legacy standard dispatch has no pinned submitter profile"
+        );
     }
 
     #[test]

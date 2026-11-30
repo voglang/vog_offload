@@ -1,6 +1,6 @@
 use super::{
     accept_launch, effective_uid, err, field, owned_receipt, registry, result, snapshot,
-    stage_lock, Config,
+    stage_lock, standard_profile, Config,
 };
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const CONFIG_FILE_LIMIT: u64 = 1024 * 1024;
+const DISPATCH_LIMIT: usize = 8192;
 const CLAUDE_TOKEN: &str = "claude-token";
 const CLAUDE: &str = "claude";
 
@@ -34,10 +35,10 @@ impl Route {
         }
     }
 
-    fn files(self) -> (&'static str, &'static str, &'static str) {
+    fn label(self) -> &'static str {
         match self {
-            Self::Standard => ("launch-standard", "lifecycle-profile.json", "standard"),
-            Self::Claude => ("launch-claude", "claude-profile.json", CLAUDE),
+            Self::Standard => "standard",
+            Self::Claude => CLAUDE,
         }
     }
 }
@@ -100,32 +101,38 @@ pub(super) fn providers(config: &Config, submitter: &Submitter) -> Vec<&'static 
     }
 }
 
-struct Policy {
+struct Installation {
     launcher: PathBuf,
     launcher_sha256: String,
-    policy_sha256: String,
+    claude_profile_sha256: Option<String>,
 }
 
-impl Policy {
+impl Installation {
     fn load(config: &Config, route: Route) -> Result<Self, String> {
         let directory = managed_directory(config)?;
         let fixture = config.configured_submitter.is_some();
         let owner = if fixture { effective_uid() } else { 0 };
-        let (launcher_name, profile_name, label) = route.files();
+        let label = route.label();
         protected_directory(directory, owner, fixture)?;
         if route == Route::Claude {
             let token = directory.join(CLAUDE_TOKEN);
             credential(&token, owner, worker_group(config)?, fixture)?;
         }
-        let launcher = directory.join(launcher_name);
+        let launcher = directory.join(format!("launch-{label}"));
         let launcher_sha256 = checksum(protected_file(&launcher, owner, fixture, true, label)?)?;
-        let profile = directory.join(profile_name);
-        let policy_sha256 = checksum(protected_file(&profile, owner, fixture, false, label)?)?;
+        let claude_profile_sha256 = if route == Route::Claude {
+            let profile = directory.join("claude-profile.json");
+            Some(checksum(protected_file(
+                &profile, owner, fixture, false, label,
+            )?)?)
+        } else {
+            None
+        };
         protected_file(&directory.join("nono"), owner, fixture, true, label)?;
         Ok(Self {
             launcher,
             launcher_sha256,
-            policy_sha256,
+            claude_profile_sha256,
         })
     }
 
@@ -259,12 +266,21 @@ pub(super) fn launch(
     id: &str,
     request: &Value,
 ) -> Result<Value, String> {
-    let fields = ["v", "op", "id", "mode", "provider", "argv", "outputs"];
+    let fields = [
+        "v", "op", "id", "mode", "provider", "argv", "outputs", "profile",
+    ];
     if request
         .as_object()
         .is_none_or(|request| request.keys().any(|key| !fields.contains(&key.as_str())))
     {
         return Err("snapshot execution request contains an unsupported field".into());
+    }
+    let mut dispatch = request.clone();
+    dispatch.as_object_mut().unwrap().remove("profile");
+    if dispatch.to_string().len() >= DISPATCH_LIMIT {
+        return Err(format!(
+            "snapshot execution request excluding profile exceeds {DISPATCH_LIMIT} bytes"
+        ));
     }
     if owned_receipt(config, &submitter.name, id)?["kind"] != "snapshot" {
         return Err("dispatch requires an owned snapshot job".into());
@@ -283,6 +299,16 @@ pub(super) fn launch(
                 "conflict: snapshot execution mode, provider, arguments, or outputs changed".into(),
             );
         }
+        match (
+            receipt.get(standard_profile::PINNED),
+            request.get("profile"),
+        ) {
+            (None, None) => {}
+            (Some(pinned), Some(Value::String(profile)))
+                if pinned == true
+                    && receipt["policy_sha256"] == crate::digest(profile.as_bytes())? => {}
+            _ => return Err("conflict: snapshot execution profile changed".into()),
+        }
         return Ok(result(&receipt));
     }
     if receipt["state"] != "staged" {
@@ -293,18 +319,33 @@ pub(super) fn launch(
     }
     let route = Route::parse(request)?;
     let spec = Spec::parse(request)?;
+    let submitted_profile = match route {
+        Route::Standard => {
+            let profile = field(request, "profile")
+                .map_err(|_| "standard execution requires profile as a JSON string")?;
+            Some((profile, standard_profile::admit(profile)?))
+        }
+        Route::Claude if request.get("profile").is_some() => {
+            return Err("Claude execution uses the worker-managed profile".into());
+        }
+        Route::Claude => None,
+    };
     snapshot::verify_workspace(config, &submitter.name, id, None)?;
-    let policy = Policy::load(config, route)?;
-    policy.preflight(route)?;
+    let installation = Installation::load(config, route)?;
+    installation.preflight(route)?;
     receipt["mode"] = json!(mode);
-    if route == Route::Claude {
-        receipt["provider"] = json!(CLAUDE);
-    }
     receipt["argv"] = json!(spec.argv);
     receipt["outputs"] = json!(spec.outputs);
-    receipt["policy_sha256"] = json!(policy.policy_sha256);
-    receipt["launcher"] = json!(policy.launcher);
-    receipt["launcher_sha256"] = json!(policy.launcher_sha256);
+    if let Some((profile, digest)) = submitted_profile {
+        standard_profile::persist(&config.control(id), profile)?;
+        receipt[standard_profile::PINNED] = json!(true);
+        receipt["policy_sha256"] = json!(digest);
+    } else {
+        receipt["provider"] = json!(CLAUDE);
+        receipt["policy_sha256"] = json!(installation.claude_profile_sha256);
+    }
+    receipt["launcher"] = json!(installation.launcher);
+    receipt["launcher_sha256"] = json!(installation.launcher_sha256);
     accept_launch(&registry, id, receipt)
 }
 
@@ -313,18 +354,34 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
     let spec = Spec::parse(receipt)?;
     let submitter = field(receipt, "submitter")?;
     snapshot::verify_workspace(config, submitter, id, None)?;
-    let policy = Policy::load(config, route)?;
-    if receipt["policy_sha256"] != policy.policy_sha256
-        || receipt["launcher_sha256"] != policy.launcher_sha256
-        || receipt["launcher"] != json!(policy.launcher)
+    let profile = if route == Route::Standard {
+        if receipt[standard_profile::PINNED] != true {
+            return Err("legacy standard dispatch has no pinned submitter profile".into());
+        }
+        Some(standard_profile::verify(
+            &config.control(id),
+            field(receipt, "policy_sha256")?,
+        )?)
+    } else {
+        None
+    };
+    let installation = Installation::load(config, route)?;
+    if receipt["launcher_sha256"] != installation.launcher_sha256
+        || receipt["launcher"] != json!(installation.launcher)
+        || (route == Route::Claude
+            && receipt["policy_sha256"] != json!(installation.claude_profile_sha256))
     {
-        let (_, _, label) = route.files();
+        let label = route.label();
         return Err(format!(
             "configured {label} launcher or policy changed after dispatch"
         ));
     }
-    policy.preflight(route)?;
-    let mut command = Command::new(policy.launcher);
-    command.arg(config.workspace(id)).args(spec.argv);
+    installation.preflight(route)?;
+    let mut command = Command::new(installation.launcher);
+    command.arg(config.workspace(id));
+    if let Some(profile) = profile {
+        command.arg(profile);
+    }
+    command.args(spec.argv);
     Ok(command)
 }
