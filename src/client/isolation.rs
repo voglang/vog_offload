@@ -215,14 +215,8 @@ impl Receipt {
             ];
             let request = execution::exec_request(&job.id, "standard", None, &[OUTPUT], &argv)?;
             self.jobs[index].dispatch = Some(
-                execution::execute_standard_on(
-                    &self.route,
-                    &submitter,
-                    state_dir,
-                    request,
-                    command,
-                )
-                .map_err(|error| upgrade_hint(error, false))?,
+                execution::execute_on(&self.route, &submitter, state_dir, request, command)
+                    .map_err(|error| upgrade_hint(error, false))?,
             );
             save(path, self)?;
         }

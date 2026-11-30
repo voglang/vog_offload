@@ -248,17 +248,21 @@ tools without a voff release. The administrator owns changes to the shared
 installation. Check that jobs can read installed tools and that writes
 to the Homebrew prefix are denied in both modes.
 
-**Implementation status (0.1.26).** STANDARD dispatch sends the
-submitter's resolved JSON profile and retains the bytes locally for
-retries. The worker admits a closed set of settings, records the digest,
+**Implementation status (0.1.28).** For STANDARD and Claude jobs, the
+submitter sends its resolved JSON profile and retains the bytes locally
+for retries. The worker admits a closed set of settings, records the digest,
 and launches with the admitted per-job file in its private control
 directory. Nono reserves `PATH` in its profile environment, so the
 profile sets `VOFF_JOB_PATH` and the STANDARD job shell exports that
 value as `PATH` inside the sandbox. The CLI selects the bundled default.
 Explicit experiment-specific overrides remain future work.
 
-LLM dispatch still selects a worker-installed broker profile by provider.
-Provisioning continues to manage the broker and the fixed lifecycle smoke
+Claude admission checks the submitted profile against the worker's trusted
+broker configuration. Filesystem reads may be narrowed. Credential
+injection, the allowed upstream endpoint, protected paths and sandbox
+controls must match the worker's rules. The private profile file contains
+the credential reference. The worker supplies the credential at runtime.
+Provisioning manages the broker launcher and the fixed lifecycle smoke
 recipe, discovers the nono executable and accepts an explicit `--nono PATH`.
 
 The first route adapts Surplex’s Claude subscription proxy. Each accepted

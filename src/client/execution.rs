@@ -29,8 +29,23 @@ use std::{
 };
 
 const EXEC_ARGUMENTS_LIMIT: usize = 8192;
-const STANDARD_PROFILE: &str = include_str!("../../scripts/standard-profile.json");
+const STANDARD_PROFILE: DispatchProfile<'static> = DispatchProfile {
+    name: "STANDARD",
+    suffix: "",
+    contents: include_str!("../../scripts/standard-profile.json"),
+};
+const CLAUDE_PROFILE: DispatchProfile<'static> = DispatchProfile {
+    name: "Claude LLM",
+    suffix: "-llm-claude",
+    contents: include_str!("../../scripts/claude-profile.json"),
+};
 pub(super) const VIEW_LIMIT: usize = 16 * 1024;
+
+struct DispatchProfile<'a> {
+    name: &'static str,
+    suffix: &'static str,
+    contents: &'a str,
+}
 
 fn is_sha256(value: &str) -> bool {
     value.len() == 64
@@ -66,11 +81,7 @@ pub(crate) fn execute(
         route, state_dir, ..
     } = resolve_config(config, host)?;
     let submitter = authenticated_submitter(&route, &mut ssh_command)?;
-    let view = if mode == "standard" {
-        execute_standard_on(&route, &submitter, &state_dir, request, &mut ssh_command)?
-    } else {
-        execute_on(&route, &submitter, &request, &mut ssh_command)?
-    };
+    let view = execute_on(&route, &submitter, &state_dir, request, &mut ssh_command)?;
     println!("{view}");
     Ok(())
 }
@@ -117,10 +128,10 @@ fn check_request_size(request: &Value, limit: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn read_profile(path: &Path) -> Result<Option<String>, String> {
+fn read_profile(path: &Path, name: &str) -> Result<Option<String>, String> {
     let path_error = |error| {
         io_error(
-            &format!("read retained STANDARD profile {}", path.display()),
+            &format!("read retained {name} profile {}", path.display()),
             error,
         )
     };
@@ -135,25 +146,25 @@ fn read_profile(path: &Path) -> Result<Option<String>, String> {
     };
     let metadata = file.metadata().map_err(path_error)?;
     require_private(&metadata, false)
-        .map_err(|_| format!("unsafe retained STANDARD profile {}", path.display()))?;
+        .map_err(|_| format!("unsafe retained {name} profile {}", path.display()))?;
     let mut profile = String::new();
     file.take(WORKER_REQUEST_LIMIT as u64)
         .read_to_string(&mut profile)
         .map_err(path_error)?;
     if profile.is_empty() || profile.len() == WORKER_REQUEST_LIMIT {
         return Err(format!(
-            "invalid retained STANDARD profile length at {}",
+            "invalid retained {name} profile length at {}",
             path.display()
         ));
     }
     Ok(Some(profile))
 }
 
-fn publish_profile(parent: &File, path: &Path, contents: &str) -> Result<bool, String> {
+fn publish_profile(parent: &File, path: &Path, profile: &DispatchProfile) -> Result<bool, String> {
     let temp = path.with_file_name(format!(".write-{}", random_id()?));
     let path_error = |error| {
         io_error(
-            &format!("retain STANDARD profile {}", path.display()),
+            &format!("retain {} profile {}", profile.name, path.display()),
             error,
         )
     };
@@ -164,7 +175,7 @@ fn publish_profile(parent: &File, path: &Path, contents: &str) -> Result<bool, S
         .open(&temp)
         .map_err(path_error)?;
     let result = file
-        .write_all(contents.as_bytes())
+        .write_all(profile.contents.as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| publish(parent, &temp, path));
     match result {
@@ -180,12 +191,12 @@ fn publish_profile(parent: &File, path: &Path, contents: &str) -> Result<bool, S
     }
 }
 
-fn bind_standard_profile(
+fn bind_profile(
     route: &Route,
     submitter: &str,
     state_dir: &Path,
     request: &mut Value,
-    default_profile: &str,
+    default: &DispatchProfile,
 ) -> Result<(), String> {
     let root = storage_root(state_dir, "dispatches", true)?
         .ok_or("configured dispatch storage is missing")?;
@@ -210,48 +221,50 @@ fn bind_standard_profile(
     .map_err(|error| error.to_string())?;
     let route_digest = crate::digest(&route_bytes)?;
     let id = request["id"].as_str().expect("validated request ID");
-    let path = root.join(format!("{id}-{route_digest}.json"));
-    if let Some(profile) = read_profile(&path)? {
+    // STANDARD's empty suffix preserves the key used by earlier submitters.
+    let path = root.join(format!("{id}-{route_digest}{}.json", default.suffix));
+    if let Some(profile) = read_profile(&path, default.name)? {
         request["profile"] = json!(profile);
     } else {
-        request["profile"] = json!(default_profile);
+        request["profile"] = json!(default.contents);
         check_request_size(request, WORKER_REQUEST_LIMIT)?;
-        if !publish_profile(&parent, &path, default_profile)? {
+        if !publish_profile(&parent, &path, default)? {
             // A different submitter process may have retained another version's default.
-            let profile = read_profile(&path)?.ok_or("retained STANDARD profile disappeared")?;
+            let profile = read_profile(&path, default.name)?
+                .ok_or_else(|| format!("retained {} profile disappeared", default.name))?;
             request["profile"] = json!(profile);
         }
     }
     check_request_size(request, WORKER_REQUEST_LIMIT)?;
     parent
         .sync_all()
-        .map_err(|error| io_error("sync retained STANDARD profile", error))
+        .map_err(|error| io_error(&format!("sync retained {} profile", default.name), error))
 }
 
-pub(super) fn execute_standard_on(
+fn dispatch_profile(request: &Value) -> Result<DispatchProfile<'static>, String> {
+    match (request["mode"].as_str(), request["provider"].as_str()) {
+        (Some("standard"), None) => Ok(STANDARD_PROFILE),
+        (Some("llm"), Some("claude")) => Ok(CLAUDE_PROFILE),
+        _ => Err("invalid mode or provider in exec request".into()),
+    }
+}
+
+pub(super) fn execute_on(
     route: &Route,
     submitter: &str,
     state_dir: &Path,
     mut request: Value,
     command: &mut impl FnMut(&Route) -> Command,
 ) -> Result<Value, String> {
-    bind_standard_profile(route, submitter, state_dir, &mut request, STANDARD_PROFILE)?;
-    execute_on(route, submitter, &request, command)
-}
-
-pub(super) fn execute_on(
-    route: &Route,
-    submitter: &str,
-    request: &Value,
-    command: &mut impl FnMut(&Route) -> Command,
-) -> Result<Value, String> {
+    let profile = dispatch_profile(&request)?;
+    bind_profile(route, submitter, state_dir, &mut request, &profile)?;
     let id = request["id"].as_str().expect("validated request ID");
     let value = control(route, request.clone(), VIEW_LIMIT, command).map_err(|error| {
         format!(
             "{error}. Check voff status {id} on the selected worker before changing the request"
         )
     })?;
-    execution_view(&value, route, submitter, request)
+    execution_view(&value, route, submitter, &request, profile.name)
 }
 
 fn execution_view(
@@ -259,23 +272,23 @@ fn execution_view(
     route: &Route,
     submitter: &str,
     request: &Value,
+    profile_name: &str,
 ) -> Result<Value, String> {
     let id = request["id"].as_str().expect("validated request ID");
     let view = public_job(value, route, submitter, Some(id))?;
-    if request["mode"] == "standard" {
-        let profile = request["profile"]
-            .as_str()
-            .ok_or("missing dispatched STANDARD profile")?;
-        if view["policy_sha256"] != crate::digest(profile.as_bytes())? {
-            return Err("worker acknowledged a different STANDARD profile digest".into());
-        }
+    let profile = request["profile"]
+        .as_str()
+        .ok_or_else(|| format!("missing dispatched {profile_name} profile"))?;
+    if view["policy_sha256"] != crate::digest(profile.as_bytes())? {
+        return Err(format!(
+            "worker acknowledged a different {profile_name} profile digest"
+        ));
     }
     if view["kind"] != "snapshot"
         || view["mode"] != request["mode"]
         || view["provider"] != request["provider"]
         || value["argv"] != request["argv"]
         || view["outputs"] != request["outputs"]
-        || !view["policy_sha256"].as_str().is_some_and(is_sha256)
         || !matches!(
             view["state"].as_str(),
             Some("running" | "cancelling" | "cancelled" | "completed" | "uncertain" | "cleaned")
@@ -784,14 +797,20 @@ mod tests {
         let argv = ["/bin/true".into()];
         let request = exec_request(ID, "standard", None, &[], &argv).unwrap();
         let retained = temp.0.join("dispatches");
-        let error = execute_standard_on(&route, "submitter", &temp.0, request, &mut |_| {
+        let error = execute_on(&route, "submitter", &temp.0, request, &mut |_| {
             let path = fs::read_dir(&retained)
                 .unwrap()
                 .next()
                 .unwrap()
                 .unwrap()
                 .path();
-            assert_eq!(fs::read(&path).unwrap(), STANDARD_PROFILE.as_bytes());
+            let route_digest =
+                crate::digest(br#"["worker","account","fixture",null,null,"submitter"]"#).unwrap();
+            assert_eq!(path, retained.join(format!("{ID}-{route_digest}.json")));
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                STANDARD_PROFILE.contents.as_bytes()
+            );
             assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
             Command::new(temp.0.join("unavailable-transport"))
         })
@@ -799,20 +818,27 @@ mod tests {
         assert!(error.contains("start SSH"), "{error}");
 
         let mut retry = exec_request(ID, "standard", None, &[], &argv).unwrap();
-        let changed_default = " ".repeat(WORKER_REQUEST_LIMIT);
-        bind_standard_profile(&route, "submitter", &temp.0, &mut retry, &changed_default).unwrap();
+        let oversized = " ".repeat(WORKER_REQUEST_LIMIT);
+        let changed_default = DispatchProfile {
+            contents: &oversized,
+            ..STANDARD_PROFILE
+        };
+        bind_profile(&route, "submitter", &temp.0, &mut retry, &changed_default).unwrap();
         assert_eq!(
             retry["profile"].as_str().unwrap().as_bytes(),
-            STANDARD_PROFILE.as_bytes()
+            STANDARD_PROFILE.contents.as_bytes()
         );
 
-        let updated = "{\n  \"meta\": {\"name\": \"updated\"}\n}\n";
+        let updated = DispatchProfile {
+            contents: "{\n  \"meta\": {\"name\": \"updated\"}\n}\n",
+            ..STANDARD_PROFILE
+        };
         let next_id = "123456789abcdef0123456789abcdef0";
         let mut next = exec_request(next_id, "standard", None, &[], &argv).unwrap();
-        bind_standard_profile(&route, "submitter", &temp.0, &mut next, updated).unwrap();
-        assert_eq!(next["profile"], updated);
-        bind_standard_profile(&route, "another-submitter", &temp.0, &mut retry, updated).unwrap();
-        assert_eq!(retry["profile"], updated);
+        bind_profile(&route, "submitter", &temp.0, &mut next, &updated).unwrap();
+        assert_eq!(next["profile"], updated.contents);
+        bind_profile(&route, "another-submitter", &temp.0, &mut retry, &updated).unwrap();
+        assert_eq!(retry["profile"], updated.contents);
 
         let relay = Route {
             ssh_alias: String::new(),
@@ -822,10 +848,54 @@ mod tests {
             }),
             ..route
         };
-        bind_standard_profile(&relay, "submitter", &temp.0, &mut retry, updated).unwrap();
-        assert_eq!(retry["profile"], updated);
-        bind_standard_profile(&relay, "submitter", &temp.0, &mut retry, STANDARD_PROFILE).unwrap();
-        assert_eq!(retry["profile"], updated);
+        bind_profile(&relay, "submitter", &temp.0, &mut retry, &updated).unwrap();
+        assert_eq!(retry["profile"], updated.contents);
+        bind_profile(&relay, "submitter", &temp.0, &mut retry, &STANDARD_PROFILE).unwrap();
+        assert_eq!(retry["profile"], updated.contents);
+    }
+
+    #[test]
+    fn claude_retry_keeps_its_exact_profile_across_default_changes_and_standard_attempts() {
+        let temp = Temp::new();
+        let route = fixture_route();
+        let argv = ["/bin/true".into()];
+        let mut standard = exec_request(ID, "standard", None, &[], &argv).unwrap();
+        bind_profile(
+            &route,
+            "submitter",
+            &temp.0,
+            &mut standard,
+            &STANDARD_PROFILE,
+        )
+        .unwrap();
+        let submit_claude = |id| exec_request(id, "llm", Some("claude"), &[], &argv).unwrap();
+        let previous = DispatchProfile {
+            contents: include_str!("../../tests/fixtures/claude-profile-0.1.25.json"),
+            ..CLAUDE_PROFILE
+        };
+        assert_ne!(previous.contents, CLAUDE_PROFILE.contents);
+        let mut first = submit_claude(ID);
+        bind_profile(&route, "submitter", &temp.0, &mut first, &previous).unwrap();
+        assert_eq!(first["profile"], previous.contents);
+
+        let mut retry = submit_claude(ID);
+        bind_profile(&route, "submitter", &temp.0, &mut retry, &CLAUDE_PROFILE).unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(retry["profile"], previous.contents);
+        let mut standard_retry = exec_request(ID, "standard", None, &[], &argv).unwrap();
+        bind_profile(
+            &route,
+            "submitter",
+            &temp.0,
+            &mut standard_retry,
+            &STANDARD_PROFILE,
+        )
+        .unwrap();
+        assert_eq!(standard_retry, standard);
+
+        let mut next = submit_claude("123456789abcdef0123456789abcdef0");
+        bind_profile(&route, "submitter", &temp.0, &mut next, &CLAUDE_PROFILE).unwrap();
+        assert_eq!(next["profile"], CLAUDE_PROFILE.contents);
     }
 
     #[test]
@@ -833,21 +903,25 @@ mod tests {
         let temp = Temp::new();
         let route = fixture_route();
         let barrier = Barrier::new(2);
-        let bind = |profile| {
+        let bind = |contents| {
             let argv = ["/bin/true".into()];
             let mut request = exec_request(ID, "standard", None, &[], &argv).unwrap();
             barrier.wait();
-            bind_standard_profile(&route, "submitter", &temp.0, &mut request, profile).unwrap();
+            let profile = DispatchProfile {
+                contents,
+                ..STANDARD_PROFILE
+            };
+            bind_profile(&route, "submitter", &temp.0, &mut request, &profile).unwrap();
             request["profile"].as_str().unwrap().to_owned()
         };
         let updated = "{\"meta\":{\"name\":\"updated\"}}\n";
         let (first, second) = thread::scope(|scope| {
-            let first = scope.spawn(|| bind(STANDARD_PROFILE));
+            let first = scope.spawn(|| bind(STANDARD_PROFILE.contents));
             let second = scope.spawn(|| bind(updated));
             (first.join().unwrap(), second.join().unwrap())
         });
         assert_eq!(first, second);
-        assert!([STANDARD_PROFILE, updated].contains(&first.as_str()));
+        assert!([STANDARD_PROFILE.contents, updated].contains(&first.as_str()));
         assert_eq!(fs::read_dir(temp.0.join("dispatches")).unwrap().count(), 1);
     }
 
@@ -918,7 +992,7 @@ mod tests {
         let route = fixture_route();
         let request = json!({
             "id":ID,"mode":"standard","argv":["/bin/echo",""],"outputs":["nested/output"],
-            "profile": STANDARD_PROFILE,
+            "profile": STANDARD_PROFILE.contents,
         });
         let mut reply = json!({
             "id":ID,"worker":"worker","account":"account","submitter":"submitter",
@@ -926,13 +1000,19 @@ mod tests {
             "argv":request["argv"],"outputs":request["outputs"],"policy_sha256":"a".repeat(64)
         });
         assert_eq!(
-            execution_view(&reply, &route, "submitter", &request).unwrap_err(),
+            execution_view(&reply, &route, "submitter", &request, STANDARD_PROFILE.name)
+                .unwrap_err(),
             "worker acknowledged a different STANDARD profile digest"
         );
-        reply["policy_sha256"] = json!(crate::digest(STANDARD_PROFILE.as_bytes()).unwrap());
-        assert!(execution_view(&reply, &route, "submitter", &request).is_ok());
+        reply["policy_sha256"] =
+            json!(crate::digest(STANDARD_PROFILE.contents.as_bytes()).unwrap());
+        assert!(
+            execution_view(&reply, &route, "submitter", &request, STANDARD_PROFILE.name).is_ok()
+        );
         reply["argv"] = json!(["/bin/echo"]);
-        assert!(execution_view(&reply, &route, "submitter", &request).is_err());
+        assert!(
+            execution_view(&reply, &route, "submitter", &request, STANDARD_PROFILE.name).is_err()
+        );
 
         let manifest = manifest(b"binary");
         let hash = crate::digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -969,22 +1049,34 @@ mod tests {
         let argv = ["/bin/true".into()];
         let standard = exec_request(ID, "standard", None, &[], &argv).unwrap();
         assert!(standard.get("provider").is_none());
-        let request = exec_request(ID, "llm", Some("claude"), &[], &argv).unwrap();
+        let mut request = exec_request(ID, "llm", Some("claude"), &[], &argv).unwrap();
         assert_eq!(request["provider"], "claude");
+        request["profile"] = json!(CLAUDE_PROFILE.contents);
+        let expected = crate::digest(CLAUDE_PROFILE.contents.as_bytes()).unwrap();
         let mut reply = json!({
             "id":ID,"worker":"worker","account":"account","submitter":"submitter",
             "kind":"snapshot","state":"running","accepted_ms":0,"mode":"llm",
-            "argv":request["argv"],"outputs":request["outputs"],"policy_sha256":"a".repeat(64)
+            "argv":request["argv"],"outputs":request["outputs"],"policy_sha256":expected
         });
-        assert!(execution_view(&reply, &route, "submitter", &request).is_err());
+        let view = |reply: &Value| {
+            execution_view(reply, &route, "submitter", &request, CLAUDE_PROFILE.name)
+        };
+        assert!(view(&reply).is_err());
         reply["provider"] = json!("codex");
-        assert!(execution_view(&reply, &route, "submitter", &request).is_err());
+        assert!(view(&reply).is_err());
         reply["provider"] = json!("claude");
-        let view = execution_view(&reply, &route, "submitter", &request).unwrap();
-        assert_eq!(view["provider"], "claude");
+        assert_eq!(view(&reply).unwrap()["provider"], "claude");
+        let reformatted = CLAUDE_PROFILE.contents.trim_end();
+        assert_ne!(reformatted, CLAUDE_PROFILE.contents);
+        reply["policy_sha256"] = json!(crate::digest(reformatted.as_bytes()).unwrap());
+        assert_eq!(
+            view(&reply).unwrap_err(),
+            "worker acknowledged a different Claude LLM profile digest"
+        );
+        reply["policy_sha256"] = json!(expected);
         for state in ["cancelling", "cancelled"] {
             reply["state"] = json!(state);
-            assert!(execution_view(&reply, &route, "submitter", &request).is_ok());
+            assert!(view(&reply).is_ok());
         }
     }
 

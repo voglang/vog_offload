@@ -19,6 +19,7 @@ import uuid
 
 FGX = "FGXV7L97N5-kai"
 FIXTURE = Path(__file__).resolve().with_name("claude-resume-fixture")
+PROFILE = FIXTURE.with_name("claude-profile.json")
 EVIDENCE = "probe-output/evidence.json"
 TRANSCRIPT = "probe-output/session.jsonl"
 OUTPUTS = [EVIDENCE, TRANSCRIPT]
@@ -110,22 +111,26 @@ def job_receipt(record_dir, operation, job_id, *arguments, timeout=COMMAND_TIMEO
     return value
 
 
-def llm_receipt(value):
+def llm_receipt(value, policy_sha256):
     require(
         value.get("kind") == "snapshot" and value.get("mode") == "llm"
         and value.get("provider") == "claude" and value.get("outputs") == OUTPUTS,
         "Worker receipt does not match the Claude dispatch",
     )
+    require(
+        value.get("policy_sha256") == policy_sha256,
+        "Worker receipt does not match the bundled Claude profile digest",
+    )
 
 
-def wait_completed(record_dir, job_id):
+def wait_completed(record_dir, job_id, policy_sha256):
     deadline = time.monotonic() + POLL_TIMEOUT
     while (remaining := deadline - time.monotonic()) > 0:
         status = job_receipt(
             record_dir, "status", job_id, job_id, "--host", FGX,
             timeout=min(COMMAND_TIMEOUT, remaining),
         )
-        llm_receipt(status)
+        llm_receipt(status, policy_sha256)
         state = status.get("state")
         if state == "completed":
             return status
@@ -159,7 +164,10 @@ def validate_collection(value, destination):
     return contents, digest
 
 
-def phase(run_dir, name, job_id, model, session_id, prompt, canary, requested_by, prior=None):
+def phase(
+    run_dir, name, job_id, model, session_id, prompt, canary, requested_by, *,
+    policy_sha256, prior=None,
+):
     record_dir = run_dir / name
     source = record_dir / "source"
     source.mkdir(parents=True)
@@ -185,8 +193,8 @@ def phase(run_dir, name, job_id, model, session_id, prompt, canary, requested_by
         record_dir, "exec", job_id, job_id, *host, "--mode", "llm", "--provider", "claude",
         "--output", EVIDENCE, "--output", TRANSCRIPT, "--", "/usr/bin/perl", FIXTURE.name, name,
     )
-    llm_receipt(dispatched)
-    status = wait_completed(record_dir, job_id)
+    llm_receipt(dispatched, policy_sha256)
+    status = wait_completed(record_dir, job_id, policy_sha256)
     exit_code = status.get("exit_code")
     signal = status.get("signal")
     if type(exit_code) is not int or exit_code != 0 or signal is not None:
@@ -245,11 +253,14 @@ def main():
     try:
         require(shutil.which("voff"), "Install voff on PATH before running the probe")
         require(FIXTURE.is_file(), f"Missing fixture at {FIXTURE}")
+        policy_sha256 = hashlib.sha256(PROFILE.read_bytes()).hexdigest()
         run_dir = private_run_dir()
         session_id = str(uuid.uuid4())
         jobs = {name: uuid.uuid4().hex for name in ("seed", "resume")}
         require(jobs["seed"] != jobs["resume"], "Could not generate two distinct job IDs")
-        plan = dict(worker=FGX, jobs=jobs, session_id=session_id, outcome="running")
+        plan = dict(
+            worker=FGX, jobs=jobs, session_id=session_id, policy_sha256=policy_sha256, outcome="running"
+        )
         save_json(run_dir / "run.json", plan)
         print(f"Private evidence at {run_dir}", flush=True)
 
@@ -258,13 +269,15 @@ def main():
         current_job = jobs["seed"]
         print(f"Seed job {current_job}", flush=True)
         model, seed = phase(
-            run_dir, "seed", current_job, "fable", session_id, seed_prompt, canary, args.requested_by
+            run_dir, "seed", current_job, "fable", session_id, seed_prompt, canary, args.requested_by,
+            policy_sha256=policy_sha256,
         )
 
         current_job = jobs["resume"]
         print(f"Resume job {current_job}", flush=True)
         phase(
-            run_dir, "resume", current_job, model, session_id, RESUME_PROMPT, canary, args.requested_by, seed,
+            run_dir, "resume", current_job, model, session_id, RESUME_PROMPT, canary, args.requested_by,
+            policy_sha256=policy_sha256, prior=seed,
         )
         save_json(run_dir / "run.json", dict(plan, outcome="passed", model=model))
     except (ProbeError, OSError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:

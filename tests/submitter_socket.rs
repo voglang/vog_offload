@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
@@ -318,6 +319,104 @@ fn synthetic_worker(config: &Path, stream: &mut UnixStream, request: &Value) -> 
 fn parse_output(output: Output) -> Value {
     assert!(output.status.success(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+}
+
+#[test]
+fn claude_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
+    const PROFILE: &str = include_str!("../scripts/claude-profile.json");
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("relay.sock");
+    let Some(listener) = bind_or_skip(&socket) else {
+        return;
+    };
+    fs::set_permissions(&socket, Permissions::from_mode(0o600)).unwrap();
+    let policy_sha256 = format!("{:x}", Sha256::digest(PROFILE.as_bytes()));
+    let retained = fixture
+        .0
+        .join("client-state/voff")
+        .join(HOST)
+        .join("dispatches");
+    let relay = thread::spawn({
+        let policy_sha256 = policy_sha256.clone();
+        move || {
+            let mut accepted = None;
+            for attempt in 0..2 {
+                for op in ["relay-info", "check", "exec-snapshot"] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let envelope = read_frame(&mut stream);
+                    let request = &envelope["request"];
+                    assert_eq!(envelope["host"], HOST);
+                    assert_eq!(request["op"], op);
+                    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+                    let mut result = json!({"worker":WORKER,"account":"fixture-account"});
+                    if op == "relay-info" {
+                        result["host"] = json!(HOST);
+                    } else {
+                        result["submitter"] = json!(SUBMITTER);
+                    }
+                    if op == "exec-snapshot" {
+                        let files = fs::read_dir(&retained)
+                            .unwrap()
+                            .map(|entry| entry.unwrap().path())
+                            .collect::<Vec<_>>();
+                        assert_eq!(files.len(), 1);
+                        assert_eq!(fs::read(&files[0]).unwrap(), PROFILE.as_bytes());
+                        assert_eq!(
+                            fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
+                            0o600
+                        );
+                        assert_eq!(request["profile"], PROFILE);
+                        assert_eq!(request["id"], JOB);
+                        assert_eq!(request["mode"], "llm");
+                        assert_eq!(request["provider"], "claude");
+                        if attempt == 0 {
+                            accepted = Some(request.clone());
+                            continue;
+                        }
+                        assert_eq!(accepted.as_ref().unwrap(), request);
+                        result["id"] = json!(JOB);
+                        result["kind"] = json!("snapshot");
+                        result["state"] = json!("completed");
+                        result["accepted_ms"] = json!(1);
+                        result["policy_sha256"] = json!(policy_sha256);
+                        result["invocations"] = json!(1);
+                        for field in ["mode", "provider", "argv", "outputs"] {
+                            result[field] = request[field].clone();
+                        }
+                    }
+                    write_frame(
+                        &mut stream,
+                        &json!({"reply":{"v":1,"ok":true,"result":result}}),
+                    );
+                }
+            }
+        }
+    });
+
+    let dispatch = || {
+        client(&fixture, &socket, "exec")
+            .args([
+                JOB,
+                "--host",
+                HOST,
+                "--mode",
+                "llm",
+                "--provider",
+                "claude",
+                "--",
+                "/bin/true",
+            ])
+            .output()
+            .unwrap()
+    };
+    reject(dispatch(), "exec-snapshot reply unresolved");
+    let receipt = parse_output(dispatch());
+    assert_eq!(receipt["policy_sha256"], policy_sha256);
+    assert_eq!(receipt["invocations"], 1);
+    relay.join().unwrap();
 }
 
 #[test]

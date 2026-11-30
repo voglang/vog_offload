@@ -9,7 +9,6 @@ fail() {
 
 managed_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin
 nono=$install_dir/nono
-profile=$install_dir/claude-profile.json
 token=$install_dir/claude-token
 
 cd -- "$home"
@@ -19,22 +18,38 @@ hash -r
     [ "$(/usr/bin/stat -f %Lp "$supervisor")" = 700 ] ||
     fail 'unsafe supervisor state directory'
 
-if [ "$#" -eq 1 ] && [ "$1" = --check ]; then
+check_profile_path() {
+    local id=$1 profile=$2 control=$state/control/$1
+    [[ "$id" =~ ^[a-f0-9]{32}$ && "$profile" = "$control/claude-profile.json" ]] &&
+        [ "$(cd -- "$control" && pwd -P)" = "$control" ] &&
+        [ -f "$profile" ] && [ ! -L "$profile" ] ||
+        fail 'expected the managed Claude profile for this job'
+}
+
+if [ "${1-}" = --check ]; then
+    [ "$#" -le 2 ] || fail 'expected at most one job profile with --check'
     claude=$(type -P claude) || fail 'install the Claude CLI in a standard Homebrew location'
     [ -f "$claude" ] && [ -x "$claude" ] || fail 'the managed Claude CLI is not executable'
-    /usr/bin/env -i HOME="$home" PATH="$managed_path" LC_ALL=C \
-        "$nono" profile validate "$profile" >/dev/null 2>&1 ||
-        fail 'the installed nono cannot validate the Claude broker profile'
+    if [ "$#" -eq 2 ]; then
+        profile=$2
+        control=${profile%/*}
+        check_profile_path "${control##*/}" "$profile"
+        /usr/bin/env -i HOME="$home" PATH="$managed_path" LC_ALL=C \
+            "$nono" profile validate "$profile" >/dev/null 2>&1 ||
+            fail 'the installed nono cannot validate the submitted Claude profile'
+    fi
+    printf '%s\n' 'voff-claude-profile-v1'
     exit 0
 fi
 
-[ "$#" -ge 2 ] || fail 'expected a job workspace and command'
-workspace=$1
-shift
+[ "$#" -ge 3 ] || fail 'expected a job workspace, profile and command'
+workspace=$1 profile=$2
+shift 2
 id=${workspace##*/}
 [[ "$id" =~ ^[a-f0-9]{32}$ && "$workspace" = "$state/workspaces/$id" ]] &&
     [ "$(cd -- "$workspace" && pwd -P)" = "$workspace" ] ||
     fail 'expected a physical workspace under the managed state directory'
+check_profile_path "$id" "$profile"
 
 # Check the broker handoff before entering the workspace or executing the job.
 # Only the substitute token and validated route cross into the job environment.

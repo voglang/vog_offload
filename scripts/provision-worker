@@ -1,5 +1,5 @@
 #!/bin/bash
-# Embedded by the CLI. The first six arguments are supplied by the CLI.
+# Embedded by the CLI. The first five arguments are supplied by the CLI.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 077
@@ -9,14 +9,13 @@ fail() {
     exit 1
 }
 
-[ "$#" -ge 6 ] || fail 'missing embedded installer inputs'
+[ "$#" -ge 5 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
 profile=$3
 claude_launcher=$4
-claude_profile=$5
-claude_token_reader=$6
-shift 6
+claude_token_reader=$5
+shift 5
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
@@ -109,13 +108,16 @@ identity=$install_dir/account-identity
 installed_binary=$install_dir/voff
 installed_recipe=$install_dir/lifecycle-nono
 installed_standard_launcher=$install_dir/launch-standard
+installed_claude_launcher=$install_dir/launch-claude
 installed_claude_profile=$install_dir/claude-profile.json
 installed_claude_token=$install_dir/claude-token
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
 recipe_0_1_4_hash=36f04dc60363cd1d444143603daaa70faff65e6e7de894aa7d5cc5b3c34bcad3
-# Shipped managed Claude policy through 0.1.25, including its final newline.
+# Shipped Claude launcher (with the original managed paths) and policies.
+claude_launcher_0_1_27_hash=d46a9abb7fd1ad8d567803d7511c0e0f504dcb1874df5e433501d72adf46fbe7
 claude_profile_0_1_25_hash=61297f2513ff560b621178945b492e7d28d5926f125a00179495dbb6ebc43339
+claude_profile_0_1_27_hash=77bcb2668d45f724804194169b0318939e2877769fee2c2a2aa762d200351234
 enrollment_dir=$install_dir/enrollment
 enrollment_label=org.voglang.voff.enrollment
 enrollment_plist=$library/LaunchDaemons/$enrollment_label.plist
@@ -193,7 +195,7 @@ check_inputs() {
     [ -x "$nono" ] || fail "nono is not executable at $nono"
     [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
     [ -n "$profile" ] || fail 'missing embedded lifecycle policy'
-    [ -n "$claude_launcher" ] && [ -n "$claude_profile" ] && [ -n "$claude_token_reader" ] ||
+    [ -n "$claude_launcher" ] && [ -n "$claude_token_reader" ] ||
         fail 'missing embedded Claude broker inputs'
     if [ -n "$claude_token_source" ]; then
         claude_source_metadata=$(claude_source inspect) || fail 'cannot inspect Claude token source'
@@ -202,7 +204,7 @@ check_inputs() {
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
     recipe_hash=$(printf '%s' "$recipe" | digest) || fail 'cannot hash bundled lifecycle recipe'
-    claude_profile_hash=$(printf '%s' "$claude_profile" | digest) || fail 'cannot hash bundled Claude policy'
+    claude_launcher_hash=$(render_claude_launcher | digest) || fail 'cannot hash bundled Claude launcher'
     standard_launcher_hash=$(render_standard_launcher | digest) ||
         fail 'cannot hash bundled standard launcher'
     standard_launcher_0_1_23_hash=$(render_previous_standard_launcher /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin | digest) ||
@@ -834,7 +836,8 @@ controller_status() {
                 "$installed_binary" __check-homebrew-read-group >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-cancel >/dev/null 2>&1 &&
                 "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
-                "$installed_binary" __check-claude-broker >/dev/null 2>&1; then
+                "$installed_binary" __check-claude-broker >/dev/null 2>&1 &&
+                "$installed_binary" __check-claude-profile >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -899,26 +902,39 @@ check_standard_launcher_plan() {
         fail 'the installed standard launcher changed after preview. Review a new plan'
 }
 
-claude_profile_status() {
-    installed_claude_profile_hash=
-    if ! exists "$installed_claude_profile"; then
-        claude_profile_action=install
+claude_launcher_status() {
+    installed_claude_launcher_hash=
+    if ! exists "$installed_claude_launcher"; then
+        claude_launcher_action=install
         return
     fi
-    file_permissions "$installed_claude_profile" 644
-    installed_claude_profile_hash=$(digest <"$installed_claude_profile") ||
-        fail "cannot read $installed_claude_profile"
-    case "$installed_claude_profile_hash" in
-        "$claude_profile_hash") claude_profile_action=retain ;;
-        "$claude_profile_0_1_25_hash") claude_profile_action=upgrade ;;
-        *) fail "existing file differs from the requested installation at $installed_claude_profile" ;;
+    file_permissions "$installed_claude_launcher" 755
+    installed_claude_launcher_hash=$(digest <"$installed_claude_launcher") ||
+        fail "cannot read $installed_claude_launcher"
+    case "$installed_claude_launcher_hash" in
+        "$claude_launcher_hash") claude_launcher_action=retain ;;
+        "$claude_launcher_0_1_27_hash") claude_launcher_action=upgrade ;;
+        *) fail "existing file differs from the requested installation at $installed_claude_launcher" ;;
     esac
 }
 
-check_claude_profile_plan() {
-    [ "$claude_profile_action" = "$planned_claude_profile_action" ] &&
-    [ "$installed_claude_profile_hash" = "$planned_claude_profile_hash" ] ||
-        fail 'the installed Claude policy changed after preview. Review a new plan'
+check_claude_launcher_plan() {
+    [ "$claude_launcher_action" = "$planned_claude_launcher_action" ] &&
+    [ "$installed_claude_launcher_hash" = "$planned_claude_launcher_hash" ] ||
+        fail 'the installed Claude launcher changed after preview. Review a new plan'
+}
+
+historical_claude_profile_status() {
+    historical_claude_profile_hash=
+    if exists "$installed_claude_profile"; then
+        file_permissions "$installed_claude_profile" 644
+        historical_claude_profile_hash=$(digest <"$installed_claude_profile") ||
+            fail "cannot read $installed_claude_profile"
+        case "$historical_claude_profile_hash" in
+            "$claude_profile_0_1_25_hash"|"$claude_profile_0_1_27_hash") ;;
+            *) fail "existing file differs from the historical installation at $installed_claude_profile" ;;
+        esac
+    fi
 }
 
 preflight() {
@@ -950,8 +966,8 @@ preflight() {
     file_status "$worker_config" 644 "$(render_config "$worker" | digest)"
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
     standard_launcher_status
-    file_status "$install_dir/launch-claude" 755 "$(render_claude_launcher | digest)"
-    claude_profile_status
+    claude_launcher_status
+    historical_claude_profile_status
     claude_token_status
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
@@ -1045,9 +1061,9 @@ print_plan_summary() {
             install) install+=('standard launcher') ;;
             upgrade) replace+=('standard launcher') ;;
         esac
-        case "$claude_profile_action" in
-            install) install+=('Claude policy') ;;
-            upgrade) replace+=('Claude policy') ;;
+        case "$claude_launcher_action" in
+            install) install+=('Claude launcher') ;;
+            upgrade) replace+=('Claude launcher') ;;
         esac
         print_plan_action "${install[@]}"
         print_plan_action "${replace[@]}"
@@ -1116,8 +1132,9 @@ planned_recipe_action=$recipe_action
 planned_recipe_hash=$installed_recipe_hash
 planned_standard_launcher_action=$standard_launcher_action
 planned_standard_launcher_hash=$installed_standard_launcher_hash
-planned_claude_profile_action=$claude_profile_action
-planned_claude_profile_hash=$installed_claude_profile_hash
+planned_claude_launcher_action=$claude_launcher_action
+planned_claude_launcher_hash=$installed_claude_launcher_hash
+planned_historical_claude_profile_hash=$historical_claude_profile_hash
 planned_claude_token_metadata=$claude_token_metadata
 claude_setup=no
 if [ "$claude" = yes ] && [ -z "$planned_claude_token_metadata" ]; then
@@ -1141,7 +1158,7 @@ Account and paths
   Worker data at $data_dir
   Admin-owned home $home and account-private state $state
   Worker controller at $installed_binary
-  Claude broker launcher and policy at $install_dir
+  Claude broker launcher at $installed_claude_launcher
   Account-private Claude broker state at $claude_supervisor
 PLAN
 if [ -n "$planned_claude_token_metadata$claude_token_source" ] || [ "$claude_setup" = yes ]; then
@@ -1170,8 +1187,8 @@ fi
 if [ "$standard_launcher_action" = upgrade ]; then
     printf '  Standard launcher at %s\n' "$installed_standard_launcher"
 fi
-if [ "$claude_profile_action" = upgrade ]; then
-    printf '  Claude policy at %s\n' "$installed_claude_profile"
+if [ -n "$historical_claude_profile_hash" ]; then
+    printf '  Historical Claude policy at %s\n' "$installed_claude_profile"
 fi
 cat <<PLAN
 
@@ -1180,7 +1197,8 @@ Job permissions
   Existing and new authorized submitters can run standard commands inside nono
   Standard jobs have a private workspace and blocked network access
   The submitted standard profile supplies the job PATH
-  The default standard profile and Claude policy grant read-only Homebrew access
+  Both modes use the submitted per-job profile
+  The default profiles grant read-only Homebrew access
   LLM mode requires a separate grant from this worker administrator and a configured broker
 
 SSH and enrollment
@@ -1212,9 +1230,9 @@ if [ "$standard_launcher_action" = upgrade ]; then
     printf '  Installed standard launcher SHA-256 %s\n' "$installed_standard_launcher_hash"
     printf '  Bundled standard launcher SHA-256 %s\n' "$standard_launcher_hash"
 fi
-if [ "$claude_profile_action" = upgrade ]; then
-    printf '  Installed Claude policy SHA-256 %s\n' "$installed_claude_profile_hash"
-    printf '  Bundled Claude policy SHA-256 %s\n' "$claude_profile_hash"
+if [ "$claude_launcher_action" = upgrade ]; then
+    printf '  Installed Claude launcher SHA-256 %s\n' "$installed_claude_launcher_hash"
+    printf '  Bundled Claude launcher SHA-256 %s\n' "$claude_launcher_hash"
 fi
 print_plan_summary
 
@@ -1262,7 +1280,9 @@ check_previous_installation
 preflight
 check_recipe_plan
 check_standard_launcher_plan
-check_claude_profile_plan
+check_claude_launcher_plan
+[ "$historical_claude_profile_hash" = "$planned_historical_claude_profile_hash" ] ||
+    fail 'the historical Claude policy changed after preview. Review a new plan'
 [ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
     fail 'the installed Claude token changed after preview. Review a new plan'
 [ "$install_metadata" = "$planned_install_metadata" ] &&
@@ -1351,6 +1371,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support resumable job events'
     "$stage/voff" __check-claude-broker >/dev/null 2>&1 ||
         fail 'the supplied controller does not support the Claude broker'
+    "$stage/voff" __check-claude-profile >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support submitted Claude profiles'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
@@ -1359,7 +1381,6 @@ render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
 render_standard_launcher >"$stage/launch-standard"
 render_claude_launcher >"$stage/launch-claude"
-printf '%s' "$claude_profile" >"$stage/claude-profile.json"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
 : >"$stage/authorized_keys"
@@ -1536,24 +1557,25 @@ if [ "$standard_launcher_action" = upgrade ]; then
 else
     publish "$installed_standard_launcher" 755 "$stage/launch-standard"
 fi
-publish "$install_dir/launch-claude" 755 "$stage/launch-claude"
-claude_profile_status
-check_claude_profile_plan
-if [ "$claude_profile_action" = upgrade ]; then
-    chmod 644 "$stage/claude-profile.json"
-    file_status "$stage/claude-profile.json" 644 "$claude_profile_hash"
-    mv -f "$stage/claude-profile.json" "$installed_claude_profile" ||
-        fail 'cannot replace the installed Claude policy'
+claude_launcher_status
+check_claude_launcher_plan
+if [ "$claude_launcher_action" = upgrade ]; then
+    chmod 755 "$stage/launch-claude"
+    file_status "$stage/launch-claude" 755 "$claude_launcher_hash"
+    mv -f "$stage/launch-claude" "$installed_claude_launcher" ||
+        fail 'cannot replace the installed Claude launcher'
     changed=1
 else
-    publish "$installed_claude_profile" 644 "$stage/claude-profile.json"
+    publish "$installed_claude_launcher" 755 "$stage/launch-claude"
 fi
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
 [ "$recipe_action" = retain ] || fail 'cannot verify the installed lifecycle recipe'
 [ "$standard_launcher_action" = retain ] || fail 'cannot verify the installed standard launcher'
-[ "$claude_profile_action" = retain ] || fail 'cannot verify the installed Claude policy'
+[ "$claude_launcher_action" = retain ] || fail 'cannot verify the installed Claude launcher'
+[ "$historical_claude_profile_hash" = "$planned_historical_claude_profile_hash" ] ||
+    fail 'the historical Claude policy changed after preview. Review a new plan'
 verify_managed_directory_permissions
 verify_sshd "$sshd_main"
 if ! exists "$access_lock"; then

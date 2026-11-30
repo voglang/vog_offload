@@ -10,10 +10,12 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod cancel;
+mod claude_profile;
 mod events;
 mod execution;
 mod logs;
 mod outputs;
+mod pinned_profile;
 mod snapshot;
 mod standard_profile;
 mod status;
@@ -351,7 +353,8 @@ fn result(receipt: &Value) -> Value {
         "claimed",
         "launcher",
         "launcher_sha256",
-        standard_profile::PINNED,
+        standard_profile::PINNED.receipt_field,
+        claude_profile::PINNED.receipt_field,
         cancel::CONTROLLER_CAPABILITY,
         events::HISTORY,
     ] {
@@ -1133,7 +1136,9 @@ exec "$@"
             crate::digest(exact.as_bytes()).unwrap()
         );
         assert!(accepted.get("profile").is_none());
-        assert!(accepted.get(standard_profile::PINNED).is_none());
+        assert!(accepted
+            .get(standard_profile::PINNED.receipt_field)
+            .is_none());
         assert_eq!(fs::read(&pinned).unwrap(), exact.as_bytes());
         assert_eq!(fs::metadata(&pinned).unwrap().mode() & 0o777, 0o600);
 
@@ -1226,10 +1231,16 @@ exec "$@"
         let granted =
             access::fixture_submitter(&format!("restrict {key} fixture-user llm\n"), &auth, now)
                 .unwrap();
+        let default = include_str!("../scripts/claude-profile.json");
+        let mut narrower: Value = serde_json::from_str(default).unwrap();
+        narrower["filesystem"]["read"] = json!(["/usr/bin", "/bin"]);
+        narrower["filesystem"]["read_file"] = json!([]);
+        let exact = format!("{}\n", serde_json::to_string(&narrower).unwrap());
         let execute = json!({
             "v": 1, "op": "exec-snapshot", "id": ID, "mode": "llm", "provider": "claude",
             "argv": ["/bin/sh", "-c", "printf '[%s][%s]\\n' \"$1\" \"$2\" > output", "fixture", "with ;spaces", ""],
             "outputs": ["output"],
+            "profile": exact,
         });
         assert!(execution::providers(&config, &granted).is_empty());
         assert!(execution::launch(&config, &granted, ID, &execute)
@@ -1272,13 +1283,18 @@ exec "$@"
             r#"#!/bin/sh
 set -eu
 if [ "$1" = --check ]; then
-    [ "$#" -eq 1 ]
+    [ "$#" -eq 2 ]
+    /bin/cat "$2" > "${0%/*}/preflight-profile"
+    [ ! -e "${0%/*}/reject-profile" ] || exit 1
+    [ ! -e "${0%/*}/old-launcher-marker" ] || exit 0
+    printf 'voff-claude-profile-v1\n'
     exit
 fi
 [ "$PWD" = "$1" ]
 [ "$TMPDIR" = "$1" ]
 [ -z "${SSH_USER_AUTH-}" ]
-shift
+/bin/cat "$2" > received-profile
+shift 2
 printf 'claude launched\n' >> .launches
 exec "$@"
 "#,
@@ -1286,14 +1302,41 @@ exec "$@"
         .unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
         fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
-        let profile = fixture.directory.join("claude-profile.json");
-        let policy = b"{\"fixture\":true}\n";
-        fs::write(&profile, policy).unwrap();
         fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(execution::launch(&config, &granted, ID, &execute)
             .unwrap_err()
             .contains("token file is unsafe or unreadable"));
         fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut missing = execute.clone();
+        missing.as_object_mut().unwrap().remove("profile");
+        assert!(execution::launch(&config, &granted, ID, &missing)
+            .unwrap_err()
+            .contains("requires profile as a JSON string"));
+        let mut forbidden = execute.clone();
+        let mut foreign_network = narrower;
+        foreign_network["network"]["allow_domain"] = json!([{"domain": "example.com"}]);
+        forbidden["profile"] = json!(foreign_network.to_string());
+        assert!(execution::launch(&config, &granted, ID, &forbidden)
+            .unwrap_err()
+            .contains("network.allow_domain must match the worker policy"));
+        let pinned = config.control(ID).join("claude-profile.json");
+        let checked = fixture.directory.join("preflight-profile");
+        assert!(!pinned.exists());
+        assert!(!checked.exists());
+
+        for (switch, error) in [
+            ("reject-profile", "managed Claude launcher check failed"),
+            ("old-launcher-marker", "does not support submitter profiles"),
+        ] {
+            let fault = fixture.directory.join(switch);
+            fs::write(&fault, []).unwrap();
+            assert!(execution::launch(&config, &granted, ID, &execute)
+                .unwrap_err()
+                .contains(error));
+            assert_eq!(fs::read(&checked).unwrap(), exact.as_bytes());
+            assert!(!pinned.exists());
+            fs::remove_file(fault).unwrap();
+        }
         assert_eq!(read_receipt(&config, ID).unwrap()["state"], "staged");
         assert!(!config.workspace(ID).join(".launches").exists());
 
@@ -1302,15 +1345,30 @@ exec "$@"
         assert_eq!(accepted["provider"], "claude");
         assert_eq!(accepted["argv"], execute["argv"]);
         assert_eq!(accepted["outputs"], execute["outputs"]);
-        assert_eq!(accepted["policy_sha256"], crate::digest(policy).unwrap());
+        assert_eq!(
+            accepted["policy_sha256"],
+            crate::digest(exact.as_bytes()).unwrap()
+        );
+        assert!(accepted.get("profile").is_none());
+        assert!(accepted.get(claude_profile::PINNED.receipt_field).is_none());
+        assert_eq!(fs::read(&pinned).unwrap(), exact.as_bytes());
+        assert_eq!(fs::metadata(&pinned).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&checked).unwrap(), exact.as_bytes());
 
-        fs::write(&profile, b"{\"different\":true}\n").unwrap();
         let stored = read_receipt(&config, ID).unwrap();
+        fs::write(&pinned, default).unwrap();
+        assert_eq!(
+            execution::command(&config, ID, &stored).unwrap_err(),
+            "pinned claude profile failed its integrity check"
+        );
+        fs::write(&pinned, &exact).unwrap();
+        let launcher_bytes = fs::read(&launcher).unwrap();
+        fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
         assert_eq!(
             execution::command(&config, ID, &stored).unwrap_err(),
             "configured claude launcher or policy changed after dispatch"
         );
-        fs::write(&profile, policy).unwrap();
+        fs::write(&launcher, launcher_bytes).unwrap();
 
         // This unit test executable cannot serve the detached binary's CLI.
         // Take the persisted lease when it exits and drive the same controller.
@@ -1324,6 +1382,10 @@ exec "$@"
             fs::read_to_string(config.workspace(ID).join("output")).unwrap(),
             "[with ;spaces][]\n"
         );
+        assert_eq!(
+            fs::read(config.workspace(ID).join("received-profile")).unwrap(),
+            exact.as_bytes()
+        );
 
         fs::remove_file(token).unwrap();
         assert_eq!(
@@ -1335,6 +1397,7 @@ exec "$@"
             ("provider", json!("codex")),
             ("argv", json!(["/bin/true"])),
             ("outputs", json!([])),
+            ("profile", json!(exact.trim_end())),
         ] {
             let mut changed = execute.clone();
             changed[field] = value;
@@ -1343,9 +1406,71 @@ exec "$@"
                 .starts_with("conflict:"));
         }
         assert_eq!(
+            execution::launch(&config, &granted, ID, &missing).unwrap_err(),
+            "conflict: snapshot execution profile changed"
+        );
+        assert_eq!(
             fs::read_to_string(config.workspace(ID).join(".launches")).unwrap(),
             "claude launched\n"
         );
+    }
+
+    #[test]
+    fn historical_claude_receipt_retains_its_dispatch_and_launcher_checks() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        let submitter = access::Submitter {
+            name: "fixture-user".into(),
+            llm: false,
+        };
+        let execute = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "llm", "provider": "claude",
+            "argv": ["/bin/true"], "outputs": [],
+        });
+        let launcher = fixture.directory.join("launch-claude");
+        let launcher_bytes = b"#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = --check ]\n";
+        fs::write(&launcher, launcher_bytes).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+        let token = fixture.directory.join("claude-token");
+        fs::write(&token, b"synthetic credential\n").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+        let profile = fixture.directory.join("claude-profile.json");
+        let old_profile = b"{\"historical\":true}\n";
+        fs::write(&profile, old_profile).unwrap();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        for field in ["mode", "provider", "argv", "outputs"] {
+            receipt[field] = execute[field].clone();
+        }
+        receipt["launcher"] = json!(launcher);
+        receipt["launcher_sha256"] = json!(crate::digest(launcher_bytes).unwrap());
+        receipt["policy_sha256"] = json!(crate::digest(old_profile).unwrap());
+        receipt["state"] = json!("completed");
+        write_receipt(&config.control(ID), &receipt).unwrap();
+        assert_eq!(
+            execution::launch(&config, &submitter, ID, &execute).unwrap(),
+            result(&receipt)
+        );
+        let mut changed = execute;
+        changed["profile"] = json!(include_str!("../scripts/claude-profile.json"));
+        assert_eq!(
+            execution::launch(&config, &submitter, ID, &changed).unwrap_err(),
+            "conflict: snapshot execution profile changed"
+        );
+        let command = execution::command(&config, ID, &receipt).unwrap();
+        let workspace = config.workspace(ID);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [workspace.as_os_str(), std::ffi::OsStr::new("/bin/true")]
+        );
+        fs::write(profile, b"{}").unwrap();
+        assert_eq!(
+            execution::command(&config, ID, &receipt).unwrap_err(),
+            "configured claude launcher or policy changed after dispatch"
+        );
+        assert_eq!(read_receipt(&config, ID).unwrap(), receipt);
     }
 
     fn watch(config: &Config, after: Option<&Value>) -> Value {

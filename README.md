@@ -92,7 +92,7 @@ On an upgraded worker, every authorized submitter can run standard
 commands. Existing pairings gain this capability when the administrator
 applies the provisioning plan. The default mode runs commands inside
 nono with network access blocked. Each job runs in its staged workspace.
-For STANDARD jobs, the submitter saves its resolved default profile before
+For STANDARD and Claude jobs, the submitter saves its resolved profile before
 dispatch and sends those exact JSON bytes with the command. The worker
 checks the profile against its permission limits before it starts the job.
 The receipt's `policy_sha256` identifies the accepted bytes. Retries use the
@@ -188,6 +188,15 @@ voff exec "$JOB_ID" --host FGX --mode llm --provider claude \
 The job receives a session-specific proxy credential. The nono supervisor
 holds the worker token and uses it on the selected Anthropic Messages
 route. The usual status, watch, collection, and cleanup commands apply.
+
+Use voff 0.1.28 on the submitter and run `sudo voff worker provision`
+with that version on the worker before starting new Claude jobs. The
+worker checks the submitted profile against its broker rules before
+launch. The rules allow narrower filesystem reads and require the approved
+credential source, protected paths, and Anthropic Messages endpoint.
+After a lost dispatch reply, repeat the original `voff exec` command
+with the same job ID. The receipt identifies the accepted profile by
+`policy_sha256`.
 
 ## Catch up after a disconnect
 

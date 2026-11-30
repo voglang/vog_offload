@@ -83,6 +83,7 @@ struct Receipt {
     outcome: &'static str,
     error: Option<String>,
     job_id: String,
+    policy_sha256: Option<String>,
     terminal: Option<Terminal>,
     verified_result: Option<VerifiedResult>,
     cleaned: bool,
@@ -188,6 +189,7 @@ fn run_with(
         outcome: "running",
         error: None,
         job_id: random_id()?,
+        policy_sha256: None,
         terminal: None,
         verified_result: None,
         cleaned: false,
@@ -198,7 +200,7 @@ fn run_with(
     let result = io::stdout()
         .flush()
         .map_err(|error| io_error("publish Claude smoke receipt path", error))
-        .and_then(|()| receipt.run(&state, &path, &mut command));
+        .and_then(|()| receipt.run(&settings.state_dir, &state, &path, &mut command));
     receipt.elapsed_ms = Some(start.elapsed().as_millis());
     receipt.outcome = if result.is_ok() { "passed" } else { "failed" };
     receipt.error = result.err();
@@ -228,6 +230,7 @@ fn run_with(
 impl Receipt {
     fn run(
         &mut self,
+        state_dir: &Path,
         state: &Path,
         receipt: &Path,
         command: &mut impl FnMut(&Route) -> Command,
@@ -251,8 +254,10 @@ impl Receipt {
         let argv = ["/bin/sh".into(), "job.sh".into(), CREDENTIAL.into()];
         let request =
             execution::exec_request(&self.job_id, "llm", Some("claude"), &[OUTPUT], &argv)?;
-        let dispatch = execution::execute_on(&self.route, &self.submitter, &request, command)
+        let dispatch = execution::execute_on(&self.route, &self.submitter, state_dir, request, command)
             .map_err(|_| "Worker did not acknowledge Claude smoke dispatch. Check the worker Claude provision and your LLM grant.")?;
+        self.policy_sha256 = dispatch["policy_sha256"].as_str().map(str::to_owned);
+        save(receipt, self)?;
         self.terminal = Some(self.wait_terminal(&dispatch, command)?);
         save(receipt, self)?;
         self.terminal.as_ref().unwrap().verify()?;
@@ -409,6 +414,7 @@ mod tests {
     const PHANTOM: &str = "sk-ant-oat01-synthetic-placeholder";
     const PROVIDER_CANARY: &str = "synthetic-sensitive-provider-output";
     const MODEL: &str = "claude-fable-5-2";
+    const PROFILE: &str = include_str!("../../scripts/claude-profile.json");
 
     fn settings(temp: &Temp) -> Configured {
         Configured {
@@ -628,6 +634,7 @@ exit "$MOCK_EXIT"
                 }],
             };
             let hash = digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let policy_sha256 = digest(PROFILE.as_bytes()).unwrap();
             let mut steps = VecDeque::from([
                 ("check", json!({"providers":["codex","claude","glm"]})),
                 (
@@ -642,7 +649,7 @@ exit "$MOCK_EXIT"
                     "status",
                     json!({
                         "kind":"snapshot","state":"completed","mode":"llm","provider":"claude",
-                        "policy_sha256":"a".repeat(64),"outputs":[OUTPUT],"exit_code":0,
+                        "policy_sha256":policy_sha256,"outputs":[OUTPUT],"exit_code":0,
                         "signal":null,"invocations":1,"reason":PROVIDER_CANARY,
                     }),
                 ),
@@ -685,11 +692,12 @@ exit "$MOCK_EXIT"
                         } elsif ($request->{op} eq "exec-snapshot") {
                             die unless $request->{provider} eq "claude" && $request->{mode} eq "llm"
                                 && join("\0", @{$request->{argv}}) eq "/bin/sh\0job.sh\0/Library/Application Support/org.voglang.voff/claude-token"
-                                && join("\0", @{$request->{outputs}}) eq "result.json";
+                                && join("\0", @{$request->{outputs}}) eq "result.json"
+                                && $request->{profile} eq $ENV{PROFILE};
                             for my $field (qw(argv provider mode outputs)) {
                                 $reply->{$field} = $request->{$field};
                             }
-                            $reply->{policy_sha256} = "a" x 64;
+                            $reply->{policy_sha256} = $ENV{POLICY_SHA256};
                         } elsif ($request->{op} eq "read-output") {
                             die unless $request->{path} eq "result.json" && $request->{offset} == 0
                                 && $request->{limit} * 2 == length($reply->{data_hex});
@@ -702,6 +710,8 @@ exit "$MOCK_EXIT"
                     "#])
                     .env("EXPECTED", expected)
                     .env("REPLY", reply.to_string())
+                    .env("PROFILE", PROFILE)
+                    .env("POLICY_SHA256", &policy_sha256)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -716,6 +726,7 @@ exit "$MOCK_EXIT"
             let path = dir.join("receipt.json");
             let contents = fs::read_to_string(&path).unwrap();
             let receipt: Value = serde_json::from_str(&contents).unwrap();
+            assert_eq!(receipt["policy_sha256"], policy_sha256);
             assert_eq!(receipt["terminal"]["exit_code"], 0);
             assert!(!contents.contains(PROVIDER_CANARY), "{contents}");
             assert!(steps.is_empty(), "{steps:?}");

@@ -464,6 +464,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-homebrew-read-group"
                     | "__check-event-watch"
                     | "__check-claude-broker"
+                    | "__check-claude-profile"
             ) =>
         {
             return Ok(())
@@ -755,6 +756,8 @@ mod tests {
         assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
+        assert!(run_args(&["__check-claude-profile"]).is_ok());
+        assert!(run_args(&["__check-claude-profile", "extra"]).is_err());
         for (args, message) in [
             (
                 vec!["exec", id, "/bin/true"],

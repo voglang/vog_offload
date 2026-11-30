@@ -1,15 +1,13 @@
-use super::{controlled_file, err, private_dir, sync_dir};
+use super::pinned_profile::PinnedProfile;
 use serde::{de, Deserialize, Deserializer};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
 use std::marker::PhantomData;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
 
-pub(super) const PINNED: &str = "standard_profile_pinned";
-const SIZE_LIMIT: usize = 4096;
-const FILE_NAME: &str = "standard-profile.json";
+pub(super) const PINNED: PinnedProfile = PinnedProfile {
+    receipt_field: "standard_profile_pinned",
+    label: "standard",
+    size_limit: 4096,
+};
 const HOMEBREW_MACOS: &str = "homebrew_macos";
 const EXCLUDED_GROUPS: &[&str] = &[
     "system_read_macos",
@@ -187,8 +185,9 @@ fn validate_groups(groups: &Groups) -> Result<(), String> {
 }
 
 pub(super) fn admit(text: &str) -> Result<String, String> {
-    if text.len() > SIZE_LIMIT {
-        return Err(format!("standard profile exceeds {SIZE_LIMIT} bytes"));
+    let limit = PINNED.size_limit;
+    if text.len() > limit {
+        return Err(format!("standard profile exceeds {limit} bytes"));
     }
     let mut deserializer = serde_json::Deserializer::from_str(text);
     let profile: Profile =
@@ -218,46 +217,6 @@ pub(super) fn admit(text: &str) -> Result<String, String> {
         PATH_DIRS,
     )?;
     crate::digest(text.as_bytes())
-}
-
-pub(super) fn persist(control: &Path, text: &str) -> Result<(), String> {
-    // The stage and registry locks serialize publication with receipt acceptance.
-    let temporary = control.join("standard-profile.new");
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(err(error)),
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(err)?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(err)?;
-    fs::rename(temporary, control.join(FILE_NAME)).map_err(err)?;
-    sync_dir(control)
-}
-
-pub(super) fn verify(control: &Path, digest: &str) -> Result<PathBuf, String> {
-    private_dir(control, false)?;
-    let path = control.join(FILE_NAME);
-    let file = controlled_file(&path, false)
-        .map_err(|error| format!("cannot open pinned standard profile: {error}"))?;
-    let metadata = file.metadata().map_err(err)?;
-    if metadata.nlink() != 1 || metadata.mode() & 0o7777 != 0o600 {
-        return Err("unsafe pinned standard profile file".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(SIZE_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(err)?;
-    if bytes.len() > SIZE_LIMIT || crate::digest(&bytes)? != digest {
-        return Err("pinned standard profile failed its integrity check".into());
-    }
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -505,7 +464,7 @@ mod tests {
                 "{path}"
             );
         }
-        assert!(admit(&" ".repeat(SIZE_LIMIT + 1))
+        assert!(admit(&" ".repeat(PINNED.size_limit + 1))
             .unwrap_err()
             .contains("4096 bytes"));
     }

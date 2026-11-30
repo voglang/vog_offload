@@ -18,7 +18,8 @@ const SCRIPT: &str = include_str!("../scripts/provision-worker");
 const RECIPE: &str = include_str!("../scripts/lifecycle-nono");
 const PROFILE: &str = include_str!("../scripts/lifecycle-profile.json");
 const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
-const CLAUDE_PROFILE: &str = include_str!("../scripts/claude-profile.json");
+const CLAUDE_LAUNCHER_0_1_27: &str = include_str!("fixtures/launch-claude-0.1.27.sh");
+const CLAUDE_PROFILE_0_1_27: &str = include_str!("fixtures/claude-profile-0.1.27.json");
 const CLAUDE_PROFILE_0_1_25: &str = include_str!("fixtures/claude-profile-0.1.25.json");
 const CLAUDE_TOKEN_READER: &str = include_str!("../scripts/read-claude-token.pl");
 const INITIAL_SSH_MEMBERS: &str = "operator\nother\n";
@@ -77,6 +78,32 @@ fn render_claude_profile(profile: &str, root: &Path) -> String {
         .replace("/private/var/db/voff", root.join("data").to_str().unwrap())
 }
 
+fn render_claude_launcher(launcher: &str, install: &Path, data: &Path) -> String {
+    let output = Command::new("/bin/bash")
+        .env_clear()
+        .args([
+            "-c",
+            r#"printf '#!/bin/bash -p\ninstall_dir=%q\nhome=%q\nstate=%q\nsupervisor=%q\n' "$1" "$2" "$3" "$4"; printf '%s' "$5""#,
+            "render-claude-launcher",
+        ])
+        .arg(install)
+        .arg(data.join("home"))
+        .arg(data.join("state"))
+        .arg(data.join("claude-supervisor"))
+        .arg(launcher)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn fixture_launcher_body(launcher: &str, root: &Path) -> String {
+    launcher.replace(
+        "/opt/homebrew/bin:/usr/local/bin",
+        &format!("{}/commands", root.display()),
+    )
+}
+
 impl WorkerFixture {
     fn new() -> Self {
         static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
@@ -101,11 +128,6 @@ impl WorkerFixture {
         let claude_paths =
             "cli_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin";
         let sudo = "/usr/bin/sudo";
-        let prior_profile_hash = format!("{:x}", Sha256::digest(CLAUDE_PROFILE_0_1_25));
-        let fixture_prior_profile_hash = format!(
-            "{:x}",
-            Sha256::digest(render_claude_profile(CLAUDE_PROFILE_0_1_25, &root))
-        );
         // Alter the test copy only. No production arguments or environment
         // variables can select alternate system paths or skip the root check.
         for (literal, count) in [
@@ -118,11 +140,10 @@ impl WorkerFixture {
             (intel_homebrew, 1),
             (claude_paths, 1),
             (sudo, 1),
-            (prior_profile_hash.as_str(), 1),
         ] {
             assert_eq!(SCRIPT.matches(literal).count(), count, "{literal}");
         }
-        let script = SCRIPT
+        let mut script = SCRIPT
             .replace(
                 path_setup,
                 &format!("export PATH='{path}/commands':/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C"),
@@ -134,8 +155,33 @@ impl WorkerFixture {
             .replace(intel_homebrew, &format!("{path}/intel-homebrew-nono"))
             .replace(claude_paths, &format!("cli_path={path}/commands"))
             .replace(sudo, &format!("{path}/commands/sudo"))
-            .replace(&prior_profile_hash, &fixture_prior_profile_hash)
             .replace(root_check, "0 -eq 0");
+        let original_launcher = render_claude_launcher(
+            CLAUDE_LAUNCHER_0_1_27,
+            Path::new("/Library/Application Support/org.voglang.voff"),
+            Path::new("/private/var/db/voff"),
+        );
+        let fixture_launcher = render_claude_launcher(
+            &fixture_launcher_body(CLAUDE_LAUNCHER_0_1_27, &root),
+            &root.join("library/Application Support/org.voglang.voff"),
+            &root.join("data"),
+        );
+        let historical = [
+            (original_launcher.as_str(), fixture_launcher),
+            (
+                CLAUDE_PROFILE_0_1_25,
+                render_claude_profile(CLAUDE_PROFILE_0_1_25, &root),
+            ),
+            (
+                CLAUDE_PROFILE_0_1_27,
+                render_claude_profile(CLAUDE_PROFILE_0_1_27, &root),
+            ),
+        ];
+        for (original, fixture) in historical {
+            let hash = format!("{:x}", Sha256::digest(original));
+            assert_eq!(script.matches(&hash).count(), 1, "{hash}");
+            script = script.replace(&hash, &format!("{:x}", Sha256::digest(fixture)));
+        }
         let fixture = Self { root, script };
         for name in [
             "commands",
@@ -305,6 +351,10 @@ fi
 if [ -n "${FIXTURE_REPLACEMENT_CLAUDE_PROFILE-}" ]; then
     [ "$*" = '-s -t 0 8' ]
     /bin/cat "$FIXTURE_REPLACEMENT_CLAUDE_PROFILE" >"$FIXTURE/library/Application Support/org.voglang.voff/claude-profile.json"
+fi
+if [ -n "${FIXTURE_REPLACEMENT_CLAUDE_LAUNCHER-}" ]; then
+    [ "$*" = '-s -t 0 8' ]
+    /bin/cat "$FIXTURE_REPLACEMENT_CLAUDE_LAUNCHER" >"$FIXTURE/library/Application Support/org.voglang.voff/launch-claude"
 fi
 exec /usr/bin/lockf "$@"
 "#,
@@ -497,8 +547,8 @@ if [ "${FAIL_RECIPE_RENAME-no}" = yes ] && [ "$1" = -f ] &&
     [ "${*: -1}" = "$FIXTURE/library/Application Support/org.voglang.voff/lifecycle-nono" ]; then
     exit 96
 fi
-if [ "${FAIL_CLAUDE_PROFILE_RENAME-no}" = yes ] && [ "$1" = -f ] &&
-    [ "${*: -1}" = "$FIXTURE/library/Application Support/org.voglang.voff/claude-profile.json" ]; then
+if [ "${FAIL_CLAUDE_LAUNCHER_RENAME-no}" = yes ] && [ "$1" = -f ] &&
+    [ "${*: -1}" = "$FIXTURE/library/Application Support/org.voglang.voff/launch-claude" ]; then
     exit 96
 fi
 exec /bin/mv "$@"
@@ -552,11 +602,7 @@ printf '%s\n' 'fixture Claude setup finished'
 
     fn command_for_recipe(&self, binary: &Path, recipe: &str) -> Command {
         let mut command = Command::new("/bin/bash");
-        let launcher = CLAUDE_LAUNCHER.replace(
-            "/opt/homebrew/bin:/usr/local/bin",
-            &format!("{}/commands", self.root.display()),
-        );
-        let claude_profile = render_claude_profile(CLAUDE_PROFILE, &self.root);
+        let launcher = fixture_launcher_body(CLAUDE_LAUNCHER, &self.root);
         command
             .env_clear()
             .env("FIXTURE", &self.root)
@@ -568,13 +614,7 @@ printf '%s\n' 'fixture Claude setup finished'
                 "provision-worker",
             ])
             .arg(binary)
-            .args([
-                recipe,
-                PROFILE,
-                &launcher,
-                &claude_profile,
-                CLAUDE_TOKEN_READER,
-            ]);
+            .args([recipe, PROFILE, &launcher, CLAUDE_TOKEN_READER]);
         command
     }
 
@@ -1036,7 +1076,7 @@ exec "{install}/nono" wrap --silent --no-diagnostics --profile "{install}/lifecy
 }
 
 #[test]
-fn worker_upgrades_only_the_reviewed_claude_policy_and_resumes_after_interruption() {
+fn worker_upgrades_only_the_reviewed_claude_launcher_and_resumes_after_interruption() {
     let fixture = WorkerFixture::new();
     let source = fixture.root.join("private setup token");
     let token = "sk-ant-oat01-INERT_upgrade_fixture\n";
@@ -1051,15 +1091,25 @@ fn worker_upgrades_only_the_reviewed_claude_policy_and_resumes_after_interruptio
     assert!(initial.status.success(), "{initial:?}");
 
     let install = fixture.install();
-    let installed = install.join("claude-profile.json");
+    let installed = install.join("launch-claude");
+    let historical_profile = install.join("claude-profile.json");
     let controller = install.join("voff");
     let installed_token = install.join("claude-token");
     let token_inode = installed_token.metadata().unwrap().ino();
-    let bundled = render_claude_profile(CLAUDE_PROFILE, &fixture.root);
-    let previous = render_claude_profile(CLAUDE_PROFILE_0_1_25, &fixture.root);
+    let bundled = fs::read_to_string(&installed).unwrap();
+    let previous = render_claude_launcher(
+        &fixture_launcher_body(CLAUDE_LAUNCHER_0_1_27, &fixture.root),
+        &install,
+        &fixture.root.join("data"),
+    );
+    let previous_policy = render_claude_profile(CLAUDE_PROFILE_0_1_25, &fixture.root);
+    assert!(!historical_profile.exists());
+    fs::write(&historical_profile, &previous_policy).unwrap();
+    fs::set_permissions(&historical_profile, Permissions::from_mode(0o644)).unwrap();
+    let policy_inode = historical_profile.metadata().unwrap().ino();
     let previous_controller = br#"#!/bin/sh
 case "$*" in
-    '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec'|'__check-standard-profile'|'__check-standard-homebrew-tools'|'__check-job-cancel'|'__check-event-watch'|'__check-claude-broker') exit 0 ;;
+    '__enrollment-serve --check'|'__enrollment-serve --check-host-key'|'__check-job-logs'|'__check-snapshot-stage'|'__check-standard-exec'|'__check-standard-profile'|'__check-standard-homebrew-tools'|'__check-homebrew-read-group'|'__check-job-cancel'|'__check-event-watch'|'__check-claude-broker') exit 0 ;;
     *) exit 1 ;;
 esac
 "#;
@@ -1074,19 +1124,24 @@ esac
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
     for expected in [
-        "The default standard profile and Claude policy grant read-only Homebrew access",
-        &format!("Claude policy at {}", installed.display()),
+        "Both modes use the submitted per-job profile",
+        "The default profiles grant read-only Homebrew access",
+        &format!("Claude broker launcher at {}", installed.display()),
+        &format!(
+            "Historical Claude policy at {}",
+            historical_profile.display()
+        ),
         &format!("Dedicated Claude token at {}", installed_token.display()),
         &format!(
             "Installed controller SHA-256 {:x}",
             Sha256::digest(previous_controller)
         ),
         &format!(
-            "Installed Claude policy SHA-256 {:x}",
+            "Installed Claude launcher SHA-256 {:x}",
             Sha256::digest(&previous)
         ),
         &format!(
-            "Bundled Claude policy SHA-256 {:x}",
+            "Bundled Claude launcher SHA-256 {:x}",
             Sha256::digest(&bundled)
         ),
     ] {
@@ -1095,7 +1150,7 @@ esac
     assert_eq!(
         summary_rows(&plan, PREVIEW_END),
         [
-            "Replace controller and Claude policy",
+            "Replace controller and Claude launcher",
             "Restart enrollment listener",
             "Keep Claude token and Remote Login access",
         ],
@@ -1104,24 +1159,42 @@ esac
     assert_eq!(fs::read_to_string(&installed).unwrap(), previous);
     assert_eq!(fs::read(&controller).unwrap(), previous_controller);
 
-    let edited = previous.trim_end_matches('\n');
-    fs::write(&installed, edited).unwrap();
-    let refused = fixture
-        .configured_command()
-        .arg("--preview")
-        .output()
-        .unwrap();
-    assert!(!refused.status.success(), "{refused:?}");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains(&format!(
-        "existing file differs from the requested installation at {}",
-        installed.display()
-    )));
-    assert_eq!(fs::read_to_string(&installed).unwrap(), edited);
+    for edited in [
+        previous.trim_end_matches('\n').to_owned(),
+        previous.replace("state=", "state=/other"),
+    ] {
+        fs::write(&installed, &edited).unwrap();
+        let refused = fixture
+            .configured_command()
+            .arg("--preview")
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(&format!(
+            "existing file differs from the requested installation at {}",
+            installed.display()
+        )));
+        assert_eq!(fs::read_to_string(&installed).unwrap(), edited);
+        assert_eq!(fs::read(&controller).unwrap(), previous_controller);
+    }
+
+    fs::write(&installed, &previous).unwrap();
+    let replacement = fixture.root.join("replacement-claude-launcher");
+    fs::write(&replacement, &bundled).unwrap();
+    let raced = WorkerFixture::confirm(
+        fixture
+            .configured_command()
+            .env("FIXTURE_REPLACEMENT_CLAUDE_LAUNCHER", &replacement),
+    );
+    assert!(!raced.status.success(), "{raced:?}");
+    assert!(String::from_utf8_lossy(&raced.stderr)
+        .contains("installed Claude launcher changed after preview"));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), bundled);
     assert_eq!(fs::read(&controller).unwrap(), previous_controller);
 
     fs::write(&installed, &previous).unwrap();
-    let replacement = fixture.root.join("replacement-claude-profile");
-    fs::write(&replacement, &bundled).unwrap();
+    let later_policy = render_claude_profile(CLAUDE_PROFILE_0_1_27, &fixture.root);
+    fs::write(&replacement, &later_policy).unwrap();
     let raced = WorkerFixture::confirm(
         fixture
             .configured_command()
@@ -1129,11 +1202,10 @@ esac
     );
     assert!(!raced.status.success(), "{raced:?}");
     assert!(String::from_utf8_lossy(&raced.stderr)
-        .contains("installed Claude policy changed after preview"));
-    assert_eq!(fs::read_to_string(&installed).unwrap(), bundled);
+        .contains("historical Claude policy changed after preview"));
     assert_eq!(fs::read(&controller).unwrap(), previous_controller);
+    fs::write(&historical_profile, &previous_policy).unwrap();
 
-    fs::write(&installed, &previous).unwrap();
     let unsupported = WorkerFixture::confirm(fixture.command_for(&controller).args([
         "--name",
         "FGX-test",
@@ -1142,14 +1214,14 @@ esac
     ]));
     assert!(!unsupported.status.success(), "{unsupported:?}");
     assert!(String::from_utf8_lossy(&unsupported.stderr)
-        .contains("supplied controller does not support the Homebrew read group"));
+        .contains("supplied controller does not support submitted Claude profiles"));
     assert_eq!(fs::read_to_string(&installed).unwrap(), previous);
     assert_eq!(fs::read(&controller).unwrap(), previous_controller);
 
-    let interrupted = fixture.run(Some("FAIL_CLAUDE_PROFILE_RENAME"));
+    let interrupted = fixture.run(Some("FAIL_CLAUDE_LAUNCHER_RENAME"));
     assert!(!interrupted.status.success(), "{interrupted:?}");
     assert!(String::from_utf8_lossy(&interrupted.stderr)
-        .contains("cannot replace the installed Claude policy"));
+        .contains("cannot replace the installed Claude launcher"));
     assert_eq!(fs::read_to_string(&installed).unwrap(), previous);
     assert_eq!(
         fs::read(&controller).unwrap(),
@@ -1161,7 +1233,7 @@ esac
     let resumed = fixture.run(None);
     assert!(resumed.status.success(), "{resumed:?}");
     assert_eq!(fs::read_to_string(&installed).unwrap(), bundled);
-    assert_eq!(installed.metadata().unwrap().mode() & 0o7777, 0o644);
+    assert_eq!(installed.metadata().unwrap().mode() & 0o7777, 0o755);
     assert!(fixture.root.join("account/enrollment-loaded").is_file());
     let mut previous_contents = String::new();
     previous_file
@@ -1184,6 +1256,11 @@ esac
     assert_eq!(installed_token.metadata().unwrap().ino(), token_inode);
     assert_eq!(installed_token.metadata().unwrap().mode() & 0o7777, 0o640);
     assert_eq!(fs::read_to_string(&installed_token).unwrap(), token);
+    assert_eq!(historical_profile.metadata().unwrap().ino(), policy_inode);
+    assert_eq!(
+        fs::read_to_string(&historical_profile).unwrap(),
+        previous_policy
+    );
 }
 
 #[test]
@@ -1467,48 +1544,36 @@ fn provisioned_claude_launcher_validates_handoff_and_scrubs_environment() {
     assert!(result.status.success(), "{result:?}");
     fixture.tool("claude", "exit 0");
     let install = fixture.install();
-    let profile: serde_json::Value =
-        serde_json::from_slice(&fs::read(install.join("claude-profile.json")).unwrap()).unwrap();
-    let previous: serde_json::Value =
-        serde_json::from_str(&render_claude_profile(CLAUDE_PROFILE_0_1_25, &fixture.root)).unwrap();
-    assert_eq!(
-        profile["groups"]["include"],
-        serde_json::json!(["deny_keychains_macos", "homebrew_macos"]),
-    );
-    assert!(profile["groups"]["exclude"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|group| group != "homebrew_macos"));
-    assert_eq!(
-        profile["filesystem"]["deny"],
-        previous["filesystem"]["deny"]
-    );
-    for field in ["security", "workdir", "network"] {
-        assert_eq!(profile[field], previous[field], "{field}");
-    }
-    assert_eq!(
-        profile["network"]["custom_credentials"]["voff_claude"]["credential_key"],
-        format!("file://{}", install.join("claude-token").display()),
-    );
+    assert!(!install.join("claude-profile.json").exists());
     let workspace = fixture
         .root
         .join("data/state/workspaces/00000000000000000000000000000001");
     fs::create_dir_all(&workspace).unwrap();
+    let control = fixture
+        .root
+        .join("data/state/control/00000000000000000000000000000001");
+    fs::create_dir_all(&control).unwrap();
+    let profile = control.join("claude-profile.json");
+    let profile_bytes = b"synthetic admitted profile\n";
+    fs::write(&profile, profile_bytes).unwrap();
+    fs::set_permissions(&profile, Permissions::from_mode(0o600)).unwrap();
     let launcher = install.join("launch-claude");
     let nono = install.join("nono");
     let fake_nono = r#"#!/bin/bash
 set -eu
-[ "$PWD" = "$(cd "${0%/*}/../../../data/home" && pwd -P)" ]
+fixture=$(cd "${0%/*}/../../.." && pwd -P)
+expected_profile=$fixture/data/state/control/00000000000000000000000000000001/claude-profile.json
+[ "$PWD" = "$fixture/data/home" ]
 [[ -z "${BASH_ENV+x}${ANTHROPIC_API_KEY+x}${ANTHROPIC_BASE_URL+x}${SSH_AUTH_SOCK+x}${NONO_ALLOW_DOMAIN+x}" ]]
 if [ "$1" = profile ]; then
-    [[ "$2" = validate && "$3" = "${0%/*}/claude-profile.json" ]]
+    [[ "$2" = validate && "$3" = "$expected_profile" ]]
+    [[ "$(/bin/cat "$3")" = 'synthetic admitted profile' ]]
     exit
 fi
 [[ "$HOME" == "$TMPDIR" && "$HOME" == */data/claude-supervisor ]]
 [[ "$1" == run && "$2" == --silent && "$3" == --no-diagnostics ]]
 [[ "$4" == --no-audit && "$5" == --no-rollback && "$6" == --strict-broker-path ]]
-[[ "$7" == --profile && "$8" == "${0%/*}/claude-profile.json" ]]
+[[ "$7" == --profile && "$8" == "$expected_profile" ]]
 [[ "$9" == --workdir && "${10}" == "${12}" && "${11}" == --allow && "${13}" == -- ]]
 shift 13
 # The real nono denies this directory in the child. Hide it in this fixture.
@@ -1530,22 +1595,64 @@ exec "$@"
         command
     };
     fs::write(workspace.join("host-init"), "exit 98\n").unwrap();
+    fs::write(&nono, "#!/bin/bash\nexit 99\n").unwrap();
+    let ready = command().arg("--check").output().unwrap();
+    assert!(ready.status.success(), "{ready:?}");
+    assert_eq!(ready.stdout, b"voff-claude-profile-v1\n");
     fs::write(
         &nono,
         fake_nono.replace("FIXTURE_BASE", "http://127.0.0.1:41703/voff_claude"),
     )
     .unwrap();
-    let ready = command().arg("--check").output().unwrap();
+    let check_profile = |file: &Path| command().arg("--check").arg(file).output().unwrap();
+    let ready = check_profile(&profile);
     assert!(ready.status.success(), "{ready:?}");
+    assert_eq!(ready.stdout, b"voff-claude-profile-v1\n");
 
-    let child = |program| {
+    fs::write(&profile, b"synthetic rejected profile\n").unwrap();
+    let refused = check_profile(&profile);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("the installed nono cannot validate the submitted Claude profile"));
+    fs::write(&profile, profile_bytes).unwrap();
+
+    let child = |file: &Path, program| {
         command()
             .arg(&workspace)
+            .arg(file)
             .args(["/bin/bash", "-ec", program, "fixture", "literal $HOME *"])
             .output()
             .unwrap()
     };
+    let alternate = control.with_file_name("00000000000000000000000000000002");
+    fs::create_dir(&alternate).unwrap();
+    let alternate_profile = alternate.join("claude-profile.json");
+    fs::write(&alternate_profile, profile_bytes).unwrap();
+    let refused = child(&alternate_profile, "printf 'unexpected child'");
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("expected the managed Claude profile for this job"));
+
+    let control_alias = control.with_file_name("00000000000000000000000000000003");
+    symlink(&control, &control_alias).unwrap();
+    let refused = check_profile(&control_alias.join("claude-profile.json"));
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("expected the managed Claude profile for this job"));
+
+    fs::remove_file(&profile).unwrap();
+    symlink(&alternate_profile, &profile).unwrap();
+    let refused = check_profile(&profile);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("expected the managed Claude profile for this job"));
+    fs::remove_file(&profile).unwrap();
+    fs::rename(&alternate_profile, &profile).unwrap();
+    fs::set_permissions(&profile, Permissions::from_mode(0o600)).unwrap();
+
     let launched = child(
+        &profile,
         r#"
         [[ "$PWD" = "$HOME" && "$PWD" = "$TMPDIR" && "$PWD/.claude" = "$CLAUDE_CONFIG_DIR" ]]
         [[ "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef ]]
@@ -1567,7 +1674,7 @@ exec "$@"
         fake_nono.replace("FIXTURE_BASE", "http://127.0.0.1:41703/wrong_route"),
     )
     .unwrap();
-    let refused = child("printf 'unexpected child'");
+    let refused = child(&profile, "printf 'unexpected child'");
     assert!(!refused.status.success(), "{refused:?}");
     assert!(refused.stdout.is_empty());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("expected a loopback messages route"));

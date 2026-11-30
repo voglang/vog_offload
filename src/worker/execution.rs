@@ -1,6 +1,7 @@
 use super::{
-    accept_launch, effective_uid, err, field, owned_receipt, registry, result, snapshot,
-    stage_lock, standard_profile, Config,
+    accept_launch, claude_profile, effective_uid, err, field, owned_receipt,
+    pinned_profile::PinnedProfile, registry, result, snapshot, stage_lock, standard_profile,
+    sync_dir, Config,
 };
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
@@ -14,6 +15,7 @@ const CONFIG_FILE_LIMIT: u64 = 1024 * 1024;
 const DISPATCH_LIMIT: usize = 8192;
 const CLAUDE_TOKEN: &str = "claude-token";
 const CLAUDE: &str = "claude";
+const CLAUDE_PROFILE_CHECK: &[u8] = b"voff-claude-profile-v1\n";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -39,6 +41,20 @@ impl Route {
         match self {
             Self::Standard => "standard",
             Self::Claude => CLAUDE,
+        }
+    }
+
+    fn pinned(self) -> PinnedProfile {
+        match self {
+            Self::Standard => standard_profile::PINNED,
+            Self::Claude => claude_profile::PINNED,
+        }
+    }
+
+    fn admit(self, profile: &str) -> Result<String, String> {
+        match self {
+            Self::Standard => standard_profile::admit(profile),
+            Self::Claude => claude_profile::admit(profile),
         }
     }
 }
@@ -104,7 +120,6 @@ pub(super) fn providers(config: &Config, submitter: &Submitter) -> Vec<&'static 
 struct Installation {
     launcher: PathBuf,
     launcher_sha256: String,
-    claude_profile_sha256: Option<String>,
 }
 
 impl Installation {
@@ -120,37 +135,43 @@ impl Installation {
         }
         let launcher = directory.join(format!("launch-{label}"));
         let launcher_sha256 = checksum(protected_file(&launcher, owner, fixture, true, label)?)?;
-        let claude_profile_sha256 = if route == Route::Claude {
-            let profile = directory.join("claude-profile.json");
-            Some(checksum(protected_file(
-                &profile, owner, fixture, false, label,
-            )?)?)
-        } else {
-            None
-        };
         protected_file(&directory.join("nono"), owner, fixture, true, label)?;
         Ok(Self {
             launcher,
             launcher_sha256,
-            claude_profile_sha256,
         })
     }
 
-    fn preflight(&self, route: Route) -> Result<(), String> {
-        if route == Route::Claude
-            && !Command::new(&self.launcher)
-                .arg("--check")
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        {
+    fn preflight(&self, route: Route, profile: Option<&Path>) -> Result<(), String> {
+        if route == Route::Standard {
+            return Ok(());
+        }
+        let mut check = Command::new(&self.launcher);
+        check.arg("--check");
+        if let Some(profile) = profile {
+            check.arg(profile);
+        }
+        let output = check
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot check the managed Claude launcher: {error}"))?;
+        if !output.status.success() {
             return Err("managed Claude launcher check failed; ask the worker administrator to check its CLI and policy".into());
+        }
+        if profile.is_some() && output.stdout != CLAUDE_PROFILE_CHECK {
+            return Err("managed Claude launcher does not support submitter profiles; ask the worker administrator to upgrade it".into());
         }
         Ok(())
     }
+}
+
+fn historical_claude_digest(config: &Config) -> Result<String, String> {
+    let fixture = config.configured_submitter.is_some();
+    let owner = if fixture { effective_uid() } else { 0 };
+    let path = managed_directory(config)?.join("claude-profile.json");
+    checksum(protected_file(&path, owner, fixture, false, CLAUDE)?)
 }
 
 fn protected_directory(directory: &Path, owner: u32, fixture: bool) -> Result<(), String> {
@@ -299,10 +320,8 @@ pub(super) fn launch(
                 "conflict: snapshot execution mode, provider, arguments, or outputs changed".into(),
             );
         }
-        match (
-            receipt.get(standard_profile::PINNED),
-            request.get("profile"),
-        ) {
+        let pinned = Route::parse(&receipt)?.pinned();
+        match (receipt.get(pinned.receipt_field), request.get("profile")) {
             (None, None) => {}
             (Some(pinned), Some(Value::String(profile)))
                 if pinned == true
@@ -319,30 +338,30 @@ pub(super) fn launch(
     }
     let route = Route::parse(request)?;
     let spec = Spec::parse(request)?;
-    let submitted_profile = match route {
-        Route::Standard => {
-            let profile = field(request, "profile")
-                .map_err(|_| "standard execution requires profile as a JSON string")?;
-            Some((profile, standard_profile::admit(profile)?))
-        }
-        Route::Claude if request.get("profile").is_some() => {
-            return Err("Claude execution uses the worker-managed profile".into());
-        }
-        Route::Claude => None,
-    };
+    let pinned = route.pinned();
+    let profile = field(request, "profile").map_err(|_| {
+        format!(
+            "{} execution requires profile as a JSON string",
+            pinned.label
+        )
+    })?;
+    let digest = route.admit(profile)?;
     snapshot::verify_workspace(config, &submitter.name, id, None)?;
     let installation = Installation::load(config, route)?;
-    installation.preflight(route)?;
+    let control = config.control(id);
+    let profile_path = pinned.persist(&control, profile)?;
+    if let Err(error) = installation.preflight(route, Some(&profile_path)) {
+        fs::remove_file(&profile_path).map_err(err)?;
+        sync_dir(&control)?;
+        return Err(error);
+    }
     receipt["mode"] = json!(mode);
     receipt["argv"] = json!(spec.argv);
     receipt["outputs"] = json!(spec.outputs);
-    if let Some((profile, digest)) = submitted_profile {
-        standard_profile::persist(&config.control(id), profile)?;
-        receipt[standard_profile::PINNED] = json!(true);
-        receipt["policy_sha256"] = json!(digest);
-    } else {
+    receipt[pinned.receipt_field] = json!(true);
+    receipt["policy_sha256"] = json!(digest);
+    if route == Route::Claude {
         receipt["provider"] = json!(CLAUDE);
-        receipt["policy_sha256"] = json!(installation.claude_profile_sha256);
     }
     receipt["launcher"] = json!(installation.launcher);
     receipt["launcher_sha256"] = json!(installation.launcher_sha256);
@@ -354,29 +373,30 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
     let spec = Spec::parse(receipt)?;
     let submitter = field(receipt, "submitter")?;
     snapshot::verify_workspace(config, submitter, id, None)?;
-    let profile = if route == Route::Standard {
-        if receipt[standard_profile::PINNED] != true {
+    let pinned = route.pinned();
+    let profile = match receipt.get(pinned.receipt_field) {
+        Some(value) if value == true => {
+            Some(pinned.verify(&config.control(id), field(receipt, "policy_sha256")?)?)
+        }
+        None if route == Route::Claude => None,
+        _ if route == Route::Standard => {
             return Err("legacy standard dispatch has no pinned submitter profile".into());
         }
-        Some(standard_profile::verify(
-            &config.control(id),
-            field(receipt, "policy_sha256")?,
-        )?)
-    } else {
-        None
+        _ => return Err("Claude dispatch has an invalid pinned profile record".into()),
     };
     let installation = Installation::load(config, route)?;
     if receipt["launcher_sha256"] != installation.launcher_sha256
         || receipt["launcher"] != json!(installation.launcher)
         || (route == Route::Claude
-            && receipt["policy_sha256"] != json!(installation.claude_profile_sha256))
+            && profile.is_none()
+            && receipt["policy_sha256"] != historical_claude_digest(config)?)
     {
         let label = route.label();
         return Err(format!(
             "configured {label} launcher or policy changed after dispatch"
         ));
     }
-    installation.preflight(route)?;
+    installation.preflight(route, profile.as_deref())?;
     let mut command = Command::new(installation.launcher);
     command.arg(config.workspace(id));
     if let Some(profile) = profile {
