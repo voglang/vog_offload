@@ -1,6 +1,8 @@
 use super::{
-    controlled_file, display, err, field, hex, lease_is_live, private_dir, read_receipt, Config,
+    controlled_file, display, err, field, hex, lease_is_live, logs, millis, private_dir,
+    read_receipt, Config,
 };
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -9,6 +11,33 @@ use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+pub(super) fn with_activity(control: &Path, mut view: Value) -> Value {
+    // The registry has already reconciled published receipts. Running or
+    // cancelling requires a live execution lease at that check.
+    let live = matches!(view["state"].as_str(), Some("running" | "cancelling"));
+    let (stdout_bytes, stdout_ms) = logs::observation(control, &view, logs::STDOUT);
+    let (stderr_bytes, stderr_ms) = logs::observation(control, &view, logs::STDERR);
+    let observed_ms = millis();
+    let end_ms = if live {
+        Some(observed_ms)
+    } else {
+        view["finished_ms"].as_u64()
+    };
+    let elapsed_ms = view["started_ms"]
+        .as_u64()
+        .zip(end_ms)
+        .and_then(|(start, end)| end.checked_sub(start));
+    view["activity"] = json!({
+        "observed_ms": observed_ms,
+        "elapsed_ms": elapsed_ms,
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
+        "last_output_ms": stdout_ms.max(stderr_ms),
+        "live": live,
+    });
+    view
+}
 
 pub(crate) fn local_status() -> Result<(), String> {
     let install = Path::new(crate::WORKER_INSTALL_DIR);

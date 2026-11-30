@@ -837,7 +837,8 @@ controller_status() {
                 "$installed_binary" __check-job-cancel >/dev/null 2>&1 &&
                 "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1 &&
-                "$installed_binary" __check-claude-profile >/dev/null 2>&1; then
+                "$installed_binary" __check-claude-profile >/dev/null 2>&1 &&
+                "$installed_binary" __check-job-activity >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -1373,6 +1374,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support the Claude broker'
     "$stage/voff" __check-claude-profile >/dev/null 2>&1 ||
         fail 'the supplied controller does not support submitted Claude profiles'
+    "$stage/voff" __check-job-activity >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support live job observations'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"

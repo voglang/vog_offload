@@ -49,7 +49,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
-| Submitter | `voff smoke watch` | Verify that a saved cursor recovers a failed job on reconnect. |
+| Submitter | `voff smoke watch` | Check live job activity and recover both a success and a failure on reconnect. |
 | Submitter | `voff smoke claude` | Send a small Claude request through the worker broker and verify its response. |
 | Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
@@ -197,6 +197,32 @@ credential source, protected paths, and Anthropic Messages endpoint.
 After a lost dispatch reply, repeat the original `voff exec` command
 with the same job ID. The receipt identifies the accepted profile by
 `policy_sha256`.
+
+## Check whether a job is active
+
+Run `voff status JOB_ID --host FGX` to inspect one job, or omit the ID to
+get the same observations for every job you submitted. Each row includes
+an `activity` object. Times ending in `_ms` use milliseconds.
+
+| Field | What it tells you |
+|---|---|
+| `live` | The worker confirmed the job controller held its execution lease when sampled. |
+| `observed_ms` | Worker clock time of that sample, in Unix epoch milliseconds. |
+| `elapsed_ms` | Time since execution started, or total execution time once the worker records a finish. |
+| `stdout_bytes`, `stderr_bytes` | Bytes observed on each stream. A zero count means the observed stream was empty. |
+| `last_output_ms` | Worker clock time when it last captured nonempty output on either stream. A quiet job can hold a live lease for its entire run. |
+
+Unavailable measurements are `null`. With a generated SSH pairing, the
+submitter saves successful status queries privately. If a later connection
+is refused, times out, or cannot resolve the worker, status can print its
+last observation with `stale: true` and exits nonzero. Read `activity.live`
+as of the saved observation. The row's `observation_gap_ms` measures time
+since the submitter received that status, using the submitter's clock.
+`last_contact_ms` records when the submitter last reached the worker in
+that query. `last_observation_age_ms` compares the worker sample time to
+the submitter's clock, so clock skew can affect it.
+Relay and custom SSH configurations can read live activity. Use
+`voff watch` after reconnect to recover intervening transitions.
 
 ## Catch up after a disconnect
 
@@ -363,9 +389,10 @@ Select one check with `voff smoke lifecycle`, `voff smoke isolation`,
 `voff smoke watch`, or `voff smoke claude`.
 With multiple paired workers, add `--host NAME`.
 
-The watch check saves a cursor and runs a synthetic job that exits
-with a known nonzero code. It reads the missed outcome from that cursor
-and checks that retrying yields the same event ID.
+The watch check runs two STANDARD jobs together. One stays quiet and
+succeeds. The other emits output and exits nonzero. The check inspects
+each job while it runs, reconnects with its saved event cursor, verifies
+both exits on replay, and collects and cleans both jobs.
 
 The isolation check stages two disposable jobs. Each job reads its own
 marker, writes a declared output, and tries to read the other job’s

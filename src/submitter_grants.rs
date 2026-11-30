@@ -244,7 +244,7 @@ fn ssh_setting(line: &str) -> Result<Option<(&str, &str)>, ()> {
     Ok(Some((key, value)))
 }
 
-fn paired_address(
+pub(crate) fn paired_address(
     path: &Path,
     contents: &str,
     alias: &str,

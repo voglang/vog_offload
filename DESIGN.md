@@ -557,8 +557,9 @@ voff smoke claude --host FGX
 The current suite includes lifecycle, workspace isolation, watch catch-up
 and the Claude check for configured, granted callers.
 Isolation checks a job’s own workspace and a known sibling input through
-the deployed launcher. The watch check recovers a terminal event from a saved
-cursor and verifies its identity on replay. Owner-home and control-directory checks are additional
+the deployed launcher. The watch check observes a quiet success and a job that emits output
+and fails. It recovers both terminal events from a saved cursor and
+verifies their identities on replay. Owner-home and control-directory checks are additional
 deployment acceptance criteria. Codex, GLM through Pi, and a provider group selection are planned.
 
 Include checks for transport and worker identity, a small real build,

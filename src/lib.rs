@@ -50,7 +50,7 @@ On the worker as administrator
   sudo voff worker authorize submitter --name NAME --mode llm [--preview]
   sudo voff worker revoke submitter --name NAME --mode llm [--preview]
 
-Status lists your jobs or inspects one JOB_ID. Jobs also lists your jobs.
+Status prints activity as JSON for one JOB_ID or all your jobs. Jobs also lists your jobs.
 Logs shows retained stdout and stderr for one job.
 Watch prints one page of your job events as JSON.
 Stage saves a directory snapshot. Discard removes a staged or cancelled snapshot and keeps its receipt.
@@ -77,7 +77,7 @@ Usage: voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLI
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
 standard jobs that verify access to their own inputs and denial of sibling reads.
-Watch recovers a synthetic job's exit from a saved cursor and verifies its output.
+Watch checks live activity and recovers two jobs' exits from a saved cursor.
 Claude sends one small request through the worker's Claude broker and verifies the
 reply. The full suite includes Claude when the worker offers you that route.
 
@@ -464,6 +464,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-homebrew-read-group"
                     | "__check-event-watch"
                     | "__check-claude-broker"
+                    | "__check-job-activity"
                     | "__check-claude-profile"
             ) =>
         {
@@ -756,6 +757,8 @@ mod tests {
         assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
+        assert!(run_args(&["__check-job-activity"]).is_ok());
+        assert!(run_args(&["__check-job-activity", "extra"]).is_err());
         assert!(run_args(&["__check-claude-profile"]).is_ok());
         assert!(run_args(&["__check-claude-profile", "extra"]).is_err());
         for (args, message) in [

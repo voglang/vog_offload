@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 pub(super) const LIMIT: usize = 16 * 1024;
 const HEADER_BYTES: usize = size_of::<u64>();
@@ -116,7 +117,7 @@ fn publish(snapshot: &Path, staging: &Path, total: u64, recent: &VecDeque<u8>) -
     Ok(file)
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
+fn open_log(path: &Path) -> Result<Option<(File, fs::Metadata)>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -135,6 +136,13 @@ fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
     {
         return Err("unsafe job log file".into());
     }
+    Ok(Some((file, metadata)))
+}
+
+fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let Some((file, _)) = open_log(path)? else {
+        return Ok(None);
+    };
     let mut data = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut data)
@@ -143,6 +151,56 @@ fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, String> {
         return Err("job log exceeds its retention limit".into());
     }
     Ok(Some(data))
+}
+
+fn output_modified_ms(metadata: &fs::Metadata) -> Option<u64> {
+    let age = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(age.as_millis()).ok()
+}
+
+fn sample(control: &Path, stream: Stream) -> Result<(Option<u64>, Option<u64>), String> {
+    if let Some((mut file, metadata)) = open_log(&control.join(stream.snapshot))? {
+        // Read only the count header. A single open descriptor pins both the
+        // header and its metadata to the same published snapshot.
+        let mut count = [0; HEADER_BYTES];
+        file.read_exact(&mut count).map_err(err)?;
+        let total = u64::from_be_bytes(count);
+        if metadata.len() != HEADER_BYTES as u64 + total.min(LIMIT as u64) {
+            return Err("job log snapshot length does not match its byte count".into());
+        }
+        let modified_ms = if total > 0 {
+            output_modified_ms(&metadata)
+        } else {
+            None
+        };
+        return Ok((Some(total), modified_ms));
+    }
+    if let Some((_, metadata)) = open_log(&control.join(stream.legacy))? {
+        let length = metadata.len();
+        if length > LIMIT as u64 {
+            return Err("job log exceeds its retention limit".into());
+        }
+        // Once a legacy prefix reaches its limit, the file cannot tell us
+        // whether capture discarded subsequent bytes.
+        let total = (length < LIMIT as u64).then_some(length);
+        let modified_ms = if length > 0 {
+            output_modified_ms(&metadata)
+        } else {
+            None
+        };
+        return Ok((total, modified_ms));
+    }
+    Ok((None, None))
+}
+
+pub(super) fn observation(
+    control: &Path,
+    receipt: &Value,
+    stream: Stream,
+) -> (Option<u64>, Option<u64>) {
+    let (sampled, last_output_ms) = sample(control, stream).unwrap_or((None, None));
+    let recorded = receipt[stream.receipt_count].as_u64();
+    (recorded.or(sampled), last_output_ms)
 }
 
 fn read_stream(control: &Path, receipt: &Value, stream: Stream) -> Result<Value, String> {

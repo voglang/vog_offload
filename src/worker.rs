@@ -852,14 +852,15 @@ fn list(registry: &Registry<'_>, submitter: &str) -> Result<Value, String> {
         let path = control.join("receipt.json");
         if !snapshot::exists(&path)? {
             if let Some(reservation) = snapshot::unpublished(config, submitter, id)? {
-                jobs.push(reservation);
+                jobs.push(status::with_activity(&control, reservation));
             }
             continue;
         }
         let value: Value = serde_json::from_reader(controlled_file(&path, false)?)
             .map_err(|e| format!("invalid receipt: {e}"))?;
         if value["submitter"] == submitter && value["worker"] == config.worker {
-            jobs.push(result(&registry.observe(submitter, id)?));
+            let receipt = registry.observe(submitter, id)?;
+            jobs.push(status::with_activity(&control, result(&receipt)));
         }
     }
     jobs.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -922,6 +923,7 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     let id = job_id(request)?;
     if op == "status" && !snapshot::exists(&config.control(id).join("receipt.json"))? {
         return snapshot::unpublished(config, submitter, id)?
+            .map(|reservation| status::with_activity(&config.control(id), reservation))
             .ok_or_else(|| "job is unavailable to this submitter and worker".into());
     }
     let receipt = registry.observe(submitter, id)?;
@@ -930,7 +932,7 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     }
     match op {
         "launch" => launch(&registry, id, request, receipt),
-        "status" => Ok(result(&receipt)),
+        "status" => Ok(status::with_activity(&config.control(id), result(&receipt))),
         "collect" => collect(&registry, id, receipt),
         "clean" => clean(&registry, id, request, receipt),
         "release" => release(&registry, submitter, id, request, receipt),
@@ -1736,11 +1738,24 @@ exec "$@"
         }
         assert_eq!(request(&fixture.policy, frame.as_slice()).unwrap(), receipt);
         let list = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
-        assert_eq!(list["jobs"], json!([receipt]));
-        assert_eq!(
-            dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap(),
-            receipt
-        );
+        let status = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        for mut view in [list["jobs"][0].clone(), status] {
+            let mut activity = view.as_object_mut().unwrap().remove("activity").unwrap();
+            assert!(activity
+                .as_object_mut()
+                .unwrap()
+                .remove("observed_ms")
+                .unwrap()
+                .is_u64());
+            assert_eq!(
+                activity,
+                json!({
+                    "elapsed_ms": null, "stdout_bytes": null, "stderr_bytes": null,
+                    "last_output_ms": null, "live": false,
+                })
+            );
+            assert_eq!(view, receipt);
+        }
         for op in ["launch", "collect", "clean", "release", "stage"] {
             assert!(
                 dispatch(
@@ -1796,16 +1811,23 @@ exec "$@"
         assert!(!config.workspace(id).exists());
         assert!(!config.control(id).join("receipt.json").exists());
         let status = json!({"v":1,"op":"status","id":id});
-        let provisional = dispatch(&config, &status).unwrap();
+        let mut provisional = dispatch(&config, &status).unwrap();
         assert_eq!(provisional["state"], "stage_interrupted");
         assert_eq!(provisional["manifest_sha256"], header["manifest_sha256"]);
         assert!(provisional["file_count"].is_null());
         assert!(provisional["snapshot_bytes"].is_null());
         let list = json!({"v":1,"op":"list"});
-        assert_eq!(
-            dispatch(&config, &list).unwrap()["jobs"],
-            json!([provisional])
-        );
+        let mut jobs = dispatch(&config, &list).unwrap()["jobs"].clone();
+        for view in [&mut provisional, &mut jobs[0]] {
+            assert_eq!(view["activity"]["live"], false);
+            assert!(view["activity"]
+                .as_object_mut()
+                .unwrap()
+                .remove("observed_ms")
+                .unwrap()
+                .is_u64());
+        }
+        assert_eq!(jobs, json!([provisional]));
 
         let mut other = fixture.config();
         other.configured_submitter = Some("other".into());
@@ -2306,6 +2328,123 @@ exec "$@"
         let visible = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
         assert!(visible["jobs"][0].get("stdout").is_none());
         assert!(visible["jobs"][0].get("input").is_none());
+    }
+
+    #[test]
+    fn status_samples_quiet_and_busy_running_jobs_without_recording_activity() {
+        use std::fs::FileTimes;
+        use std::time::Duration;
+
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let control = config.control(ID);
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        lock(&lease, true).unwrap();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        let started = millis().saturating_sub(500);
+        receipt["state"] = json!("running");
+        receipt["started_ms"] = json!(started);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        let saved = fs::read(control.join("receipt.json")).unwrap();
+        let events = watch(&config, None);
+        let status = json!({"v":1,"op":"status","id":ID});
+        let list = json!({"v":1,"op":"list"});
+
+        let stdout = logs::Capture::init(&control, logs::STDOUT).unwrap();
+        let stderr = logs::Capture::init(&control, logs::STDERR).unwrap();
+        let quiet = dispatch(&config, &status).unwrap();
+        let activity = &quiet["activity"];
+        assert_eq!(quiet["state"], "running");
+        assert_eq!(activity["live"], true);
+        assert_eq!(
+            activity["elapsed_ms"],
+            activity["observed_ms"].as_u64().unwrap() - started
+        );
+        assert_eq!(activity["stdout_bytes"], 0);
+        assert_eq!(activity["stderr_bytes"], 0);
+        assert!(activity["last_output_ms"].is_null());
+
+        let stderr_text = b"private stderr\n";
+        let count = logs::LIMIT + 31;
+        stdout.run(&vec![b'o'; count][..]).unwrap();
+        stderr.run(&stderr_text[..]).unwrap();
+        for (name, offset) in [("stdout.tail", 5), ("stderr.tail", 10)] {
+            File::open(control.join(name))
+                .unwrap()
+                .set_times(
+                    FileTimes::new()
+                        .set_modified(UNIX_EPOCH + Duration::from_millis(started + offset)),
+                )
+                .unwrap();
+        }
+        let listed = dispatch(&config, &list).unwrap();
+        let single = dispatch(&config, &status).unwrap();
+        for view in [&listed["jobs"][0], &single] {
+            assert_eq!(view["activity"]["live"], true);
+            assert_eq!(view["activity"]["stdout_bytes"], count);
+            assert_eq!(view["activity"]["stderr_bytes"], stderr_text.len());
+            assert_eq!(view["activity"]["last_output_ms"], started + 10);
+            assert!(!view.to_string().contains("private stderr"));
+        }
+        assert_eq!(read_receipt(&config, ID).unwrap().get("activity"), None);
+        assert_eq!(fs::read(control.join("receipt.json")).unwrap(), saved);
+        assert_eq!(watch(&config, None), events);
+        assert!(events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event.get("activity").is_none()));
+
+        drop(lease);
+        let stale = dispatch(&config, &status).unwrap();
+        assert_eq!(stale["state"], "uncertain");
+        assert_eq!(stale["activity"]["live"], false);
+        assert!(stale["activity"]["elapsed_ms"].is_null());
+    }
+
+    #[test]
+    fn status_ignores_unsafe_logs_and_preserves_known_final_counts() {
+        let fixture = Fixture::new();
+        let config = fixture.completed();
+        let control = config.control(ID);
+        let status = json!({"v":1,"op":"status","id":ID});
+        let legacy = control.join("stdout.log");
+        let outside = fixture.directory.join("private");
+        output_log(&outside).unwrap().write_all(b"private").unwrap();
+        for linked in [false, true] {
+            if linked {
+                fs::hard_link(&outside, &legacy).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&outside, &legacy).unwrap();
+            }
+            let view = dispatch(&config, &status).unwrap();
+            assert!(view["activity"]["stdout_bytes"].is_null());
+            assert!(view["activity"]["last_output_ms"].is_null());
+            fs::remove_file(&legacy).unwrap();
+        }
+
+        let legacy_file = output_log(&legacy).unwrap();
+        let count = logs::LIMIT as u64;
+        legacy_file.set_len(count).unwrap();
+        output_log(&control.join("stderr.tail"))
+            .unwrap()
+            .write_all(&7u64.to_be_bytes())
+            .unwrap();
+        let view = dispatch(&config, &status).unwrap();
+        assert!(view["activity"]["stdout_bytes"].is_null());
+        assert!(view["activity"]["stderr_bytes"].is_null());
+        assert!(view["activity"]["last_output_ms"].is_u64());
+
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["started_ms"] = json!(100);
+        receipt["finished_ms"] = json!(500);
+        receipt["stdout_bytes"] = json!(count + 20);
+        write_receipt(&control, &receipt).unwrap();
+        let final_status = dispatch(&config, &status).unwrap();
+        assert_eq!(final_status["activity"]["live"], false);
+        assert_eq!(final_status["activity"]["elapsed_ms"], 400);
+        assert_eq!(final_status["activity"]["stdout_bytes"], count + 20);
+        assert_eq!(fs::read(&outside).unwrap(), b"private");
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub(super) mod logs;
 mod nono;
 mod relay;
 pub(super) mod snapshot;
+mod status;
 pub(super) mod watch;
 mod watch_smoke;
 
@@ -459,7 +460,11 @@ fn ssh_command(route: &Route) -> Command {
 }
 
 fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
-    let mut child = ssh_command(route)
+    ssh_reply(&mut ssh_command(route), request).map_err(|error| error.message)
+}
+
+fn ssh_reply(command: &mut Command, request: &Value) -> Result<Value, status::TransportError> {
+    let mut child = command
         .spawn()
         .map_err(|e| io_error("start SSH", e))?;
     let request = format!("{request}\n");
@@ -472,18 +477,27 @@ fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
         .wait_with_output()
         .map_err(|e| io_error("wait for SSH", e))?;
     if !response.status.success() {
+        let unreachable = response.status.code() == Some(255)
+            && response.stdout.is_empty()
+            && std::str::from_utf8(&response.stderr)
+                .is_ok_and(|stderr| status::connection_unavailable(stderr.trim()));
         let diagnostic: String = String::from_utf8_lossy(&response.stderr)
             .chars()
             .take(500)
             .collect();
-        return Err(format!(
+        let message = format!(
             "SSH transport failed ({}): {:?}",
             response.status,
             diagnostic.trim()
-        ));
+        );
+        return Err(status::TransportError {
+            message,
+            unreachable,
+        });
     }
     written.map_err(|e| io_error("send SSH request", e))?;
-    serde_json::from_slice(&response.stdout).map_err(|e| format!("invalid SSH worker reply: {e}"))
+    serde_json::from_slice(&response.stdout)
+        .map_err(|e| status::TransportError::from(format!("invalid SSH worker reply: {e}")))
 }
 
 fn request(route: &Route, request: &Value) -> Result<Value, String> {
@@ -1355,6 +1369,7 @@ fn public_job(
             view.insert(field.into(), value.clone());
         }
     }
+    view.insert("activity".into(), status::public_activity(value)?);
     Ok(Value::Object(view))
 }
 
@@ -1617,31 +1632,7 @@ pub fn inspect(config: Option<&Path>, host: Option<&str>, job: Option<&str>) -> 
     if job.is_some_and(|id| !valid_id(id)) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
-    let Configured { route, .. } = resolve_config(config, host)?;
-    let mut transport = request;
-    let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
-    check_identity(&identity, &route, None)?;
-    let submitter = identity["submitter"]
-        .as_str()
-        .ok_or("missing authenticated submitter")?;
-    let view = if let Some(id) = job {
-        let value = result(rpc(
-            &mut transport,
-            &route,
-            json!({"v":1, "op":"status", "id":id}),
-        )?)?;
-        public_job(&value, &route, submitter, Some(id))?
-    } else {
-        let value = result(rpc(&mut transport, &route, json!({"v":1, "op":"list"}))?)?;
-        let rows = value["jobs"].as_array().ok_or("missing worker job list")?;
-        Value::Array(
-            rows.iter()
-                .map(|row| public_job(row, &route, submitter, None))
-                .collect::<Result<_, _>>()?,
-        )
-    };
-    println!("{view}");
-    Ok(())
+    status::inspect(&resolve_config(config, host)?, job)
 }
 
 #[cfg(test)]

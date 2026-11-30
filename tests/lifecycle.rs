@@ -220,7 +220,17 @@ printf 'verified stderr\n' >&2
     let replay = rpc(&config, execute.clone());
     assert_eq!(replay["argv"], argv);
     assert_eq!(replay["outputs"], outputs);
-    let complete = wait_exit(&config, FIRST);
+    let mut complete = wait_exit(&config, FIRST);
+    let activity = complete
+        .as_object_mut()
+        .unwrap()
+        .remove("activity")
+        .unwrap();
+    assert_eq!(activity["live"], false);
+    assert_eq!(
+        activity["elapsed_ms"],
+        complete["finished_ms"].as_u64().unwrap() - complete["started_ms"].as_u64().unwrap()
+    );
     assert_eq!(complete["mode"], "standard");
     assert!(complete.get("provider").is_none());
     assert_eq!(
