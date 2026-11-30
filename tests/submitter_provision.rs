@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
-const PROFILE_GENERATOR: &str = include_str!("../scripts/submitter-nono-profile");
 const VALIDATOR: &[u8] = include_bytes!("fixtures/submitter-nono-validator.sh");
 const NONO_CANDIDATES: &str = "/usr/bin/nono /opt/homebrew/bin/nono /usr/local/bin/nono";
 const MACHINE_NAME: &str = if cfg!(target_os = "macos") {
@@ -165,7 +164,7 @@ hostname() {
             .env("fixture_host_key", &self.host_key)
             .env("fixture_local_hostname", "fixture-mac")
             .env("fixture_short_hostname", "fixture-short")
-            .env("VOFF_SUBMITTER_PROFILE_SCRIPT", PROFILE_GENERATOR)
+            .env("VOFF_PROFILE_EXE", env!("CARGO_BIN_EXE_voff"))
             .args(["--noprofile", "--norc", "-c"])
             .arg(script)
             .arg("voff submitter provision");
@@ -251,7 +250,7 @@ hostname() {
         fs::set_permissions(public, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn profile_generator(&self) -> PathBuf {
+    fn legacy_profile_helper(&self) -> PathBuf {
         self.home.join(".local/libexec/voff/submitter-nono-profile")
     }
 
@@ -260,18 +259,9 @@ hostname() {
     }
 
     fn launcher_refresh(&self) -> Output {
-        self.isolated_command("/usr/bin/python3")
-            .env(
-                "PATH",
-                std::env::join_paths([
-                    self.root.join("fixture-bin"),
-                    PathBuf::from("/usr/bin"),
-                    PathBuf::from("/bin"),
-                ])
-                .unwrap(),
-            )
-            .arg("-I")
-            .arg(self.profile_generator())
+        self.isolated_command(env!("CARGO_BIN_EXE_voff"))
+            .args(["__submitter-profile", "--nono"])
+            .arg(self.root.join("fixture-bin/nono"))
             .arg("--install")
             .output()
             .unwrap()
@@ -328,7 +318,7 @@ fn file_stamp(path: &Path) -> (Vec<u8>, u64) {
 #[test]
 fn provisioning_installs_an_empty_profile_only_after_confirmation() {
     let fixture = Fixture::new();
-    let generator = fixture.profile_generator();
+    let legacy_helper = fixture.legacy_profile_helper();
     let profile = fixture.profile();
     let provision = || {
         let mut command = fixture.command();
@@ -338,9 +328,8 @@ fn provisioning_installs_an_empty_profile_only_after_confirmation() {
     let preview = provision().arg("--preview").output().unwrap();
     assert!(preview.status.success(), "{preview:?}");
     let plan = String::from_utf8_lossy(&preview.stdout);
-    for path in [&generator, &profile] {
-        assert!(plan.contains(path.to_str().unwrap()), "{plan}");
-    }
+    assert!(plan.contains(profile.to_str().unwrap()), "{plan}");
+    assert!(!plan.contains(legacy_helper.to_str().unwrap()), "{plan}");
 
     let declined = run_in_terminal(&mut provision(), b"n\n");
     assert!(declined.status.success(), "{declined:?}");
@@ -363,13 +352,11 @@ fn provisioning_installs_an_empty_profile_only_after_confirmation() {
 
     fixture.install_identity();
     assert_eq!(file_stamp(&launcher_profile), launcher);
-    assert_eq!(fs::read_to_string(&generator).unwrap(), PROFILE_GENERATOR);
-    for (path, mode) in [(&generator, 0o700), (&profile, 0o600)] {
-        assert_eq!(
-            fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            mode
-        );
-    }
+    assert!(!legacy_helper.exists());
+    assert_eq!(
+        fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     let generated = profile_contents(&profile);
     assert_eq!(generated["meta"]["name"], "voff-workers");
     assert_eq!(profile_manifest(&generated), "[]");
@@ -381,7 +368,6 @@ fn provisioning_installs_an_empty_profile_only_after_confirmation() {
     assert!(!fixture.home.join(".local/share").exists());
 
     let installed = [
-        generator,
         profile,
         fixture.binding_dir().join("submitter"),
         fixture.identity_dir().join("id_ed25519"),
@@ -403,11 +389,36 @@ fn provisioning_installs_an_empty_profile_only_after_confirmation() {
 fn provisioning_upgrades_a_saved_identity_and_pairing() {
     let fixture = Fixture::new();
     fixture.install_legacy_identity();
+    let legacy_helper = fixture.legacy_profile_helper();
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(legacy_helper.parent().unwrap())
+        .unwrap();
+    fs::write(
+        &legacy_helper,
+        b"#!/bin/sh\n# Installed by voff submitter provision\nexit 99\n",
+    )
+    .unwrap();
+    fs::set_permissions(&legacy_helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let profile = fixture.profile();
+    let refreshed = fixture.launcher_refresh();
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    let empty = fs::read_to_string(&profile).unwrap();
+    let (_, contents) = empty.split_once('\n').unwrap();
+    let old_profile = format!("// Generated by voff scripts/submitter-nono-profile\n{contents}");
+    fs::remove_file(&profile).unwrap();
+
+    let helper = file_stamp(&legacy_helper);
     let paired = run_in_terminal(&mut fixture.configured_route("legacy", "localhost"), b"y\n");
     assert!(paired.status.success(), "{paired:?}");
-    assert!(!fixture.profile_generator().exists());
-    assert!(!fixture.profile().exists());
     let pairing = fixture.home.join(".config/voff/legacy");
+    assert_eq!(
+        active_profile_workers(&profile),
+        json!([pairing.join("client.json")])
+    );
+    assert_eq!(file_stamp(&legacy_helper), helper);
     let client = read_client_config(&pairing);
     let state = fixture.home.join(".local/state/voff/legacy");
     let artifacts = fixture.home.join(".local/share/voff/legacy");
@@ -423,19 +434,24 @@ fn provisioning_upgrades_a_saved_identity_and_pairing() {
         let stamp = file_stamp(&path);
         (path, stamp)
     });
+    fs::write(&profile, old_profile).unwrap();
+    let stale_profile = file_stamp(&profile);
+    fs::remove_dir(&state).unwrap();
+    fs::remove_dir(&artifacts).unwrap();
+
     let preview = fixture.command().arg("--preview").output().unwrap();
     assert!(preview.status.success(), "{preview:?}");
     assert!(String::from_utf8_lossy(&preview.stdout).contains("fixture-operator"));
-    assert!(!fixture.profile_generator().exists());
-    assert!(!fixture.profile().exists());
     assert_deferred_directory(&client["state_dir"], &state);
     assert_deferred_directory(&client["artifact_dir"], &artifacts);
+    assert_eq!(file_stamp(&profile), stale_profile);
+    assert_eq!(file_stamp(&legacy_helper), helper);
 
     let provisioned = run_in_terminal(&mut fixture.command(), b"y\n");
     assert!(provisioned.status.success(), "{provisioned:?}");
-    assert!(fixture.profile_generator().is_file());
+    assert_eq!(file_stamp(&legacy_helper), helper);
     assert_eq!(
-        active_profile_workers(&fixture.profile()),
+        active_profile_workers(&profile),
         json!([pairing.join("client.json")])
     );
     assert_private_directory(&client["state_dir"], &state);
@@ -447,32 +463,26 @@ fn provisioning_upgrades_a_saved_identity_and_pairing() {
 
 #[test]
 fn provisioning_preserves_manual_conflicts_and_recovers_after_they_are_moved() {
-    for kind in ["helper", "profile-jsonc", "profile-json"] {
+    for extension in ["jsonc", "json"] {
         let fixture = Fixture::new();
         fixture.install_legacy_identity();
         let identity = fixture.identity_dir().join("id_ed25519");
         let original = file_stamp(&identity);
-        let manual = match kind {
-            "helper" => fixture.profile_generator(),
-            "profile-jsonc" => fixture.profile(),
-            "profile-json" => fixture.profile().with_extension("json"),
-            _ => unreachable!(),
-        };
+        let manual = fixture.profile().with_extension(extension);
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(manual.parent().unwrap())
             .unwrap();
         fs::write(&manual, b"manual configuration\n").unwrap();
-        let mode = if kind == "helper" { 0o700 } else { 0o600 };
-        fs::set_permissions(&manual, fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(&manual, fs::Permissions::from_mode(0o600)).unwrap();
         let conflicting = file_stamp(&manual);
 
         for refused in [
             fixture.command().arg("--preview").output().unwrap(),
             run_in_terminal(&mut fixture.command(), b"y\n"),
         ] {
-            assert!(!refused.status.success(), "{kind}: {refused:?}");
+            assert!(!refused.status.success(), "{extension}: {refused:?}");
             let error = String::from_utf8_lossy(&refused.stderr);
             assert!(error.contains(manual.to_str().unwrap()), "{error}");
             assert_eq!(file_stamp(&manual), conflicting);
@@ -482,7 +492,7 @@ fn provisioning_preserves_manual_conflicts_and_recovers_after_they_are_moved() {
         let backup = manual.with_extension("saved");
         fs::rename(&manual, &backup).unwrap();
         let repaired = run_in_terminal(&mut fixture.command(), b"y\n");
-        assert!(repaired.status.success(), "{kind}: {repaired:?}");
+        assert!(repaired.status.success(), "{extension}: {repaired:?}");
         assert_eq!(file_stamp(&backup), conflicting);
         assert_eq!(file_stamp(&identity), original);
         assert_eq!(active_profile_workers(&fixture.profile()), json!([]));
@@ -1368,20 +1378,10 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
 }
 
 #[test]
-fn legacy_pairing_only_writes_connection_files_when_xdg_storage_overlaps_config() {
-    for (shared_var, shared_field, separate_var, separate_field) in [
-        (
-            "XDG_STATE_HOME",
-            "state_dir",
-            "XDG_DATA_HOME",
-            "artifact_dir",
-        ),
-        (
-            "XDG_DATA_HOME",
-            "artifact_dir",
-            "XDG_STATE_HOME",
-            "state_dir",
-        ),
+fn legacy_identity_pairing_rejects_storage_overlapping_config_before_writes() {
+    for (shared_var, separate_var) in [
+        ("XDG_STATE_HOME", "XDG_DATA_HOME"),
+        ("XDG_DATA_HOME", "XDG_STATE_HOME"),
     ] {
         let fixture = Fixture::new();
         fixture.install_legacy_identity();
@@ -1389,28 +1389,19 @@ fn legacy_pairing_only_writes_connection_files_when_xdg_storage_overlaps_config(
         let separate = fixture.root.join("existing-storage-base");
         DirBuilder::new().mode(0o700).create(&separate).unwrap();
 
-        let applied = run_in_terminal(
+        let rejected = run_in_terminal(
             fixture
                 .configured_route("loopback", "localhost")
                 .env(shared_var, &config)
                 .env(separate_var, &separate),
             b"y\n",
         );
-        assert!(applied.status.success(), "{applied:?}");
-        let route = config.join("voff/loopback");
-        let client = read_client_config(&route);
-        assert_eq!(
-            client[shared_field].as_str().map(Path::new),
-            Some(route.as_path())
-        );
-        assert_deferred_directory(&client[separate_field], &separate.join("voff/loopback"));
+        assert!(!rejected.status.success(), "{rejected:?}");
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(error.contains("overlaps protected files"), "{error}");
+        assert!(!config.join("voff/loopback").exists());
+        assert!(!fixture.profile().exists());
         assert_eq!(fs::read_dir(&separate).unwrap().count(), 0);
-        let mut files: Vec<_> = fs::read_dir(&route)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        files.sort_unstable();
-        assert_eq!(files, ["client.json", "known_hosts", "ssh_config"]);
         assert!(!fixture.home.join(".local").exists());
     }
 }

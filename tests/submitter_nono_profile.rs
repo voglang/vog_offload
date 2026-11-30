@@ -129,18 +129,11 @@ impl Fixture {
     }
 
     fn generate(&self, args: &[&str]) -> Output {
-        let mut command = self.command(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/scripts/submitter-nono-profile"
-        ));
+        let mut command = self.command(env!("CARGO_BIN_EXE_voff"));
+        command.arg("__submitter-profile");
         let bin = self.0.join("fixture-bin");
         if bin.is_dir() {
-            let path = std::env::join_paths(
-                std::iter::once(bin)
-                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-            )
-            .unwrap();
-            command.env("PATH", path);
+            command.arg("--nono").arg(bin.join("nono"));
         }
         command.args(args).output().unwrap()
     }
@@ -422,7 +415,14 @@ fn nono_composes_the_installed_jsonc_by_name() {
     let fixture = Fixture::under(workspace);
     fixture.pair(FIRST, DOMAIN);
     fixture.pair(SECOND, "other.example.invalid");
+    let preview = fixture.generate(&["--check"]);
+    assert_success(&preview);
+    assert_eq!(preview.stdout, b"create\n");
+    assert!(!fixture.profile().exists());
     fixture.install();
+    let repeat = fixture.generate(&["--check"]);
+    assert_success(&repeat);
+    assert_eq!(repeat.stdout, b"keep\n");
     private_file(
         &fixture.profile().with_file_name("synthetic-base.jsonc"),
         br#"{

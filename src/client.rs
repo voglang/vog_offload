@@ -1347,7 +1347,7 @@ fn public_job(
     Ok(Value::Object(view))
 }
 
-fn provisioned_name(name: &str) -> bool {
+pub(crate) fn provisioned_name(name: &str) -> bool {
     // Match the worker directory names accepted by provision-submitter.
     let mut bytes = name.bytes();
     name.len() <= 120

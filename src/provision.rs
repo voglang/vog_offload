@@ -12,7 +12,6 @@ const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
 const CLAUDE_PROFILE: &str = include_str!("../scripts/claude-profile.json");
 const CLAUDE_TOKEN_READER: &str = include_str!("../scripts/read-claude-token.pl");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
-const SUBMITTER_PROFILE_SCRIPT: &str = include_str!("../scripts/submitter-nono-profile");
 
 fn shell(script: &str, command_name: &str) -> Command {
     let mut command = Command::new("/bin/bash");
@@ -75,7 +74,8 @@ pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> 
             "voff submitter provision"
         },
     );
-    command.env("VOFF_SUBMITTER_PROFILE_SCRIPT", SUBMITTER_PROFILE_SCRIPT);
+    let executable = env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
+    command.env("VOFF_PROFILE_EXE", &executable);
     if ["NONO_CAP_FILE", "NONO_PROXY_TOKEN"]
         .iter()
         .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
@@ -88,8 +88,6 @@ pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> 
         }
     }
     if pairing {
-        let executable =
-            env::current_exe().map_err(|error| format!("locate executable: {error}"))?;
         command.env("VOFF_PAIR_EXE", executable).arg("--route-only");
     } else {
         command.current_dir("/");

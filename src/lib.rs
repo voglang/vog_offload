@@ -8,6 +8,8 @@ mod local_address;
 mod nono_ssh;
 mod provision;
 mod snapshot;
+mod submitter_grants;
+mod submitter_profile;
 mod watch;
 mod worker;
 
@@ -610,6 +612,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn dispatch(args: Vec<OsString>) -> Result<(), String> {
     match args.as_slice() {
+        [cmd, opts @ ..] if cmd == "__submitter-profile" => return submitter_profile::run(opts),
         [role, action, opts @ ..] if role == "worker" && action == "provision" => {
             return provision::worker(opts);
         }
