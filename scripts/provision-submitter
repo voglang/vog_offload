@@ -20,6 +20,7 @@ discovery is unavailable or to choose the key explicitly.
 After the worker administrator approves the access request, pairing connects
 over pinned SSH and verifies the worker's reported name. Supply --worker NAME
 to require a particular name from that connection.
+Pairing refreshes the generated nono profile when it has been provisioned.
 Use --preview to inspect the plan. Preview also verifies the connection.
 Application requires confirmation. Run voff status --host NAME to verify access.
 EOF
@@ -28,7 +29,7 @@ EOF
     cat <<'EOF'
 Usage: voff submitter provision [--name NAME] [--preview]
 
-Run as the regular user on the submitting machine to create its local identity.
+Run as the regular user to set up the submitter identity and nono profile.
 In a terminal, provisioning asks for the submitter name on first run unless you pass
 --name. Press Return to use the local hostname. Without a terminal, the
 hostname is the default. Reruns keep the saved name and key.
@@ -144,6 +145,11 @@ ssh_parent=$home/.ssh
 identity_dir=$ssh_parent/voff
 identity=$identity_dir/id_ed25519
 public_key=$identity.pub
+profile_helper_dir=$home/.local/libexec/voff
+profile_helper=$profile_helper_dir/submitter-nono-profile
+profile_path=$config_parent/nono/profiles/voff-workers.jsonc
+profile_marker='# Installed by voff submitter provision'
+profile_enabled=false
 if "$route_only"; then
     state_parent=$(xdg_base XDG_STATE_HOME .local/state)
     data_parent=$(xdg_base XDG_DATA_HOME .local/share)
@@ -164,30 +170,49 @@ owned_path() {
         [[ -f "$path" ]] || fail "expected regular file at $path"
     fi
     if [[ "$platform" == Darwin ]]; then
-        permissions=$(stat -f '%u %Lp' "$path") || fail "could not check permissions at $path"
+        permissions=$(stat -f '%u %Op' "$path") || fail "could not check permissions at $path"
     else
         permissions=$(stat -c '%u %a' "$path") || fail "could not check permissions at $path"
     fi
     read -r actual_owner mode <<< "$permissions"
-    [[ "$actual_owner" == "$owner" ]] || fail "unexpected owner of $path"
+    printf -v mode '%o' "$((8#$mode & 07777))"
+    if [[ "$owner" == trusted ]]; then
+        [[ "$actual_owner" == "$uid" || "$actual_owner" == 0 ]] || fail "unexpected owner of $path"
+    else
+        [[ "$actual_owner" == "$owner" ]] || fail "unexpected owner of $path"
+    fi
     case "$access" in
         owner-write)
             (( (8#$mode & 022) == 0 )) || fail "group or other accounts can write to $path" ;;
+        trusted-ancestor)
+            # Root-owned sticky directories protect their entries from
+            # replacement by a different ordinary user.
+            if [[ "$actual_owner" != 0 ]] || (( (8#$mode & 01000) == 0 )); then
+                (( (8#$mode & 022) == 0 )) || fail "group or other accounts can write to $path"
+            fi ;;
         *) [[ "$mode" == "$access" ]] || fail "expected mode $access on $path" ;;
     esac
     if [[ "$platform" == Darwin ]]; then
         listing=$(ls -led "$path") || fail "could not check ACLs at $path"
-        if [[ "$access" == owner-write ]]; then
+        if [[ "$access" == owner-write || "$access" == trusted-ancestor ]]; then
             if printf '%s\n' "$listing" | grep -Eq '^[[:space:]]*[0-9]+:.*[[:space:]]allow[[:space:]]'; then
                 fail "review the access control list granting access at $path"
             fi
         else
             [[ "$listing" != *$'\n'* ]] || fail "remove the access control list from $path before continuing"
         fi
-    elif [[ "$access" != owner-write ]]; then
+    elif [[ "$access" != owner-write && "$access" != trusted-ancestor ]]; then
         listing=$(ls -ld "$path") || fail "could not check ACLs at $path"
         [[ "${listing:10:1}" != '+' ]] || fail "remove the access control list from $path before continuing"
     fi
+}
+
+check_trusted_ancestors() {
+    local parent=${1%/*}
+    [[ -n "$parent" ]] || return 0
+    check_trusted_ancestors "$parent"
+    present "$parent" || return 0
+    owned_path "$parent" directory trusted trusted-ancestor
 }
 
 key_fields() {
@@ -246,12 +271,21 @@ render_submitter() {
     printf '%s\n' "$submitter"
 }
 
+check_writable_parent() {
+    local parent=${1%/*}
+    parent=${parent:-/}
+    if present "$parent"; then
+        [[ -w "$parent" && -x "$parent" ]] || fail "cannot write in $parent"
+    fi
+}
+
 plan_directory() {
     local path=$1 access=$2
     if present "$path"; then
         owned_path "$path" directory "$uid" "$access"
         printf '  Keep directory %s\n' "$path"
     else
+        check_writable_parent "$path"
         printf '  Create private directory %s\n' "$path"
         changes=true
     fi
@@ -269,6 +303,7 @@ plan_file() {
         check_content "$path" "$render"
         printf '  Keep %s\n' "$path"
     else
+        check_writable_parent "$path"
         printf '  Create %s\n' "$path"
         changes=true
     fi
@@ -327,6 +362,8 @@ begin_stage() {
 }
 
 check_identity_dirs() {
+    check_trusted_ancestors "$home"
+    check_trusted_ancestors "$config_parent"
     owned_path "$home" directory "$uid" owner-write
     if present "$config_parent"; then owned_path "$config_parent" directory "$uid" owner-write; fi
     if present "$offload_parent"; then owned_path "$offload_parent" directory "$uid" owner-write; fi
@@ -352,6 +389,9 @@ choose_submitter_name() {
         return
     fi
     if present "$identity"; then
+        if [[ "${VOFF_PROVISION_NONO_SESSION-}" == 1 ]]; then
+            fail "could not read the saved submitter name at $submitter_binding in this session. Run voff submitter provision in a trusted terminal"
+        fi
         fail "the key at $identity has no saved submitter name. Restore $submitter_binding from backup"
     fi
     if [[ -n "$submitter" ]]; then return; fi
@@ -386,7 +426,168 @@ check_missing_key() {
     fi
 }
 
+find_profile_tools() {
+    local candidate
+    profile_python=''
+    for candidate in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+        if [[ -f "$candidate" && -x "$candidate" ]] && HOME=$home "$candidate" -I -B -c \
+            'import sys; raise SystemExit(sys.version_info < (3, 9))' </dev/null >/dev/null 2>&1; then
+            profile_python=$candidate
+            break
+        fi
+    done
+    [[ -n "$profile_python" ]] || fail 'install Python 3.9 or later to generate the nono profile'
+    for candidate in /usr/bin/nono /opt/homebrew/bin/nono /usr/local/bin/nono; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            profile_nono=$candidate
+            return
+        fi
+    done
+    for candidate in "$home/.local/bin/nono" "$home/.cargo/bin/nono"; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then
+            check_trusted_ancestors "$candidate"
+            owned_path "$candidate" file "$uid" owner-write
+            profile_nono=$candidate
+            return
+        fi
+    done
+    fail 'install nono to validate the generated profile (on macOS, run brew install nono)'
+}
+
+render_profile_helper() {
+    printf '%s' "$VOFF_SUBMITTER_PROFILE_SCRIPT"
+}
+
+check_profile_helper_dirs() {
+    check_trusted_ancestors "$profile_helper"
+    validate_existing_directory "$home/.local" owner-write
+    validate_existing_directory "$home/.local/libexec" owner-write
+    validate_existing_directory "$profile_helper_dir" 700
+}
+
+profile_helper_record() {
+    local metadata device inode links hash header marker digest
+    local hasher=(shasum -a 256)
+    if ! present "$profile_helper"; then
+        printf 'missing\n'
+        return
+    fi
+    owned_path "$profile_helper" file "$uid" 700
+    if [[ "$platform" == Darwin ]]; then
+        metadata=$(stat -f '%d %i %l' "$profile_helper") || fail "could not check $profile_helper"
+    else
+        metadata=$(stat -c '%d %i %h' "$profile_helper") || fail "could not check $profile_helper"
+        if command -v sha256sum >/dev/null; then hasher=(sha256sum); fi
+    fi
+    read -r device inode links <<< "$metadata"
+    [[ "$links" == 1 ]] || fail "expected a single link to $profile_helper"
+    digest=$("${hasher[@]}" < "$profile_helper") || fail "could not hash $profile_helper"
+    read -r hash _ <<< "$digest"
+    # Recognize both exact versions of the previous manually installed generator.
+    case "$hash" in
+        af65fbafbffccaf90b71a40d4298786566c5ba58dfab5b369f12629faad6866b) ;;
+        0dd35b2615874f5e2506d19d53b8fcbe93ca65fe27ae34aca92521aaefa62152) ;;
+        *)
+            { IFS= read -r header && IFS= read -r marker; } < "$profile_helper" &&
+                [[ "$header" == '#!'* && "$marker" == "$profile_marker" ]] ||
+                fail "refusing to replace the existing file at $profile_helper. Move it aside and rerun voff submitter provision" ;;
+    esac
+    printf '%s %s %s\n' "$device" "$inode" "$hash"
+}
+
+plan_profile_helper() {
+    check_profile_helper_dirs
+    planned_helper=$(profile_helper_record) || exit 1
+    plan_directory "$home/.local" owner-write
+    plan_directory "$home/.local/libexec" owner-write
+    plan_directory "$profile_helper_dir" 700
+    if [[ "$planned_helper" == missing ]]; then
+        printf '  Install trusted profile generator at %s\n' "$profile_helper"
+        changes=true
+    elif cmp -s "$profile_helper" <(render_profile_helper); then
+        printf '  Keep trusted profile generator at %s\n' "$profile_helper"
+    else
+        printf '  Update trusted profile generator at %s\n' "$profile_helper"
+        changes=true
+    fi
+}
+
+check_planned_profile_helper() {
+    local current_helper
+    check_profile_helper_dirs
+    current_helper=$(profile_helper_record) || exit 1
+    [[ "$current_helper" == "$planned_helper" ]] || fail "the profile generator at $profile_helper changed after preview. Run this command again"
+}
+
+install_profile_helper() (
+    local pending
+    check_planned_profile_helper
+    install_directory "$home/.local" owner-write
+    install_directory "$home/.local/libexec" owner-write
+    install_directory "$profile_helper_dir" 700
+    if cmp -s "$profile_helper" <(render_profile_helper); then return; fi
+    begin_stage "$profile_helper_dir"
+    pending=$stage/submitter-nono-profile
+    render_profile_helper > "$pending"
+    chmod 700 "$pending"
+    check_planned_profile_helper
+    HOME=$home "$profile_python" -I -B -c '
+import fcntl, hashlib, os, stat, sys
+
+pending, destination, expected = sys.argv[1:]
+directory, name = os.path.split(destination)
+parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    fcntl.flock(parent, fcntl.LOCK_EX)
+    if expected == "missing":
+        os.link(pending, name, dst_dir_fd=parent)
+        os.unlink(pending)
+    else:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as current:
+            details = os.fstat(current.fileno())
+            if (not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid()
+                or stat.S_IMODE(details.st_mode) != 0o700 or details.st_nlink != 1):
+                raise ValueError("unexpected file ownership or permissions")
+            digest = hashlib.sha256(current.read()).hexdigest()
+            if f"{details.st_dev} {details.st_ino} {digest}" != expected:
+                raise ValueError("the profile generator changed after preview")
+        os.replace(pending, name, dst_dir_fd=parent)
+except (OSError, ValueError) as error:
+    sys.exit(str(error))
+finally:
+    os.close(parent)
+' "$pending" "$profile_helper" "$planned_helper" </dev/null ||
+        fail "could not publish the profile generator at $profile_helper. Run voff submitter provision to retry"
+    profile_helper_record >/dev/null
+    cmp -s "$profile_helper" <(render_profile_helper) || fail "could not install the profile generator at $profile_helper"
+)
+
+run_profile_generator() {
+    HOME=$home XDG_CONFIG_HOME=$config_parent "$profile_python" -I -B -c "$VOFF_SUBMITTER_PROFILE_SCRIPT" \
+        --generator-path "$profile_helper" --nono "$profile_nono" "$@" </dev/null
+}
+
+plan_profile() {
+    local status action
+    status=$(run_profile_generator --check "$@") || fail 'could not plan the generated nono profile'
+    case "$status" in
+        create) action=Create ;;
+        update) action=Update ;;
+        repair) action='Repair writable storage for' ;;
+        keep) action=Keep ;;
+        *) fail 'unexpected result from nono profile check' ;;
+    esac
+    printf '  %s %s\n' "$action" "$profile_path"
+    if [[ "$status" != keep ]]; then changes=true; fi
+}
+
+refresh_profile() {
+    run_profile_generator --install || fail 'could not refresh the nono profile. Run voff submitter provision to retry'
+}
+
 setup_identity() {
+    local repair_public_key=()
     check_identity_dirs
     choose_submitter_name
 
@@ -407,10 +608,24 @@ setup_identity() {
         changes=true
     fi
     plan_file "$public_key" render_public_key
+    if [[ -n "${VOFF_SUBMITTER_PROFILE_SCRIPT-}" ]]; then
+        profile_enabled=true
+        plan_profile_helper
+        find_profile_tools
+        if present "$identity" && ! present "$public_key"; then
+            repair_public_key=(--repair-public-key)
+        fi
+        plan_profile ${repair_public_key[@]+"${repair_public_key[@]}"}
+    fi
 
     if confirm_changes; then
         check_identity_dirs
         choose_submitter_name
+        if "$profile_enabled"; then
+            check_planned_profile_helper
+            run_profile_generator --check ${repair_public_key[@]+"${repair_public_key[@]}"} >/dev/null ||
+                fail 'could not recheck the nono profile before applying the plan'
+        fi
         prepare_base install_directory "$config_parent"
         install_directory "$offload_parent" owner-write
         install_directory "$binding_dir" 700
@@ -429,16 +644,26 @@ setup_identity() {
         fi
         check_private_key
         install_file "$public_key" render_public_key
+        if "$profile_enabled"; then
+            install_profile_helper
+            refresh_profile
+        fi
         printf '\nSubmitter identity is ready.\n'
     fi
     printf '\nSubmitter name: %s\nPublic key: %s\n' "$submitter" "$public_key"
     printf 'Run voff submitter share-key to create an access request for the worker administrator.\n'
     printf 'After approval, run voff submitter pair worker on this machine.\n'
+    if "$profile_enabled" && ! "$preview"; then
+        printf 'For nocc, include voff-workers in native-agents.jsonc and start a new session.\n'
+    fi
 }
 
 check_route_identity() {
     check_identity_dirs
     if ! present "$submitter_binding" || ! present "$identity" || ! present "$public_key"; then
+        if [[ "${VOFF_PROVISION_NONO_SESSION-}" == 1 ]]; then
+            fail 'could not read the complete submitter identity in this session. Run voff submitter pair worker in a trusted terminal'
+        fi
         fail 'no complete submitter identity. Run voff submitter provision first'
     fi
     read_submitter
@@ -545,6 +770,7 @@ validate_route_storage() {
 
 add_route() {
     local alias setup state artifacts known_hosts ssh_config client_config pinned_key host_key_source fingerprint endpoint reported_worker discovery_address=
+    local candidate=()
     check_route_identity
     prompt_missing address 'missing --address HOST' 'Worker address (e.g. 127.0.0.1 or buildbox.example-tailnet.ts.net)'
     if [[ "$address" == localhost ]]; then address=127.0.0.1; fi
@@ -582,9 +808,22 @@ add_route() {
     plan_file "$known_hosts" render_known_hosts
     plan_file "$ssh_config" render_ssh_config
     plan_file "$client_config" render_client_config
+    if [[ -n "${VOFF_SUBMITTER_PROFILE_SCRIPT-}" ]] && present "$profile_helper"; then
+        profile_enabled=true
+        check_profile_helper_dirs
+        planned_helper=$(profile_helper_record) || exit 1
+        find_profile_tools
+        candidate=(--candidate "$worker" "$(render_client_config)" "$(render_ssh_config)")
+        plan_profile "${candidate[@]}"
+    fi
 
     if confirm_changes; then
         check_route_identity
+        if "$profile_enabled"; then
+            check_planned_profile_helper
+            run_profile_generator --check "${candidate[@]}" >/dev/null ||
+                fail 'could not recheck the nono profile before saving the pairing'
+        fi
         install_directory "$setup" 700
         reject_per_worker_identity
         begin_stage "$setup"
@@ -593,10 +832,16 @@ add_route() {
         ssh -G -T -F "$ssh_config" "$alias" </dev/null >/dev/null || fail "OpenSSH could not read $ssh_config"
         install_file "$client_config" render_client_config
         printf '\nSaved pairing for submitter %s and worker %s on this machine.\n' "$submitter" "$worker"
+        if "$profile_enabled"; then refresh_profile; fi
     fi
     if "$preview"; then
         printf '\nPreview only. No changes applied.\n'
         return
+    fi
+    if "$profile_enabled"; then
+        printf '\nStart a new nono session to use updated worker grants.\n'
+    elif [[ -n "${VOFF_SUBMITTER_PROFILE_SCRIPT-}" ]]; then
+        printf '\nRun voff submitter provision to install or refresh the nono profile.\n'
     fi
     printf '\nRun voff status --host %q to list your jobs on this worker.\n' "$worker"
 }

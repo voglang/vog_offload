@@ -1248,9 +1248,19 @@ fn worker_reprovisions_the_shipped_0_1_4_lifecycle_recipe() {
 #[test]
 fn worker_provision_previews_and_declines_apply_at_eof() {
     let fixture = WorkerFixture::new();
+    let submitter_home = fixture.root.join("submitter-home");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&submitter_home)
+        .unwrap();
     let run = |extra: &[&str]| {
         fixture
             .configured_command()
+            .env("HOME", &submitter_home)
+            .env("XDG_CONFIG_HOME", submitter_home.join("config"))
+            .env("XDG_STATE_HOME", submitter_home.join("state"))
+            .env("XDG_DATA_HOME", submitter_home.join("data"))
+            .env("XDG_CACHE_HOME", submitter_home.join("cache"))
             .args(extra)
             .stdin(Stdio::null())
             .output()
@@ -1288,6 +1298,7 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     );
     assert!(plan.contains("Preview only"), "{plan}");
     assert!(!plan.contains("Apply this plan?"), "{plan}");
+    assert!(!plan.contains("voff-workers.jsonc"), "{plan}");
 
     let apply = run(&[]);
     assert!(apply.status.success(), "{apply:?}");
@@ -1300,6 +1311,7 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     assert!(output.contains("Apply this plan?"), "{output}");
     assert!(output.contains("No changes applied."), "{output}");
     assert!(!fixture.install().exists());
+    assert_eq!(fs::read_dir(submitter_home).unwrap().count(), 0);
     assert_eq!(fixture.ssh_members(), INITIAL_SSH_MEMBERS);
     assert_eq!(fixture.ssh_edits(), 0);
 }

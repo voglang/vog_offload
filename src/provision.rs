@@ -12,6 +12,7 @@ const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
 const CLAUDE_PROFILE: &str = include_str!("../scripts/claude-profile.json");
 const CLAUDE_TOKEN_READER: &str = include_str!("../scripts/read-claude-token.pl");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
+const SUBMITTER_PROFILE_SCRIPT: &str = include_str!("../scripts/submitter-nono-profile");
 
 fn shell(script: &str, command_name: &str) -> Command {
     let mut command = Command::new("/bin/bash");
@@ -74,6 +75,13 @@ pub(crate) fn submitter(args: &[OsString], pairing: bool) -> Result<(), String> 
             "voff submitter provision"
         },
     );
+    command.env("VOFF_SUBMITTER_PROFILE_SCRIPT", SUBMITTER_PROFILE_SCRIPT);
+    if ["NONO_CAP_FILE", "NONO_PROXY_TOKEN"]
+        .iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        command.env("VOFF_PROVISION_NONO_SESSION", "1");
+    }
     for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
         if let Some(value) = env::var_os(name) {
             command.env(name, value);

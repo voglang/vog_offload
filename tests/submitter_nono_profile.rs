@@ -15,6 +15,7 @@ const FIRST: &str = "fixture-A";
 const SECOND: &str = "fixture-B";
 const DOMAIN: &str = "worker.example.invalid";
 const PORT: u16 = 22;
+const VALIDATOR: &[u8] = include_bytes!("fixtures/submitter-nono-validator.sh");
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
 struct Fixture(PathBuf);
@@ -122,7 +123,8 @@ impl Fixture {
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.config())
             .env("XDG_STATE_HOME", self.0.join("state"))
-            .env("XDG_DATA_HOME", self.0.join("data"));
+            .env("XDG_DATA_HOME", self.0.join("data"))
+            .env("XDG_CACHE_HOME", self.0.join("cache"));
         command
     }
 
@@ -147,18 +149,7 @@ impl Fixture {
         let bin = self.0.join("fixture-bin");
         private_dir(&bin);
         let program = bin.join("nono");
-        private_file(
-            &program,
-            br#"#!/bin/sh
-set -eu
-[ "$#" = 4 ]
-[ "$1:$2:$3" = profile:validate:--strict ]
-[ -s "$4" ]
-[ "${4%/*}" = "$XDG_CONFIG_HOME/nono/profiles" ]
-case ${4##*/} in .voff-workers.*.pending) ;; *) exit 43 ;; esac
-[ ! -e "$HOME/reject-profile" ] || exit 42
-"#,
-        );
+        private_file(&program, VALIDATOR);
         fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
     }
 

@@ -3,14 +3,18 @@
 mod common;
 
 use common::run_in_terminal;
+use serde_json::{json, Value};
 use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+const PROFILE_GENERATOR: &str = include_str!("../scripts/submitter-nono-profile");
+const VALIDATOR: &[u8] = include_bytes!("fixtures/submitter-nono-validator.sh");
+const NONO_CANDIDATES: &str = "/usr/bin/nono /opt/homebrew/bin/nono /usr/local/bin/nono";
 const MACHINE_NAME: &str = if cfg!(target_os = "macos") {
     "fixture-mac"
 } else {
@@ -41,14 +45,19 @@ impl Fixture {
             .create(home.join(".ssh"))
             .unwrap();
         fs::write(home.join(".ssh/config"), "personal SSH config\n").unwrap();
-        let output = Command::new("/usr/bin/ssh-keygen")
+        let fixture = Self {
+            host_key: root.join("host.pub"),
+            root,
+            home,
+        };
+        let output = fixture
+            .isolated_command("/usr/bin/ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(root.join("host"))
+            .arg(fixture.root.join("host"))
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        let host_key = root.join("host.pub");
-        let helper = root.join("discover");
+        let helper = fixture.root.join("discover");
         fs::write(
             &helper,
             r#"#!/bin/bash
@@ -94,11 +103,12 @@ printf '%s\n' "$fixture_discovered_worker"
         )
         .unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        Self {
-            root,
-            home,
-            host_key,
-        }
+        let tools = fixture.root.join("fixture-bin");
+        DirBuilder::new().mode(0o700).create(&tools).unwrap();
+        let nono = tools.join("nono");
+        fs::write(&nono, VALIDATOR).unwrap();
+        fs::set_permissions(nono, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture
     }
 
     fn command(&self) -> Command {
@@ -116,7 +126,12 @@ hostname() {
     printf '%s\n' "$fixture_short_hostname"
 }
 "#;
-        let script = include_str!("../scripts/provision-submitter")
+        let script = include_str!("../scripts/provision-submitter");
+        assert!(
+            script.contains(NONO_CANDIDATES),
+            "fixture must replace nono discovery"
+        );
+        let script = script
             .replacen(r#""$uid" != 0 && "#, "", 1)
             .replacen(
                 "host_key=/etc/ssh/ssh_host_ed25519_key.pub",
@@ -132,7 +147,8 @@ hostname() {
                 r#"owned_path "$host_key" file 0 owner-write"#,
                 r#"owned_path "$host_key" file "$uid" owner-write"#,
                 1,
-            );
+            )
+            .replacen(NONO_CANDIDATES, r#""$fixture_root/fixture-bin/nono""#, 1);
         let (setup, remainder) = script.split_once("\npresent() {").unwrap();
         let script = format!(
             "{machine_fixture}\n{setup}\n\
@@ -142,18 +158,30 @@ hostname() {
              done\n\
              present() {{{remainder}"
         );
-        let mut command = Command::new("/bin/bash");
+        let mut command = self.isolated_command("/bin/bash");
         command
-            .current_dir(&self.root)
-            .env_clear()
             .env("fixture_root", &self.root)
             .env("fixture_home", &self.home)
             .env("fixture_host_key", &self.host_key)
             .env("fixture_local_hostname", "fixture-mac")
             .env("fixture_short_hostname", "fixture-short")
+            .env("VOFF_SUBMITTER_PROFILE_SCRIPT", PROFILE_GENERATOR)
             .args(["--noprofile", "--norc", "-c"])
             .arg(script)
             .arg("voff submitter provision");
+        command
+    }
+
+    fn isolated_command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(&self.root)
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("XDG_STATE_HOME", self.home.join(".local/state"))
+            .env("XDG_DATA_HOME", self.home.join(".local/share"))
+            .env("XDG_CACHE_HOME", self.home.join(".cache"));
         command
     }
 
@@ -186,6 +214,69 @@ hostname() {
         assert!(applied.status.success(), "{applied:?}");
     }
 
+    fn install_legacy_identity(&self) {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(self.binding_dir())
+            .unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .create(self.identity_dir())
+            .unwrap();
+        let binding = self.binding_dir().join("submitter");
+        fs::write(&binding, "fixture-operator\n").unwrap();
+        fs::set_permissions(binding, fs::Permissions::from_mode(0o600)).unwrap();
+        let key = self.identity_dir().join("id_ed25519");
+        let generated = self
+            .isolated_command("/usr/bin/ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "voff-fixture-operator",
+                "-f",
+            ])
+            .arg(&key)
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+        let public = key.with_extension("pub");
+        let public_text = fs::read_to_string(&public).unwrap();
+        let fields: Vec<_> = public_text.split_whitespace().take(2).collect();
+        fs::write(&public, format!("{} {}\n", fields[0], fields[1])).unwrap();
+        fs::set_permissions(public, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn profile_generator(&self) -> PathBuf {
+        self.home.join(".local/libexec/voff/submitter-nono-profile")
+    }
+
+    fn profile(&self) -> PathBuf {
+        self.home.join(".config/nono/profiles/voff-workers.jsonc")
+    }
+
+    fn launcher_refresh(&self) -> Output {
+        self.isolated_command("/usr/bin/python3")
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    self.root.join("fixture-bin"),
+                    PathBuf::from("/usr/bin"),
+                    PathBuf::from("/bin"),
+                ])
+                .unwrap(),
+            )
+            .arg("-I")
+            .arg(self.profile_generator())
+            .arg("--install")
+            .output()
+            .unwrap()
+    }
+
     fn identity_dir(&self) -> PathBuf {
         self.home.join(".ssh/voff")
     }
@@ -205,6 +296,318 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+fn profile_contents(path: &Path) -> Value {
+    let contents = fs::read_to_string(path).unwrap();
+    assert!(contents.starts_with("// Generated by voff"), "{contents}");
+    let json = contents
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&json).unwrap()
+}
+
+const MANIFEST: &str = "VOFF_NONO_CLIENT_CONFIGS";
+
+fn profile_manifest(profile: &Value) -> &str {
+    profile["environment"]["set_vars"][MANIFEST]
+        .as_str()
+        .unwrap()
+}
+
+fn active_profile_workers(path: &Path) -> Value {
+    serde_json::from_str(profile_manifest(&profile_contents(path))).unwrap()
+}
+
+fn file_stamp(path: &Path) -> (Vec<u8>, u64) {
+    (fs::read(path).unwrap(), fs::metadata(path).unwrap().ino())
+}
+
+#[test]
+fn provisioning_installs_an_empty_profile_only_after_confirmation() {
+    let fixture = Fixture::new();
+    let generator = fixture.profile_generator();
+    let profile = fixture.profile();
+    let provision = || {
+        let mut command = fixture.command();
+        command.args(["--name", "fixture-operator"]);
+        command
+    };
+    let preview = provision().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    for path in [&generator, &profile] {
+        assert!(plan.contains(path.to_str().unwrap()), "{plan}");
+    }
+
+    let declined = run_in_terminal(&mut provision(), b"n\n");
+    assert!(declined.status.success(), "{declined:?}");
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("No changes applied"));
+    let cancelled = run_in_terminal(&mut provision(), b"");
+    assert!(!cancelled.status.success(), "{cancelled:?}");
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("awaiting confirmation"));
+    assert!(!fixture.home.join(".config").exists());
+    assert!(!fixture.home.join(".local").exists());
+    assert!(!fixture.identity_dir().exists());
+
+    let launcher_profile = profile.with_file_name("native-agents.jsonc");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(launcher_profile.parent().unwrap())
+        .unwrap();
+    fs::write(&launcher_profile, b"{\"extends\": \"default\"}\n").unwrap();
+    let launcher = file_stamp(&launcher_profile);
+
+    fixture.install_identity();
+    assert_eq!(file_stamp(&launcher_profile), launcher);
+    assert_eq!(fs::read_to_string(&generator).unwrap(), PROFILE_GENERATOR);
+    for (path, mode) in [(&generator, 0o700), (&profile, 0o600)] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+    let generated = profile_contents(&profile);
+    assert_eq!(generated["meta"]["name"], "voff-workers");
+    assert_eq!(profile_manifest(&generated), "[]");
+    assert_eq!(generated["network"]["allow_domain"], json!([]));
+    for name in ["read_file", "allow", "bypass_protection"] {
+        assert_eq!(generated["filesystem"][name], json!([]));
+    }
+    assert!(!fixture.home.join(".local/state").exists());
+    assert!(!fixture.home.join(".local/share").exists());
+
+    let installed = [
+        generator,
+        profile,
+        fixture.binding_dir().join("submitter"),
+        fixture.identity_dir().join("id_ed25519"),
+        fixture.identity_dir().join("id_ed25519.pub"),
+    ]
+    .map(|path| {
+        let stamp = file_stamp(&path);
+        (path, stamp)
+    });
+    let repeated = provision().output().unwrap();
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes needed"));
+    for (path, stamp) in installed {
+        assert_eq!(file_stamp(&path), stamp, "{}", path.display());
+    }
+}
+
+#[test]
+fn provisioning_upgrades_a_saved_identity_and_pairing() {
+    let fixture = Fixture::new();
+    fixture.install_legacy_identity();
+    let paired = run_in_terminal(&mut fixture.configured_route("legacy", "localhost"), b"y\n");
+    assert!(paired.status.success(), "{paired:?}");
+    assert!(!fixture.profile_generator().exists());
+    assert!(!fixture.profile().exists());
+    let pairing = fixture.home.join(".config/voff/legacy");
+    let client = read_client_config(&pairing);
+    let state = fixture.home.join(".local/state/voff/legacy");
+    let artifacts = fixture.home.join(".local/share/voff/legacy");
+    let original = [
+        fixture.binding_dir().join("submitter"),
+        fixture.identity_dir().join("id_ed25519"),
+        fixture.identity_dir().join("id_ed25519.pub"),
+        pairing.join("client.json"),
+        pairing.join("ssh_config"),
+        pairing.join("known_hosts"),
+    ]
+    .map(|path| {
+        let stamp = file_stamp(&path);
+        (path, stamp)
+    });
+    let preview = fixture.command().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("fixture-operator"));
+    assert!(!fixture.profile_generator().exists());
+    assert!(!fixture.profile().exists());
+    assert_deferred_directory(&client["state_dir"], &state);
+    assert_deferred_directory(&client["artifact_dir"], &artifacts);
+
+    let provisioned = run_in_terminal(&mut fixture.command(), b"y\n");
+    assert!(provisioned.status.success(), "{provisioned:?}");
+    assert!(fixture.profile_generator().is_file());
+    assert_eq!(
+        active_profile_workers(&fixture.profile()),
+        json!([pairing.join("client.json")])
+    );
+    assert_private_directory(&client["state_dir"], &state);
+    assert_private_directory(&client["artifact_dir"], &artifacts);
+    for (path, stamp) in original {
+        assert_eq!(file_stamp(&path), stamp, "{}", path.display());
+    }
+}
+
+#[test]
+fn provisioning_preserves_manual_conflicts_and_recovers_after_they_are_moved() {
+    for kind in ["helper", "profile-jsonc", "profile-json"] {
+        let fixture = Fixture::new();
+        fixture.install_legacy_identity();
+        let identity = fixture.identity_dir().join("id_ed25519");
+        let original = file_stamp(&identity);
+        let manual = match kind {
+            "helper" => fixture.profile_generator(),
+            "profile-jsonc" => fixture.profile(),
+            "profile-json" => fixture.profile().with_extension("json"),
+            _ => unreachable!(),
+        };
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(manual.parent().unwrap())
+            .unwrap();
+        fs::write(&manual, b"manual configuration\n").unwrap();
+        let mode = if kind == "helper" { 0o700 } else { 0o600 };
+        fs::set_permissions(&manual, fs::Permissions::from_mode(mode)).unwrap();
+        let conflicting = file_stamp(&manual);
+
+        for refused in [
+            fixture.command().arg("--preview").output().unwrap(),
+            run_in_terminal(&mut fixture.command(), b"y\n"),
+        ] {
+            assert!(!refused.status.success(), "{kind}: {refused:?}");
+            let error = String::from_utf8_lossy(&refused.stderr);
+            assert!(error.contains(manual.to_str().unwrap()), "{error}");
+            assert_eq!(file_stamp(&manual), conflicting);
+            assert_eq!(file_stamp(&identity), original);
+        }
+
+        let backup = manual.with_extension("saved");
+        fs::rename(&manual, &backup).unwrap();
+        let repaired = run_in_terminal(&mut fixture.command(), b"y\n");
+        assert!(repaired.status.success(), "{kind}: {repaired:?}");
+        assert_eq!(file_stamp(&backup), conflicting);
+        assert_eq!(file_stamp(&identity), original);
+        assert_eq!(active_profile_workers(&fixture.profile()), json!([]));
+    }
+}
+
+#[test]
+fn pairing_refreshes_grants_for_new_sessions() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let profile = fixture.profile();
+    let before = profile_contents(&profile);
+    let before_stamp = file_stamp(&profile);
+    let route = fixture.home.join(".config/voff/next-worker");
+    let storage = fixture.home.join(".local/state/voff/next-worker");
+    let pairing = || fixture.configured_route("next-worker", "localhost");
+    for output in [
+        pairing().arg("--preview").output().unwrap(),
+        run_in_terminal(&mut pairing(), b"n\n"),
+    ] {
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(profile.to_str().unwrap()));
+        assert_eq!(file_stamp(&profile), before_stamp);
+        assert!(!route.exists());
+        assert!(!storage.exists());
+    }
+
+    let paired = run_in_terminal(&mut pairing(), b"y\n");
+    assert!(paired.status.success(), "{paired:?}");
+    let plan = String::from_utf8_lossy(&paired.stdout);
+    assert!(plan.contains("Start a new nono session"), "{plan}");
+    assert_eq!(
+        active_profile_workers(&profile),
+        json!([route.join("client.json")])
+    );
+    let after = profile_contents(&profile);
+    assert_eq!(after["network"]["allow_domain"], json!(["127.0.0.1"]));
+    let ssh = fixture.identity_dir().join("id_ed25519");
+    assert_eq!(
+        after["filesystem"]["bypass_protection"],
+        json!([ssh, ssh.with_extension("pub")])
+    );
+    assert_private_directory(&read_client_config(&route)["state_dir"], &storage);
+
+    let status = |grants: &Value| {
+        fixture
+            .isolated_command(env!("CARGO_BIN_EXE_voff"))
+            .env("NONO_CAP_FILE", fixture.root.join("synthetic-capabilities"))
+            .env(MANIFEST, profile_manifest(grants))
+            .args(["status", "--host", "next-worker"])
+            .output()
+            .unwrap()
+    };
+    for (active, reason) in [
+        (&before, "no managed workers"),
+        (&after, "nono has no SSH network proxy"),
+    ] {
+        let found = status(active);
+        assert!(!found.status.success(), "{found:?}");
+        let error = String::from_utf8_lossy(&found.stderr);
+        assert!(error.contains(reason), "{error}");
+    }
+
+    let after_stamp = file_stamp(&profile);
+    let restarted = fixture.launcher_refresh();
+    assert!(restarted.status.success(), "{restarted:?}");
+    assert_eq!(file_stamp(&profile), after_stamp);
+    fs::remove_dir_all(route).unwrap();
+    let restarted_after_removal = fixture.launcher_refresh();
+    assert!(
+        restarted_after_removal.status.success(),
+        "{restarted_after_removal:?}"
+    );
+    assert_eq!(active_profile_workers(&profile), json!([]));
+}
+
+#[test]
+fn pairing_retries_a_failed_profile_publication() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let profile = fixture.profile();
+    let original = file_stamp(&profile);
+    let route = fixture.home.join(".config/voff/retry-worker");
+    let pairing = || fixture.configured_route("retry-worker", "localhost");
+
+    let reject = fixture.home.join("reject-profile-publication");
+    fs::write(&reject, b"").unwrap();
+    let failed = run_in_terminal(&mut pairing(), b"y\n");
+    assert!(!failed.status.success(), "{failed:?}");
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        error.contains("nono rejected the generated profile"),
+        "{error}"
+    );
+    assert!(error.contains("voff submitter provision"), "{error}");
+    assert_eq!(file_stamp(&profile), original);
+    assert_eq!(fs::read_dir(profile.parent().unwrap()).unwrap().count(), 1);
+    let client = route.join("client.json");
+    let saved_pairing = file_stamp(&client);
+
+    fs::remove_file(reject).unwrap();
+    let repaired = run_in_terminal(&mut pairing(), b"y\n");
+    assert!(repaired.status.success(), "{repaired:?}");
+    assert_eq!(file_stamp(&client), saved_pairing);
+    assert_eq!(active_profile_workers(&profile), json!([client]));
+}
+
+#[test]
+fn managed_pairing_rejects_storage_inside_the_pairing_configuration() {
+    let fixture = Fixture::new();
+    fixture.install_identity();
+    let profile = fixture.profile();
+    let original = file_stamp(&profile);
+    let config = fixture.home.join(".config");
+    let rejected = fixture
+        .configured_route("unsafe-worker", "localhost")
+        .env("XDG_STATE_HOME", &config)
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("overlaps protected files"), "{error}");
+    assert!(!config.join("voff/unsafe-worker").exists());
+    assert_eq!(file_stamp(&profile), original);
 }
 
 #[test]
@@ -240,7 +643,8 @@ fn previews_loopback_and_requires_a_pin_for_remote_routes() {
     );
     assert!(!fixture.home.join(".config/voff/local").exists());
     assert!(!fixture.home.join(".config/voff/remote").exists());
-    assert!(!fixture.home.join(".local").exists());
+    assert!(!fixture.home.join(".local/state").exists());
+    assert!(!fixture.home.join(".local/share").exists());
 }
 
 #[test]
@@ -290,7 +694,8 @@ fn tailnet_pairing_uses_the_vetted_ip_for_discovery_and_preserves_the_saved_pin(
     assert!(!fixture.root.join("probe-path").exists());
 
     let replacement = fixture.root.join("replacement-host");
-    let generated = Command::new("/usr/bin/ssh-keygen")
+    let generated = fixture
+        .isolated_command("/usr/bin/ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
         .arg(&replacement)
         .output()
@@ -582,7 +987,8 @@ fn pairing_requires_authentication_in_preview_and_apply_even_with_an_explicit_na
         fixture.assert_probe_cleaned();
         assert!(!fixture.home.join(".config/voff/offline-name").exists());
     }
-    assert!(!fixture.home.join(".local").exists());
+    assert!(!fixture.home.join(".local/state").exists());
+    assert!(!fixture.home.join(".local/share").exists());
 }
 
 #[test]
@@ -764,7 +1170,8 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
         "{plan}"
     );
     let other_host_key = fixture.root.join("other-host");
-    let generated = Command::new("/usr/bin/ssh-keygen")
+    let generated = fixture
+        .isolated_command("/usr/bin/ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
         .arg(&other_host_key)
         .output()
@@ -801,16 +1208,17 @@ fn routes_share_one_identity_and_keep_independent_host_pins() {
         let dir = fixture.home.join(".config/voff").join(worker);
         assert!(!dir.join("id_ed25519").exists());
         let client = read_client_config(&dir);
-        assert_deferred_directory(
+        assert_private_directory(
             &client["state_dir"],
             &fixture.home.join(".local/state/voff").join(worker),
         );
-        assert_deferred_directory(
+        assert_private_directory(
             &client["artifact_dir"],
             &fixture.home.join(".local/share/voff").join(worker),
         );
         let route = &client["hosts"][worker];
-        let effective = Command::new("/usr/bin/ssh")
+        let effective = fixture
+            .isolated_command("/usr/bin/ssh")
             .args(["-G", "-T", "-F"])
             .arg(route["ssh_config"].as_str().unwrap())
             .arg(route["ssh_alias"].as_str().unwrap())
@@ -877,6 +1285,13 @@ fn assert_deferred_directory(field: &serde_json::Value, expected: &Path) {
     );
 }
 
+fn assert_private_directory(field: &Value, expected: &Path) {
+    assert_eq!(field.as_str().map(Path::new), Some(expected));
+    let actual = fs::symlink_metadata(expected).unwrap();
+    assert!(actual.is_dir(), "{}", expected.display());
+    assert_eq!(actual.permissions().mode() & 0o777, 0o700);
+}
+
 #[test]
 fn provisions_submitter_and_route_in_separate_xdg_roots() {
     let fixture = Fixture::new();
@@ -933,12 +1348,16 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
     let applied = run_in_terminal(&mut route(), b"y\n");
     assert!(applied.status.success(), "{applied:?}");
     let client = read_client_config(&route_dir);
-    assert_deferred_directory(&client["state_dir"], &state_home.join("voff/remote"));
-    assert_deferred_directory(&client["artifact_dir"], &data_home.join("voff/remote"));
+    assert_private_directory(&client["state_dir"], &state_home.join("voff/remote"));
+    assert_private_directory(&client["artifact_dir"], &data_home.join("voff/remote"));
+    assert!(config_home
+        .join("nono/profiles/voff-workers.jsonc")
+        .is_file());
     assert!(!route_dir.join("id_ed25519").exists());
     assert!(!route_dir.join("id_ed25519.pub").exists());
     assert!(!fixture.home.join(".config").exists());
-    assert!(!fixture.home.join(".local").exists());
+    assert!(!fixture.home.join(".local/state").exists());
+    assert!(!fixture.home.join(".local/share").exists());
 
     for repeat in [provision().output().unwrap(), route().output().unwrap()] {
         assert!(repeat.status.success(), "{repeat:?}");
@@ -946,13 +1365,10 @@ fn provisions_submitter_and_route_in_separate_xdg_roots() {
     }
     assert_eq!(fs::read(&identity).unwrap(), initial_key);
     assert_eq!(read_client_config(&route_dir), client);
-    for root in [&state_home, &data_home] {
-        assert!(!root.parent().unwrap().exists(), "{}", root.display());
-    }
 }
 
 #[test]
-fn pairing_only_writes_connection_files_when_an_xdg_storage_base_overlaps_config() {
+fn legacy_pairing_only_writes_connection_files_when_xdg_storage_overlaps_config() {
     for (shared_var, shared_field, separate_var, separate_field) in [
         (
             "XDG_STATE_HOME",
@@ -968,7 +1384,7 @@ fn pairing_only_writes_connection_files_when_an_xdg_storage_base_overlaps_config
         ),
     ] {
         let fixture = Fixture::new();
-        fixture.install_identity();
+        fixture.install_legacy_identity();
         let config = fixture.home.join(".config");
         let separate = fixture.root.join("existing-storage-base");
         DirBuilder::new().mode(0o700).create(&separate).unwrap();
@@ -1039,16 +1455,15 @@ fn empty_and_relative_xdg_roots_fall_back_to_the_login_home() {
         let applied = run_in_terminal(&mut route, b"y\n");
         assert!(applied.status.success(), "{applied:?}");
         let client = read_client_config(&fixture.home.join(".config/voff/loopback"));
-        assert_deferred_directory(
+        assert_private_directory(
             &client["state_dir"],
             &fixture.home.join(".local/state/voff/loopback"),
         );
-        assert_deferred_directory(
+        assert_private_directory(
             &client["artifact_dir"],
             &fixture.home.join(".local/share/voff/loopback"),
         );
         assert!(!fixture.root.join("relative base").exists());
-        assert!(!fixture.home.join(".local").exists());
     }
 }
 

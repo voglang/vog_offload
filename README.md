@@ -34,7 +34,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Worker, as administrator | `sudo voff worker authorize submitter` | Grant a named submitter access using its public key, optionally until a UTC expiry. |
 | Worker, as administrator | `sudo voff worker revoke submitter` | Withdraw one submitter’s access. |
 | Worker, as administrator | `sudo voff worker authorize submitter --name NAME --mode llm` | Grant model access to an authorized submitter. Use `revoke` with the same flags to withdraw model access. |
-| Submitter | `voff submitter provision` | Create or verify this machine’s submitter name and SSH key pair. |
+| Submitter | `voff submitter provision` | Set up the submitter identity, install the profile generator, and refresh the local nono profile. |
 | Submitter | `voff submitter share-key` | Send the provisioned name and public key to a worker for approval. |
 | Submitter | `voff submitter pair worker` | Save a worker’s address and pin its SSH host key locally. |
 | Submitter | `voff status` | List your jobs on the selected worker. `voff jobs` is an alias. |
@@ -221,27 +221,31 @@ host key. The launcher grants read access to the **dedicated voff
 private key** to processes in the sandbox. That key can authenticate to
 every worker where you have enrolled it.
 
-The trusted launcher generates one commented profile for all this user's
-pairings at `${XDG_CONFIG_HOME:-$HOME/.config}/nono/profiles/voff-workers.jsonc`.
-It stays outside version control. To preview the grants, run
-`scripts/submitter-nono-profile` in a trusted terminal in the checkout.
-To install the reviewed generator on the submitter and try it once:
+Submitter profile generation uses Python 3.9 or later and the installed
+`nono profile validate` command. Run provisioning in a trusted terminal.
+On an existing submitter it reuses the saved identity and adds or updates
+the nono setup:
 
 ```sh
-install -d -m 700 "$HOME/.local/libexec/voff"
-install -m 700 scripts/submitter-nono-profile "$HOME/.local/libexec/voff/submitter-nono-profile"
-python3 -I "$HOME/.local/libexec/voff/submitter-nono-profile" --install
+voff submitter provision
 ```
 
-In `native-agents.jsonc`, add `"voff-workers"` to the beginning of the
+The plan includes the bundled generator at
+`~/.local/libexec/voff/submitter-nono-profile` and the commented
+`${XDG_CONFIG_HOME:-$HOME/.config}/nono/profiles/voff-workers.jsonc`.
+The generated file stays outside version control. With zero pairings it
+grants no access to workers or SSH keys. Pairing a worker refreshes the
+profile. To inspect the generated rules at any time, open the JSONC file.
+
+In the launcher's `native-agents.jsonc`, add `"voff-workers"` to the beginning of the
 existing `extends` list. For example, `"extends": "default"` becomes
 `"extends": ["voff-workers", "default"]`. If migrating from the FGX-only
 setup, remove its `--extends voff-fgx` and any manually configured
-`VOFF_NONO_CLIENT_CONFIG`. In the trusted launcher, add
-the following line immediately before starting nono:
+`VOFF_NONO_CLIENT_CONFIG`. A launcher that also picks up out-of-band
+pairing removals can refresh before starting nono:
 
 ```sh
-python3 -I "$HOME/.local/libexec/voff/submitter-nono-profile" --install || exit 1
+python3 -I -B "$HOME/.local/libexec/voff/submitter-nono-profile" --install || exit 1
 ```
 
 Keep that installed generator outside the sandbox's writable paths.
