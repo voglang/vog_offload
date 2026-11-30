@@ -55,7 +55,8 @@ Version the wire protocol, field definitions, validation and synthetic
 fixtures with the implementation. Put each deployment's inventory, SSH
 aliases, allowed modes, worker permission limits, toolchain
 locations and broker routes in externally managed configuration. The
-submitter owns its inventory and selects the job mode. The worker
+submitter owns its inventory, selects the job mode and supplies the
+resolved nono profile for each dispatch. The worker
 administrator controls access to host paths, toolchains and credentials.
 SSH keys and provider tokens stay with SSH and the credential broker.
 Submitters use the XDG configuration base for route settings, the state
@@ -172,8 +173,8 @@ Each execution host runs the controller under a dedicated, unprivileged
 worker account. This limits the controller's access to the operator's
 personal files and credentials even if it mishandles a job. An offload
 credential grants access only to the worker entry point. The administrator
-owns the launcher and policy configuration; the worker account can read
-them but cannot change them.
+owns the launcher, credential broker configuration and limits on job
+permissions. The worker account can read those limits but cannot change them.
 
 Every submitted command and its descendants run
 inside a worker-enforced boundary scoped to that job. The trusted worker
@@ -204,27 +205,55 @@ model access separately from the standard build profile.
 
 ### Execution modes
 
-The initial design has two modes. Each names a predefined nono policy.
+The submitter supplies a self-contained nono profile with every dispatch.
+Both modes have submitter-side defaults.
 
-| Mode | Use |
+| Mode | Default use |
 | --- | --- |
-| `standard` (default) | Builds and tests using the job workspace and approved toolchain. The lifecycle smoke runs in this mode with network access blocked. |
-| `llm` | Model-backed jobs using an approved credential broker. |
+| `standard` (default) | Builds and tests in the job workspace with network access blocked. |
+| `llm` | Model-backed jobs using a named provider through the worker's credential broker. |
 
-Provisioning installs the predefined policy used by the worker launcher.
-Provisioning discovers an installed nono executable, shows its path in
-the plan and accepts an explicit `--nono PATH`. The submitter chooses a mode
-at dispatch. Every currently authorized submitter has `standard` access,
-including those paired before a worker upgrade. An administrator explicitly
-grants or withdraws `llm` for an individual submitter on that worker.
-The grant follows the existing key binding and its expiry. Full revocation
-clears the LLM grant. If the worker cannot enforce the selected
-mode or provide its required broker, it rejects the request before
-execution. The job receipt should record the mode and effective policy
-revision so replays can identify what ran.
+For a manual job, the submitter's `voff exec` resolves the selected
+default, including any inherited settings, and sends the resulting
+profile. An eval harness uses the same dispatch contract. The worker
+never resolves a mode name or profile reference against local defaults.
+Changing a default on the submitter applies to new dispatches without
+reprovisioning workers.
 
-Standard commands run through an administrator-installed nono launcher
-with network access blocked. LLM dispatch selects one named provider.
+The worker checks the complete request against its administrator's
+permission limits and the authenticated submitter's grants before
+launch. It runs the supplied profile if it can enforce it. Otherwise
+it rejects the request with the specific unsupported or disallowed
+setting. It must not silently substitute or relax a profile. The worker
+still assigns the private job workspace, protects sibling jobs and
+control files, and binds any approved broker route to worker-held
+credentials. The submitter cannot override these protections.
+
+Every authorized submitter has standard access. LLM access requires
+an explicit grant for that submitter on that worker. The grant follows
+the key binding and its expiry. Revocation clears the grant. An LLM
+dispatch also requires a configured broker for its selected provider.
+
+The immutable dispatch includes the mode, resolved profile contents and
+provider when applicable. The worker computes the SHA-256 digest of the
+supplied profile and records it in the accepted job receipt. A retry
+with the same job ID and different profile contents is a conflict. The
+submitter retains the dispatched contents for replay even if its defaults
+later change.
+
+For acceptance, dispatch the same staged fixture under a STANDARD profile
+that adds `/opt/homebrew/bin` to the job's `PATH`. Verify the environment
+contains the entry and the job still cannot execute an ungranted Homebrew
+tool. Request access to that tool in a separate profile and verify a
+worker that forbids it rejects the dispatch before invoking the launcher.
+
+**Implementation status (0.1.23).** The CLI currently sends the mode
+and optional provider. Provisioning installs the job profiles on the
+worker and the controller records its local policy digest. Sending the
+resolved profile, admitting it and binding its digest to retries are
+pending. Provisioning discovers the nono executable and accepts an
+explicit `--nono PATH`.
+
 The first route adapts Surplex’s Claude subscription proxy. Each accepted
 Claude job gets its own nono session and a substitute OAuth credential.
 The supervisor injects the worker token only for the configured upstream
@@ -247,10 +276,9 @@ authorized model request to `POST /v1/messages`.
 
 ### Future experiment-specific controls
 
-Supplementing or replacing a mode's nono configuration is deferred. In a
-later iteration a trial author could request a versioned profile for one
-job. The worker would check its effective permissions against its limits
-before accepting it and record any accepted override in the receipt.
+A later iteration can expose per-experiment overrides in the submitter
+CLI. These use the same self-contained dispatch profile and worker
+admission checks as the two defaults.
 
 For a blind review, demonstrate that the configured model can answer an
 ordinary prompt and the agent can inspect the supplied fixture. Pair this
