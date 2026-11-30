@@ -141,6 +141,11 @@ Seed job `980d0399555948ae8d13f3c10d92ac68` and resume job
 The submitter receipt is
 `~/.local/state/voff/FGXV7L97N5-kai/claude-resume/run-dq4qh6ft/run.json`.
 
+For an agent supervised inside nono, start the
+[submitter socket service](README.md#submit-from-a-nono-session) and give the
+session access to the FGX socket. The remaining live check is to run
+`voff status` and the same two-job probe from that sandboxed session.
+
 For item 2, allocate a fresh job ID per turn and carry forward the
 verified Git pack, packet and resume transcript required by that turn.
 This matches the current cadence stage builder. The rehearsal must

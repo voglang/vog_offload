@@ -23,6 +23,7 @@ On the submitter
   voff submitter provision [--name NAME] [--preview]
   voff submitter share-key [--address HOST]
   voff submitter pair worker [--worker NAME] [--address HOST] [--host-key FILE] [--preview]
+  voff submitter serve --host NAME --socket /absolute/path
   voff status [JOB_ID] [--host NAME] [--config CLIENT.json]
   voff jobs [--host NAME] [--config CLIENT.json]
   voff logs JOB_ID [--host NAME] [--config CLIENT.json]
@@ -51,6 +52,7 @@ Exec starts a staged snapshot. Collect verifies declared outputs. Clean retires 
 worker's workspace after verified collection.
 With one paired worker, job commands use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
+For a submitter relay, set VOFF_SUBMITTER_SOCKET and select --host NAME.
 
 Use --name NAME for the role being provisioned. Provisioning, sharing keys
 and pairing prompt for omitted inputs in a terminal. Use --help after a
@@ -147,9 +149,18 @@ Run on the submitter as the regular user.
   voff submitter provision --help
   voff submitter share-key --help
   voff submitter pair worker --help
+  voff submitter serve --help
 
 Share a pending enrollment request over Tailscale or loopback, have the worker
 administrator approve it, then pair by authenticating to the worker.";
+
+const SUBMITTER_SERVE_USAGE: &str = "\
+Usage: voff submitter serve --host NAME --socket /absolute/path
+
+Serve one paired worker over a Unix socket in the foreground as the submitter.
+The socket directory must belong to you and be private. Grant the client
+access to that socket and set VOFF_SUBMITTER_SOCKET to its absolute path.
+Select the same --host NAME when running job commands through the relay.";
 
 const WORKER_USAGE: &str = "\
 Run on the worker as administrator.
@@ -397,6 +408,30 @@ fn collect_or_clean(command: &str, id: &str, args: &[String]) -> Result<(), Stri
     }
 }
 
+fn submitter_serve(args: &[String]) -> Result<(), String> {
+    if matches!(args, [flag] if is_help(flag)) {
+        println!("{SUBMITTER_SERVE_USAGE}");
+        return Ok(());
+    }
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if let [flag] = remainder {
+        return Err(format!("{flag} needs a value\n{SUBMITTER_SERVE_USAGE}"));
+    }
+    let (mut host, mut socket) = (None, None);
+    for [flag, value] in pairs {
+        let slot = match flag.as_str() {
+            "--host" => &mut host,
+            "--socket" => &mut socket,
+            _ => return Err(format!("unknown option {flag}\n{SUBMITTER_SERVE_USAGE}")),
+        };
+        once(slot, value, flag)?;
+    }
+    let host = host.ok_or_else(|| format!("missing --host NAME\n{SUBMITTER_SERVE_USAGE}"))?;
+    let socket = socket
+        .ok_or_else(|| format!("missing --socket /absolute/path\n{SUBMITTER_SERVE_USAGE}"))?;
+    client::serve_submitter(host, Path::new(socket))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args {
         [] => println!("{USAGE}"),
@@ -420,6 +455,9 @@ fn run(args: &[String]) -> Result<(), String> {
         [role, flag] if role == "submitter" && is_help(flag) => println!("{SUBMITTER_USAGE}"),
         [role, action, opts @ ..] if role == "submitter" && action == "share-key" => {
             return enrollment_client::share_key(opts);
+        }
+        [role, action, opts @ ..] if role == "submitter" && action == "serve" => {
+            return submitter_serve(opts);
         }
         [role, action, opts @ ..] if role == "worker" && action == "status" => match opts {
             [] => return local_worker_status(),

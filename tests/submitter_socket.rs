@@ -1,0 +1,452 @@
+use serde_json::{json, Value};
+use std::fs::{self, DirBuilder, Permissions};
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HOST: &str = "lab";
+const JOB: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const WORKER: &str = "synthetic-worker";
+const SUBMITTER: &str = "synthetic-submitter";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // Keep the socket path within macOS's sockaddr_un limit.
+        let base = Path::new("/tmp").canonicalize().unwrap();
+        loop {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("voff-socket-{}-{next}", std::process::id()));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create socket fixture: {error}"),
+            }
+        }
+    }
+
+    fn write(&self, name: &str, content: &str, mode: u32) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_voff"))
+}
+
+fn client(fixture: &Fixture, socket: &Path, command: &str) -> Command {
+    let mut client = binary();
+    client
+        .arg(command)
+        .env("VOFF_SUBMITTER_SOCKET", socket)
+        .env("XDG_CONFIG_HOME", fixture.0.join("empty-client-config"))
+        .env("XDG_STATE_HOME", fixture.0.join("client-state"))
+        .env("XDG_DATA_HOME", fixture.0.join("client-artifacts"));
+    client
+}
+
+fn account() -> String {
+    let output = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn read_frame(input: &mut impl Read) -> Value {
+    let mut prefix = [0; 4];
+    input.read_exact(&mut prefix).unwrap();
+    let length = u32::from_be_bytes(prefix) as usize;
+    assert!((1..=512 * 1024).contains(&length));
+    let mut data = vec![0; length];
+    input.read_exact(&mut data).unwrap();
+    serde_json::from_slice(&data).unwrap()
+}
+
+fn write_frame(output: &mut impl Write, value: &Value) {
+    let encoded = serde_json::to_vec(value).unwrap();
+    output
+        .write_all(&u32::try_from(encoded.len()).unwrap().to_be_bytes())
+        .unwrap();
+    output.write_all(&encoded).unwrap();
+}
+
+fn bind_or_skip(path: &Path) -> Option<UnixListener> {
+    match UnixListener::bind(path) {
+        Ok(listener) => Some(listener),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!("socket integration unavailable: cannot bind a private Unix socket: {error}");
+            None
+        }
+        Err(error) => panic!("bind synthetic Unix socket: {error}"),
+    }
+}
+
+fn reject(output: Output, diagnostic: &str) {
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn socket_selection_does_not_fall_back_to_client_pairing() {
+    let fixture = Fixture::new();
+    let absent = fixture.0.join("absent.sock");
+    reject(
+        client(&fixture, &absent, "status").output().unwrap(),
+        "--host",
+    );
+    reject(
+        client(&fixture, &absent, "status")
+            .args(["--host", HOST, "--config"])
+            .arg(fixture.0.join("external.json"))
+            .output()
+            .unwrap(),
+        "--config",
+    );
+    reject(
+        client(&fixture, Path::new("relative.sock"), "status")
+            .args(["--host", HOST])
+            .output()
+            .unwrap(),
+        "absolute",
+    );
+    let output = client(&fixture, &absent, "status")
+        .args(["--host", HOST])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("socket"), "{stderr}");
+    assert!(!stderr.contains("no local pairing"), "{stderr}");
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn broker_request(socket: &Path, host: &str, request: Value) -> Value {
+    let started = Instant::now();
+    let mut stream = loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => break stream,
+            Err(error)
+                if error.kind() == io::ErrorKind::ConnectionRefused
+                    && started.elapsed() < Duration::from_secs(5) =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("connect to submitter: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write_frame(&mut stream, &json!({"host":host, "request":request}));
+    stream.shutdown(Shutdown::Write).unwrap();
+    read_frame(&mut stream)
+}
+
+#[test]
+fn submitter_serve_uses_the_selected_pairing_and_refuses_other_hosts() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("submitter serve integration requires an unprivileged user");
+        return;
+    }
+    let fixture = Fixture::new();
+    let probe = fixture.0.join("probe.sock");
+    let Some(listener) = bind_or_skip(&probe) else {
+        return;
+    };
+    drop(listener);
+    let path = fixture.0.join("submitter.sock");
+    let config = fixture.0.join("broker-config");
+    fs::create_dir_all(config.join("voff").join(HOST)).unwrap();
+    let proxy = fixture.write(
+        "fixture-proxy",
+        "#!/bin/sh\n: > \"${0%/*}/ssh-started\"\nexit 1\n",
+        0o700,
+    );
+    let ssh_config = fixture.write(
+        &format!("broker-config/voff/{HOST}/ssh_config"),
+        &format!(
+            "Host synthetic\n    HostName 127.0.0.1\n    ProxyCommand {}\n",
+            proxy.display()
+        ),
+        0o600,
+    );
+    let account = account();
+    fixture.write(
+        &format!("broker-config/voff/{HOST}/client.json"),
+        &json!({
+            "state_dir":fixture.0.join("broker-state"),
+            "artifact_dir":fixture.0.join("broker-artifacts"),
+            "hosts":{HOST:{
+                "ssh_alias":"synthetic", "worker":WORKER, "account":account,
+                "ssh_config":ssh_config
+            }},
+        })
+        .to_string(),
+        0o600,
+    );
+    let mut child = Server(
+        binary()
+            .args(["submitter", "serve", "--host", HOST, "--socket"])
+            .arg(&path)
+            .env("XDG_CONFIG_HOME", &config)
+            .env_remove("VOFF_SUBMITTER_SOCKET")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "broker exited before bind"
+        );
+        assert!(Instant::now() < deadline, "broker did not bind its socket");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let correct = broker_request(&path, HOST, json!({"v":1,"op":"relay-info"}));
+    assert_eq!(
+        correct["reply"]["result"],
+        json!({"host":HOST,"worker":WORKER,"account":account})
+    );
+    assert_eq!(
+        fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let wrong = broker_request(&path, "other", json!({"v":1,"op":"relay-info"}));
+    assert!(
+        wrong["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(HOST) && error.contains("other")),
+        "{wrong}"
+    );
+    let wrong_cli = client(&fixture, &path, "status")
+        .args(["--host", "other"])
+        .output()
+        .unwrap();
+    reject(wrong_cli, "other");
+    let unknown = broker_request(&path, HOST, json!({"v":1,"op":"worker status"}));
+    assert!(unknown["error"].is_string(), "{unknown}");
+
+    let local_path = broker_request(
+        &path,
+        HOST,
+        json!({"v":1,"op":"check","source":fixture.0.join("client-only")}),
+    );
+    assert!(
+        local_path["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("field")),
+        "{local_path}"
+    );
+    let contacted = fixture.0.join("ssh-started");
+    assert!(!contacted.exists());
+
+    reject(
+        client(&fixture, &path, "status")
+            .args(["--host", HOST])
+            .output()
+            .unwrap(),
+        "SSH",
+    );
+    assert!(contacted.exists());
+}
+
+fn synthetic_worker(config: &Path, stream: &mut UnixStream, request: &Value) -> Value {
+    let mut worker = binary()
+        .arg("worker")
+        .arg(config)
+        .env_remove("SSH_USER_AUTH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    writeln!(input, "{request}").unwrap();
+    if request["op"] == "stage-snapshot" {
+        loop {
+            let mut prefix = [0; 4];
+            stream.read_exact(&mut prefix).unwrap();
+            let length = u32::from_be_bytes(prefix) as usize;
+            if length == 0 {
+                break;
+            }
+            assert!(length <= 64 * 1024);
+            let mut chunk = vec![0; length];
+            stream.read_exact(&mut chunk).unwrap();
+            input.write_all(&chunk).unwrap();
+        }
+    }
+    assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+    drop(input);
+    parse_output(worker.wait_with_output().unwrap())
+}
+
+fn parse_output(output: Output) -> Value {
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {output:?}"))
+}
+
+#[test]
+fn unpaired_client_stages_runs_and_collects_through_the_socket() {
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("relay.sock");
+    let Some(listener) = bind_or_skip(&socket) else {
+        return;
+    };
+    fs::set_permissions(&socket, Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let account = account();
+    let launcher = fixture.write("launch-lifecycle", "#!/bin/sh\nexit 99\n", 0o700);
+    fixture.write("launch-standard", "#!/bin/sh\nshift\nexec \"$@\"\n", 0o700);
+    fixture.write("nono", "#!/bin/sh\nexit 97\n", 0o700);
+    fixture.write(
+        "lifecycle-profile.json",
+        "{\"network\":{\"block\":true}}\n",
+        0o600,
+    );
+    let config = fixture.write(
+        "worker.json",
+        &json!({"state_dir":fixture.0.join("worker-state"),"worker":WORKER,
+            "submitter":SUBMITTER,"account":account,"launcher":launcher})
+        .to_string(),
+        0o600,
+    );
+    let source = fixture.0.join("private source");
+    let destination = fixture.0.join("private destination");
+    fs::create_dir(&source).unwrap();
+    let bytes = (0..150_000)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(source.join("input.bin"), &bytes).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let relay = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let info =
+            json!({"v":1,"ok":true,"result":{"host":HOST,"worker":WORKER,"account":account}});
+        while !stop.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "synthetic relay deadline");
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => panic!("accept relay request: {error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let envelope = read_frame(&mut stream);
+            assert_eq!(envelope["host"], HOST);
+            let encoded = envelope.to_string();
+            assert!(!encoded.contains("private source"), "{encoded}");
+            assert!(!encoded.contains("private destination"), "{encoded}");
+            let request = &envelope["request"];
+            let reply = if request["op"] == "relay-info" {
+                info.clone()
+            } else {
+                synthetic_worker(&config, &mut stream, request)
+            };
+            write_frame(&mut stream, &json!({"reply":reply}));
+        }
+    });
+
+    let invoke = |command, positional: &Path| {
+        let mut cli = client(&fixture, &socket, command);
+        cli.arg(positional).args(["--host", HOST]);
+        cli
+    };
+    let job = Path::new(JOB);
+    let staged = parse_output(
+        invoke("stage", &source)
+            .args([
+                "--id",
+                JOB,
+                "--topic",
+                "socket",
+                "--reason",
+                "integration",
+                "--requested-by",
+                "fixture",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(staged["state"], "staged");
+    assert_eq!(staged["submitter"], SUBMITTER);
+    assert_eq!(
+        parse_output(invoke("status", job).output().unwrap())["state"],
+        "staged"
+    );
+    let execution = parse_output(
+        invoke("exec", job)
+            .args([
+                "--output",
+                "result.bin",
+                "--",
+                "/bin/cp",
+                "input.bin",
+                "result.bin",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(execution["mode"], "standard");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let job = parse_output(invoke("status", job).output().unwrap());
+        if job["state"] == "completed" {
+            assert_eq!(job["exit_code"], 0);
+            break;
+        }
+        assert_eq!(job["state"], "running", "{job}");
+        assert!(Instant::now() < deadline, "synthetic job did not complete");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let collected = invoke("collect", job)
+        .arg("--dest")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(collected.status.success(), "{collected:?}");
+    assert_eq!(fs::read(destination.join("result.bin")).unwrap(), bytes);
+    assert!(!fixture.0.join("empty-client-config").exists());
+    done.store(true, Ordering::Relaxed);
+    relay.join().unwrap();
+}

@@ -144,8 +144,8 @@ fn run_with(
             .map(|error| format!("\nCould not save isolation failure: {error}"))
             .unwrap_or_default();
         let [first, second] = &receipt.jobs;
-        let status =
-            [&first.id, &second.id].map(|id| job_command("status", id, &receipt.host, config));
+        let status = [&first.id, &second.id]
+            .map(|id| job_command("status", id, &receipt.host, config, &receipt.route));
         return Err(format!(
             "{error}\nInspect fixture jobs with {} or {}\nIsolation receipt at {}{save_error}",
             status[0],
@@ -320,11 +320,9 @@ impl Receipt {
         command: &mut impl FnMut(&Route) -> Command,
     ) -> String {
         let job = &self.jobs[index];
-        let retry = job_command("logs", &job.id, &self.host, config);
+        let retry = job_command("logs", &job.id, &self.host, config, &self.route);
         let (stderr, log_error, diagnostic) = match logs::fetch(
-            &mut |route, request| {
-                snapshot::control_request(&mut command(route), request, 256 * 1024)
-            },
+            &mut |route, request| snapshot::control_request(route, request, 256 * 1024, command),
             &self.route,
             submitter,
             &job.id,

@@ -208,7 +208,13 @@ fn run_with(
             .err()
             .map(|error| format!("\nCould not save Claude smoke failure: {error}"))
             .unwrap_or_default();
-        let status = job_command("status", &receipt.job_id, &receipt.host, config);
+        let status = job_command(
+            "status",
+            &receipt.job_id,
+            &receipt.host,
+            config,
+            &receipt.route,
+        );
         return Err(format!(
             "{error}\nInspect the fixture job with {status}\nClaude smoke receipt at {}{save_error}",
             path.display()
@@ -411,6 +417,7 @@ mod tests {
                 ssh_config: None,
                 worker: "fixture-worker".into(),
                 account: "fixture-account".into(),
+                relay: None,
             },
         }
     }

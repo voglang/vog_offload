@@ -104,7 +104,13 @@ fn run_with(
             .err()
             .map(|error| format!("\nCould not save watch failure: {error}"))
             .unwrap_or_default();
-        let status = job_command("status", &receipt.job_id, &receipt.host, config);
+        let status = job_command(
+            "status",
+            &receipt.job_id,
+            &receipt.host,
+            config,
+            &receipt.route,
+        );
         return Err(format!(
             "{error}\nInspect the fixture job with {status}\nWatch receipt at {}{save_error}",
             path.display()
@@ -316,6 +322,7 @@ mod tests {
             ssh_config: None,
             worker: "fixture-worker".into(),
             account: account.into(),
+            relay: None,
         };
         let settings = Configured {
             host: "synthetic".into(),

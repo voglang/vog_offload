@@ -213,6 +213,49 @@ Pairing writes the connection files in the worker’s configuration directory.
 Starting a job creates its local receipt directory. Collecting the first
 verified artifact creates its artifact directory.
 
+### Submit from a nono session
+
+On the paired submitter, start the service in a trusted terminal as your
+ordinary user. From the `vog_offload` checkout with the reviewed
+release built, install a copy outside the sandbox's writable directories
+for the service. The example uses FGX.
+
+```sh
+socket="$HOME/.local/state/voff/run/fgx.sock"
+service="$HOME/.local/libexec/voff/voff"
+install -d -m 700 "$(dirname "$socket")" "$(dirname "$service")"
+install -d -m 700 "$HOME/voff-agent/state" "$HOME/voff-agent/data"
+install -m 700 ./target/release/voff "$service"
+"$service" submitter serve --host FGXV7L97N5-kai --socket "$socket"
+```
+
+Keep that terminal open. In your usual nono launcher, add
+`--allow-unix-socket "$socket"` to the existing profile's run arguments
+and set `VOFF_SUBMITTER_SOCKET` to the same absolute path for the
+sandboxed process. Grant access to the socket file only. Keep its parent
+directory, the trusted binary and the submitter's pairing and SSH files
+outside the sandbox's writable paths.
+
+Add `--allow "$HOME/voff-agent/state" --allow "$HOME/voff-agent/data"`
+to the same launcher for receipts and artifacts. Inside the resulting
+session, use the updated client:
+
+```sh
+export VOFF_SUBMITTER_SOCKET="$HOME/.local/state/voff/run/fgx.sock"
+export XDG_STATE_HOME="$HOME/voff-agent/state" XDG_DATA_HOME="$HOME/voff-agent/data"
+voff status --host FGXV7L97N5-kai
+/Users/kai/github.com/voglang/vog_offload/scripts/smoke-claude-resume
+```
+
+The second command sends two live Claude requests. A pass qualifies
+staging, model execution, collection and cleanup through the socket.
+Each process with socket access acts as the paired submitter for the
+selected worker. Stop the foreground service with Ctrl-C when finished.
+The service requires an existing private parent directory and refuses
+an occupied socket path. After an abrupt kill, verify that the old
+service has exited before removing its stale socket or choosing a new
+socket path.
+
 ## Run the smoke suite
 
 From a submitter paired with a worker, including a worker submitting

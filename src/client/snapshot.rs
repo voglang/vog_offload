@@ -1,5 +1,5 @@
 use super::{
-    check_identity, public_job, resolve_config, result, rpc, ssh, ssh_command, valid_id,
+    check_identity, public_job, relay, request, resolve_config, result, rpc, ssh_command, valid_id,
     Configured, Route,
 };
 use crate::{
@@ -39,7 +39,7 @@ pub(super) fn authenticated_route(
     config: Option<&Path>,
     host: Option<&str>,
 ) -> Result<(Route, String), String> {
-    let (_, Configured { route, .. }) = resolve_config(config, host)?;
+    let Configured { route, .. } = resolve_config(config, host)?;
     let submitter = authenticated_submitter(&route, &mut ssh_command)?;
     Ok((route, submitter))
 }
@@ -49,7 +49,7 @@ pub(super) fn authenticated_submitter(
     command: &mut impl FnMut(&Route) -> Command,
 ) -> Result<String, String> {
     let identity = result(rpc(
-        &mut |route, request| control_request(&mut command(route), request, REPLY_LIMIT),
+        &mut |route, request| control_request(route, request, REPLY_LIMIT, command),
         route,
         json!({"v":1, "op":"check"}),
     )?)?;
@@ -162,12 +162,22 @@ fn exchange_with_limit(
 }
 
 pub(super) fn control_request(
-    command: &mut Command,
+    route: &Route,
     request: &Value,
     reply_limit: usize,
+    command: &mut impl FnMut(&Route) -> Command,
 ) -> Result<Value, String> {
+    if let Some(target) = &route.relay {
+        let reply = relay::request(&target.socket, &target.host, request)?;
+        if reply.to_string().len() > reply_limit {
+            return Err(format!(
+                "submitter relay reply exceeds the {reply_limit}-byte limit"
+            ));
+        }
+        return Ok(reply);
+    }
     exchange_with_limit(
-        command,
+        &mut command(route),
         |input| writeln!(input, "{request}").map_err(|error| format!("send SSH request: {error}")),
         reply_limit,
     )
@@ -213,11 +223,21 @@ fn upload(
     manifest_bytes: &[u8],
 ) -> Result<Value, String> {
     exchange(command, |input| {
-        writeln!(input, "{header}")
-            .and_then(|()| input.write_all(manifest_bytes))
-            .map_err(|error| format!("send snapshot header and manifest: {error}"))?;
-        write_files(root, manifest, input)
+        writeln!(input, "{header}").map_err(|error| format!("send snapshot header: {error}"))?;
+        send_snapshot(root, manifest, manifest_bytes, input)
     })
+}
+
+fn send_snapshot(
+    root: &Path,
+    manifest: &Manifest,
+    manifest_bytes: &[u8],
+    mut output: &mut dyn Write,
+) -> Result<(), String> {
+    output
+        .write_all(manifest_bytes)
+        .map_err(|error| format!("send snapshot manifest: {error}"))?;
+    write_files(root, manifest, &mut output)
 }
 
 pub(crate) fn stage(
@@ -280,13 +300,19 @@ fn stage_prepared(
     let total = manifest.files.iter().map(|entry| entry.size).sum();
     let header = stage_header(request, manifest_bytes.len(), &hash);
     let mut transport = |route: &Route, header: &Value| {
-        upload(
-            &mut command(route),
-            header,
-            root,
-            &manifest,
-            &manifest_bytes,
-        )
+        if let Some(target) = &route.relay {
+            relay::upload(&target.socket, &target.host, header, |output| {
+                send_snapshot(root, &manifest, &manifest_bytes, output)
+            })
+        } else {
+            upload(
+                &mut command(route),
+                header,
+                root,
+                &manifest,
+                &manifest_bytes,
+            )
+        }
     };
     let response = rpc(&mut transport, route, header).map_err(|error| {
         format!("{error}. Check voff status {} on the selected worker or retry with the same ID and unchanged snapshot", request.id)
@@ -350,7 +376,7 @@ pub(crate) fn discard(config: Option<&Path>, host: Option<&str>, id: &str) -> Re
     validate_id(id)?;
     let (route, submitter) = authenticated_route(config, host)?;
     let value = result(rpc(
-        &mut ssh,
+        &mut request,
         &route,
         json!({"v":1, "op":"discard-snapshot", "id":id}),
     )?)?;
@@ -421,6 +447,7 @@ mod tests {
             ssh_config: None,
             worker: "worker-fixture".into(),
             account: account.into(),
+            relay: None,
         };
         let config = temp.0.join("worker.json");
         fs::write(

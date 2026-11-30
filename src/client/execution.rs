@@ -43,7 +43,7 @@ pub(super) fn control(
     command: &mut impl FnMut(&Route) -> Command,
 ) -> Result<Value, String> {
     result(rpc(
-        &mut |route, body| control_request(&mut command(route), body, limit),
+        &mut |route, body| control_request(route, body, limit, command),
         route,
         request,
     )?)
@@ -668,6 +668,7 @@ mod tests {
             account: "account".into(),
             ssh_alias: "worker".into(),
             ssh_config: None,
+            relay: None,
         };
         let request =
             json!({"id":ID,"mode":"standard","argv":["/bin/echo",""],"outputs":["nested/output"]});
@@ -709,6 +710,7 @@ mod tests {
             account: "account".into(),
             ssh_alias: "fixture".into(),
             ssh_config: None,
+            relay: None,
         };
         let argv = ["/bin/true".into()];
         let standard = exec_request(ID, "standard", None, &[], &argv).unwrap();

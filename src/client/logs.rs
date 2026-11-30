@@ -1,4 +1,4 @@
-use super::{check_identity, resolve_config, result, rpc, ssh, valid_id, Configured, Route};
+use super::{check_identity, request, resolve_config, result, rpc, valid_id, Configured, Route};
 use serde_json::{json, Value};
 use std::{
     io::{self, Write},
@@ -111,8 +111,8 @@ pub(crate) fn show(config: Option<&Path>, host: Option<&str>, id: &str) -> Resul
     if !valid_id(id) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
-    let (_, Configured { route, .. }) = resolve_config(config, host)?;
-    let mut transport = ssh;
+    let Configured { route, .. } = resolve_config(config, host)?;
+    let mut transport = request;
     let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
     check_identity(&identity, &route, None)?;
     let submitter = identity["submitter"]
@@ -140,6 +140,7 @@ mod tests {
             ssh_config: None,
             worker: "fixture-worker".into(),
             account: "voffworker".into(),
+            relay: None,
         }
     }
 

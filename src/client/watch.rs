@@ -164,7 +164,7 @@ pub(super) fn page_on(
     command: &mut impl FnMut(&Route) -> Command,
 ) -> Result<Value, String> {
     fetch(
-        &mut |route, request| snapshot::control_request(&mut command(route), request, REPLY_LIMIT),
+        &mut |route, request| snapshot::control_request(route, request, REPLY_LIMIT, command),
         route,
         submitter,
         after,
@@ -179,7 +179,7 @@ pub(crate) fn show(
     if after.is_some_and(|after| !valid_cursor(after)) {
         return Err("invalid --after cursor. Use next_cursor from a watch page.".into());
     }
-    let (_, Configured { route, .. }) = resolve_config(config, host)?;
+    let Configured { route, .. } = resolve_config(config, host)?;
     let mut command = ssh_command;
     let submitter = snapshot::authenticated_submitter(&route, &mut command)?;
     let page = page_on(&route, &submitter, after, &mut command)?;
@@ -198,6 +198,7 @@ mod tests {
             ssh_config: None,
             worker: "fixture-worker".into(),
             account: "voffworker".into(),
+            relay: None,
         }
     }
 

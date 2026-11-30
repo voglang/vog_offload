@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -16,6 +17,7 @@ mod claude_smoke;
 pub(super) mod execution;
 mod isolation;
 pub(super) mod logs;
+mod relay;
 pub(super) mod snapshot;
 pub(super) mod watch;
 mod watch_smoke;
@@ -24,6 +26,7 @@ const DEADLINE: Duration = Duration::from_secs(120);
 const RECEIPT_VERSION: u8 = 2;
 const DISCOVERY_ALIAS: &str = "voff-discovery";
 const WORKER_ACCOUNT: &str = "voffworker";
+const SUBMITTER_SOCKET_ENV: &str = "VOFF_SUBMITTER_SOCKET";
 
 struct Fixture {
     topic: &'static str,
@@ -53,11 +56,21 @@ const FIXTURES: [Fixture; 2] = [
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     ssh_alias: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh_config: Option<PathBuf>,
     worker: String,
     account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay: Option<RelayRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RelayRoute {
+    socket: PathBuf,
+    host: String,
 }
 
 #[derive(Deserialize)]
@@ -453,6 +466,13 @@ fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
     serde_json::from_slice(&response.stdout).map_err(|e| format!("invalid SSH worker reply: {e}"))
 }
 
+fn request(route: &Route, request: &Value) -> Result<Value, String> {
+    match &route.relay {
+        Some(target) => relay::request(&target.socket, &target.host, request),
+        None => ssh(route, request),
+    }
+}
+
 fn rpc(
     transport: &mut impl FnMut(&Route, &Value) -> Result<Value, String>,
     route: &Route,
@@ -461,6 +481,10 @@ fn rpc(
     let operation = request["op"].as_str().unwrap_or("request");
     let response =
         transport(route, &request).map_err(|e| format!("{operation} reply unresolved: {e}"))?;
+    versioned_reply(response, operation)
+}
+
+fn versioned_reply(response: Value, operation: &str) -> Result<Value, String> {
     if response["v"].as_u64() != Some(1) {
         return Err(format!("{operation}: invalid worker protocol version"));
     }
@@ -646,11 +670,24 @@ fn quote_argument(value: &str) -> String {
 
 fn log_retry(receipt: &Receipt, index: usize, config: Option<&Path>) -> String {
     let id = &receipt.jobs[index].id;
-    job_command("logs", id, &receipt.host, config)
+    job_command("logs", id, &receipt.host, config, &receipt.route)
 }
 
-fn job_command(operation: &str, id: &str, host: &str, config: Option<&Path>) -> String {
-    let mut command = format!("voff {operation} {id}");
+fn job_command(
+    operation: &str,
+    id: &str,
+    host: &str,
+    config: Option<&Path>,
+    route: &Route,
+) -> String {
+    let mut command = String::new();
+    if let Some(target) = &route.relay {
+        command.push_str(&format!(
+            "{SUBMITTER_SOCKET_ENV}={} ",
+            quote_argument(&target.socket.to_string_lossy())
+        ));
+    }
+    command.push_str(&format!("voff {operation} {id}"));
     if !host.is_empty() {
         command.push_str(&format!(" --host {}", quote_argument(host)));
     }
@@ -946,7 +983,8 @@ fn configured(config: &Path, host: Option<&str>) -> Result<Configured, String> {
     };
     let state_dir = storage_path(&config.state_dir, "state_dir")?;
     let artifact_dir = storage_path(&config.artifact_dir, "artifact_dir")?;
-    if !valid_alias(&route.ssh_alias)
+    if route.relay.is_some()
+        || !valid_alias(&route.ssh_alias)
         || route
             .ssh_config
             .as_ref()
@@ -1160,7 +1198,7 @@ pub fn smoke(
     resume: Option<&Path>,
     group: Option<&str>,
 ) -> Result<(), String> {
-    let (_, settings) = resolve_config(config, host)?;
+    let settings = resolve_config(config, host)?;
     match group {
         Some("isolation") => isolation::smoke(settings, config),
         Some("watch") => watch_smoke::smoke(settings, config),
@@ -1201,7 +1239,7 @@ fn smoke_lifecycle(
     resume: Option<&Path>,
 ) -> Result<(), String> {
     let host = settings.host.clone();
-    let (path, artifacts) = smoke_with(settings, config, resume, resume.is_none(), ssh)?;
+    let (path, artifacts) = smoke_with(settings, config, resume, resume.is_none(), request)?;
     if resume.is_none() {
         // Start a new submitter process after accepting the launch without
         // recording its acknowledgement. It can use only the durable request.
@@ -1311,6 +1349,7 @@ fn discover_worker_with(
         ssh_config: Some(config.to_owned()),
         worker: String::new(),
         account: WORKER_ACCOUNT.into(),
+        relay: None,
     };
     let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
     route.worker = identity["worker"]
@@ -1432,16 +1471,105 @@ fn discover_config_dir() -> Result<PathBuf, String> {
     Ok(home.join(".config"))
 }
 
-fn resolve_config(
+fn paired_config(host: Option<&str>) -> Result<Configured, String> {
+    let (name, path) = provisioned_config(&discover_config_dir()?, host)?;
+    configured(&path, Some(&name))
+}
+
+fn relay_target(
+    socket: OsString,
     config: Option<&Path>,
     host: Option<&str>,
-) -> Result<(PathBuf, Configured), String> {
+) -> Result<RelayRoute, String> {
+    if config.is_some() {
+        return Err(format!(
+            "--config cannot be used with {SUBMITTER_SOCKET_ENV}"
+        ));
+    }
+    let host = host.ok_or_else(|| format!("{SUBMITTER_SOCKET_ENV} requires --host NAME"))?;
+    relay_address(host, Path::new(&socket), SUBMITTER_SOCKET_ENV)
+}
+
+fn relay_address(host: &str, socket: &Path, option: &str) -> Result<RelayRoute, String> {
+    if !provisioned_name(host) {
+        return Err(format!("invalid --host NAME for {option}"));
+    }
+    if !socket.is_absolute() || socket.components().any(|part| part == Component::ParentDir) {
+        return Err(format!(
+            "{option} must be an absolute socket path without '..'"
+        ));
+    }
+    // The path is saved in JSON receipts and shown in reconnect commands.
+    if socket.to_str().is_none() {
+        return Err(format!("{option} must be a UTF-8 socket path"));
+    }
+    Ok(RelayRoute {
+        host: host.to_owned(),
+        socket: socket.components().collect(),
+    })
+}
+
+pub(super) fn serve_submitter(host: &str, socket: &Path) -> Result<(), String> {
+    let target = relay_address(host, socket, "--socket")?;
+    relay::serve(&target.host, &target.socket)
+}
+
+fn relay_storage(env_var: &str, default: &str, host: &str) -> Result<PathBuf, String> {
+    let base = match env::var_os(env_var)
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute())
+    {
+        Some(base) => base,
+        None => env::home_dir()
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| format!("set {env_var} or an absolute home directory"))?
+            .join(default),
+    };
+    Ok(storage_path(&base, env_var)?.join("voff").join(host))
+}
+
+fn relayed(target: RelayRoute) -> Result<Configured, String> {
+    let state_dir = relay_storage("XDG_STATE_HOME", ".local/state", &target.host)?;
+    let artifact_dir = relay_storage("XDG_DATA_HOME", ".local/share", &target.host)?;
+    let reply = relay::request(
+        &target.socket,
+        &target.host,
+        &json!({"v":1,"op":"relay-info"}),
+    )?;
+    let identity = result(versioned_reply(reply, "relay-info")?)?;
+    let worker = identity["worker"]
+        .as_str()
+        .filter(|name| provisioned_name(name))
+        .ok_or("submitter relay returned an invalid worker name")?;
+    let account = identity["account"]
+        .as_str()
+        .filter(|account| !account.trim().is_empty())
+        .ok_or("submitter relay returned an invalid worker account")?;
+    if identity["host"].as_str() != Some(target.host.as_str()) {
+        return Err("submitter relay returned a different host".into());
+    }
+    Ok(Configured {
+        host: target.host.clone(),
+        state_dir,
+        artifact_dir,
+        route: Route {
+            ssh_alias: String::new(),
+            ssh_config: None,
+            worker: worker.to_owned(),
+            account: account.to_owned(),
+            relay: Some(target),
+        },
+    })
+}
+
+fn resolve_config(config: Option<&Path>, host: Option<&str>) -> Result<Configured, String> {
+    if let Some(socket) = env::var_os(SUBMITTER_SOCKET_ENV) {
+        return relayed(relay_target(socket, config, host)?);
+    }
     if let Some(path) = config {
-        Ok((path.to_owned(), configured(path, host)?))
+        configured(path, host)
     } else {
-        let (name, path) = provisioned_config(&discover_config_dir()?, host)?;
-        let config = configured(&path, Some(&name))?;
-        Ok((path, config))
+        paired_config(host)
     }
 }
 
@@ -1449,8 +1577,8 @@ pub fn inspect(config: Option<&Path>, host: Option<&str>, job: Option<&str>) -> 
     if job.is_some_and(|id| !valid_id(id)) {
         return Err("job ID must be 32 lowercase hexadecimal characters".into());
     }
-    let (_, Configured { route, .. }) = resolve_config(config, host)?;
-    let mut transport = ssh;
+    let Configured { route, .. } = resolve_config(config, host)?;
+    let mut transport = request;
     let identity = result(rpc(&mut transport, &route, json!({"v":1, "op":"check"}))?)?;
     check_identity(&identity, &route, None)?;
     let submitter = identity["submitter"]
@@ -1732,6 +1860,70 @@ mod tests {
             configured(&path, Some("other")).unwrap().route.account,
             "other-account"
         );
+    }
+
+    #[test]
+    fn relay_selection_rejects_an_explicit_config_unsafe_path_or_missing_name() {
+        let socket = "/private/tmp/voff/FGX.sock";
+        let target = relay_target(socket.into(), None, Some("FGX")).unwrap();
+        assert_eq!(target.host, "FGX");
+        assert_eq!(target.socket, Path::new(socket));
+        let error =
+            relay_target(socket.into(), Some(Path::new("unreadable")), Some("FGX")).unwrap_err();
+        assert!(error.contains("--config cannot be used"));
+        assert!(relay_target(socket.into(), None, None)
+            .unwrap_err()
+            .contains("requires --host NAME"));
+        assert!(relay_target(socket.into(), None, Some("../FGX"))
+            .unwrap_err()
+            .contains("invalid --host NAME"));
+        for invalid in ["", "FGX.sock", "/private/tmp/../FGX.sock"] {
+            assert!(relay_target(invalid.into(), None, Some("FGX"))
+                .unwrap_err()
+                .contains("absolute socket path"));
+        }
+    }
+
+    #[test]
+    fn an_unreachable_relay_never_uses_the_ssh_command() {
+        let temp = Temp::new();
+        let target = relay_address("synthetic", &temp.0.join("missing.sock"), "--socket").unwrap();
+        let mut route = configured(&client_config(&temp.0, "account"), None)
+            .unwrap()
+            .route;
+        route.relay = Some(target);
+        let result =
+            snapshot::authenticated_submitter(&route, &mut |_| panic!("relay failure reached SSH"));
+        assert!(result.unwrap_err().contains("relay socket"));
+    }
+
+    #[test]
+    fn direct_client_file_cannot_select_a_relay_and_resume_checks_the_transport() {
+        let temp = Temp::new();
+        let path = client_config(&temp.0, "account");
+        let direct = configured(&path, Some("synthetic")).unwrap();
+        let target = relay_address("synthetic", &temp.0.join("worker.sock"), "--socket").unwrap();
+        let mut config: Value = read_record(&path).unwrap();
+        config["hosts"]["synthetic"]["relay"] = json!(target);
+        fs::write(&path, config.to_string()).unwrap();
+        assert!(
+            matches!(configured(&path, None), Err(error) if error.contains("invalid client worker route"))
+        );
+
+        let mut relayed = direct.clone();
+        relayed.route.ssh_alias.clear();
+        relayed.route.relay = Some(target);
+        let err = smoke_with(relayed, None, None, false, |_, _| {
+            Err("offline fixture".into())
+        })
+        .unwrap_err();
+        assert!(err.contains("offline fixture"));
+        let receipt = only_receipt(&temp.0);
+        let err = smoke_with(direct, None, Some(&receipt), false, |_, _| {
+            panic!("relay receipt resumed over SSH")
+        })
+        .unwrap_err();
+        assert!(err.contains("does not match the selected lifecycle worker route"));
     }
 
     fn smoke_fixture_with(
@@ -2237,6 +2429,7 @@ mod tests {
             ssh_config: None,
             worker: "worker".into(),
             account: "account".into(),
+            relay: None,
         };
         let id = "00112233445566778899aabbccddeeff";
         let record = json!({"id":id,"worker":"worker","account":"account","submitter":"alice",

@@ -67,6 +67,23 @@ Before the 0.2.x line, layout changes may require provisioning a fresh
 identity and routes. A deployment may manage its configuration in a separate
 private repository. A checkout must work in tests with temporary fixtures.
 
+### Submitting from inside nono
+
+The submitter operator can delegate access to one paired worker through
+a local Unix socket. The operator starts a foreground service under the
+paired account and chooses the worker at startup. The service holds the
+SSH route and opens connections to the worker's forced command. The
+sandbox receives access to the socket and private space for its evidence.
+Snapshot reads and artifact writes happen in the calling sandbox.
+
+Access to the socket delegates the paired submitter's job privileges on
+that worker, including viewing its jobs, cleaning its outputs, and using
+a paid provider when its LLM grant is active. A separate submitter identity
+is appropriate when these privileges need a separate revocation boundary.
+The operator keeps the service executable, pairing files and SSH credentials
+outside the sandbox's writable directories. Stopping the service ends
+access to future requests. Existing worker jobs retain their lifecycles.
+
 ## Identifying jobs on a shared worker
 
 An operator listing active jobs should be able to answer four questions
