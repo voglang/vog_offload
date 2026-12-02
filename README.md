@@ -195,6 +195,13 @@ A fresh STANDARD job receives the following from the default profile:
 | `OPAM_SWITCH_PREFIX` | `/opt/voff/toolchains/vog-ocaml-5.3.0/_opam` |
 | First two entries in `PATH` | `$OPAM_SWITCH_PREFIX/bin`, then `/Library/Developer/CommandLineTools/usr/bin` |
 | `SDKROOT` | `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk` |
+
+The Claude, GLM and Codex LLM profiles also grant read access to this exact
+switch and the Command Line Tools command, library and SDK directories. A
+model job that builds Vog must set its own `PATH`, `OPAM_SWITCH_PREFIX`,
+`CAML_LD_LIBRARY_PATH` and `SDKROOT`; the broker launcher does not set them.
+The submitter and worker both need builds containing these profile grants.
+Version 0.1.39 carries both sides.
 | `CAML_LD_LIBRARY_PATH` | `$OPAM_SWITCH_PREFIX/lib/stublibs:$OPAM_SWITCH_PREFIX/lib/ocaml/stublibs` |
 
 For native grading on this FGX route, use the absolute switch `bin`
@@ -702,6 +709,19 @@ New executions use bounded broker checks that leave other jobs responsive and
 wait for same-group descendants before recording completion. The upgraded
 controller can resume interrupted cleanup and accept explicit disposal of
 failed snapshots. Already-running jobs finish with their original controllers.
+
+### Upgrade a worker to 0.1.39 for Vog builds in LLM jobs
+
+Build 0.1.39 on both the submitter and worker. On the worker, preview and apply
+the provisioning plan to install the new permission limits:
+
+```sh
+./target/release/voff worker provision --preview
+sudo ./target/release/voff worker provision
+```
+
+New LLM jobs then receive the switch and Command Line Tools read grants.
+Existing jobs keep their pinned profiles and original permission limits.
 
 ### Uninstall a worker
 

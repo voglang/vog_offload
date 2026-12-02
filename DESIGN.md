@@ -258,6 +258,10 @@ library directories, and `SDKROOT` to the Command Line Tools macOS SDK.
 The worker checks these values and read paths against exact allowed entries.
 The profile allows shell redirection through `/dev/null` and grants
 read access to `/dev/random`, `/dev/urandom` and `/dev/zero` for runtimes.
+The Claude, GLM and Codex LLM defaults and worker limits grant the same
+exact switch, Command Line Tools command, library and SDK read paths for
+model jobs that build Vog. Their broker launchers do not set build-tool
+environment variables; the staged workload supplies those values.
 
 **Implementation status (0.1.28).** For STANDARD and Claude jobs, the
 submitter sends its resolved JSON profile and retains the bytes locally
