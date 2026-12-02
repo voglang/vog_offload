@@ -402,6 +402,7 @@ impl Receipt {
     ) -> String {
         let job = &self.jobs[index];
         let retry = job_command("logs", &job.id, &self.host, paths.config, &self.route);
+        self.error = Some(outcome.clone());
         self.jobs[index].diagnosis = Some(Diagnosis {
             outcome: outcome.clone(),
             retry: retry.clone(),
@@ -461,7 +462,12 @@ impl Receipt {
     ) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            let view = self.status(index, submitter, command)?;
+            let view = self.status(index, submitter, command).map_err(|error| {
+                format!(
+                    "Could not observe watch job {}: {error}",
+                    self.jobs[index].id
+                )
+            })?;
             let job = &mut self.jobs[index];
             if matches!(
                 view["state"].as_str(),
@@ -782,6 +788,7 @@ exec "$@"
                     let noisy = &receipt.jobs[1];
                     assert_eq!(noisy.terminal.as_ref().unwrap()["exit_code"], 23);
                     let diagnosis = noisy.diagnosis.as_ref().unwrap();
+                    assert_eq!(receipt.error.as_deref(), Some(diagnosis.outcome.as_str()));
                     assert!(diagnosis
                         .outcome
                         .contains("did not show the expected live activity"));
