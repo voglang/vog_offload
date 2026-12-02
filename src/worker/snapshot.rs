@@ -1,7 +1,7 @@
 use super::{
     controlled_file, display, err, field, hex, job_id, lease_is_live, millis, owned_receipt,
     private_dir, publish_json, registry, remove_workspace, result, stage_lock, sync_dir, Config,
-    REQUEST_LIMIT, STAGE_LOCK,
+    JOB_UNAVAILABLE, REQUEST_LIMIT, STAGE_LOCK,
 };
 use crate::snapshot::{validate_manifest, Manifest, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 const RESERVATION: &str = "snapshot-reservation.json";
 const RESERVATION_NEW: &str = "snapshot-reservation.new";
 const INCOMING: &str = "snapshot-incoming";
-const UNAVAILABLE: &str = "job is unavailable to this submitter and worker";
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct Binding {
@@ -128,7 +127,7 @@ fn owned_reservation(control: &Path, submitter: &str) -> Result<Option<Reservati
         .as_ref()
         .is_some_and(|record| record.binding.submitter != submitter)
     {
-        return Err(UNAVAILABLE.into());
+        return Err(JOB_UNAVAILABLE.into());
     }
     Ok(reservation)
 }
@@ -158,7 +157,7 @@ fn remove_promoted_workspace(path: &Path, reservation: &Reservation) -> Result<(
 }
 
 fn checked_reservation(config: &Config, submitter: &str, id: &str) -> Result<Reservation, String> {
-    let reservation = owned_reservation(&config.control(id), submitter)?.ok_or(UNAVAILABLE)?;
+    let reservation = owned_reservation(&config.control(id), submitter)?.ok_or(JOB_UNAVAILABLE)?;
     reservation.binding.check_worker(config, id)?;
     Ok(reservation)
 }
@@ -478,11 +477,11 @@ fn receive_reserved(
 pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
     let control = config.control(id);
     if !exists(&control)? {
-        return Err(UNAVAILABLE.into());
+        return Err(JOB_UNAVAILABLE.into());
     }
     let _stage = stage_lock(&control, false)?;
     let existing = snapshot_receipt(config, submitter, id, &control)?;
-    let mut reservation = owned_reservation(&control, submitter)?.ok_or(UNAVAILABLE)?;
+    let mut reservation = owned_reservation(&control, submitter)?.ok_or(JOB_UNAVAILABLE)?;
     let binding = &reservation.binding;
     binding.check_worker(config, id)?;
     let mut receipt = match existing {

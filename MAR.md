@@ -54,3 +54,68 @@ Findings 1 through 4 are accepted and fixed in this disposition.
 
 The pass used synthetic workers. A live qualification of the changed
 controller requires installing the reviewed build on a worker.
+
+## GLM independent pass
+
+GLM 5.4 at high reasoning reviewed `facc912` through Pi on FGX from a
+committed source snapshot, with read/search tools and no shell. Its
+report was collected, digest-verified and the review job cleaned.
+An earlier orchestration attempt failed parsing the catalog selector
+before calling Pi. Its failed snapshot has no complete output set,
+an operational example of Codex finding 5.
+
+GLM confirmed the four earlier corrections by inspection. It also
+confirmed that uncertain jobs require special care before disposal
+because execution may still be active. Cancelled jobs keep logs until
+diagnosis and can already be discarded.
+
+- F2, accepted-deferred. Listing and watch enumerate control receipts
+  across submitters. A malformed entry can deny service to healthy
+  scopes. Skipping an unreadable entry and returning a later cursor
+  could permanently lose an event. A follow-up on watch recovery should
+  index ownership independently of the receipt, isolate damaged scopes,
+  and report an explicit recovery gap to the affected owner. Until
+  then, retain the last good cursor and use local worker status to
+  identify the unverified entry. No corrupt-file repair was attempted.
+- F5, rejected as a retry bug. Before the first transport call the
+  submitter durably pins the profile bytes. A missing acknowledgment
+  cannot prove rejection. Replacing the profile on retry would violate
+  the immutable dispatch contract. To change the profile, stage a fresh
+  ID. Local retention is real and remains a separate, deferred storage
+  policy decision alongside terminal evidence retention.
+- Additional residual risks observed by GLM include a missing scoped
+  event stream preventing publication, watch cost growing with total
+  receipt count, and transport stalls outside broker preflight. The
+  platform trust assumptions include nono enforcement on a shared worker
+  UID and the documented read-only Homebrew group.
+- F4, accepted-deferred for observability. The processes that can still
+  produce a result must keep the job running and cancellable. A fixed
+  post-launcher deadline would terminate legitimate background work.
+  Follow up in worker activity and client status with an optional
+  launcher-exit observation, independent of whether a group member is
+  still writing. Failure to publish that observation must never abandon
+  supervision. A zero native launcher exit alongside a cancelled state
+  does not make cancellation a successful job result.
+- F6, accepted-fixed for operations that read a missing job control
+  directory. They now return the same stable unavailable response as
+  an inaccessible job. Status and discard already handled an absent
+  job. Regression cases keep corrupt receipts and unsafe control paths
+  distinguishable from missing jobs.
+- Integration. The worker provisioner retained an installed controller
+  if its known feature checks succeeded. Version 0.1.37 adds a lifecycle
+  capability check so provisioning can replace a 0.1.36 controller and
+  reuse the configured provider enrollments. A synthetic upgrade test
+  covers preview, candidate validation, replacement and idempotence.
+- F3, accepted-fixed. Claude and Pi/GLM smoke fixtures classify known
+  native authentication, quota, rate-limit, overload and timeout
+  failures into fixed codes. Synthetic fixtures include the Claude
+  reset message on successful and unsuccessful CLI exits, structured
+  error envelopes and distinct GLM causes with the same HTTP status.
+  Raw diagnostics are excluded from logs and receipts.
+- F1 and F7, accepted-fixed. New uncertain receipts carry an allowlisted
+  reason. Status, list, watch and local worker inspection show a fixed
+  description without passing raw diagnostics through. New and historical
+  uncertain outcomes expose null exit code and signal. When the launcher
+  exited before fixture verification failed, the worker retains the
+  observed native result as private evidence. Tests cover retained watch
+  history, client views and the isolation fixture failure path.

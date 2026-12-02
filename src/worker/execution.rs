@@ -3,6 +3,7 @@ use super::{
     isolation, owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot,
     stage_lock, standard_profile, sync_dir, Config,
 };
+use crate::uncertainty::Reason as Uncertainty;
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
@@ -145,6 +146,21 @@ struct Installation {
     launcher_sha256: String,
 }
 
+#[derive(Debug)]
+pub(super) struct CommandError {
+    pub(super) reason: Uncertainty,
+    pub(super) detail: String,
+}
+
+impl From<String> for CommandError {
+    fn from(detail: String) -> Self {
+        Self {
+            reason: Uncertainty::ExecutionPreparationFailed,
+            detail,
+        }
+    }
+}
+
 impl Installation {
     fn load(config: &Config, route: Route) -> Result<Self, String> {
         let directory = managed_directory(config)?;
@@ -170,7 +186,7 @@ impl Installation {
         })
     }
 
-    fn preflight(&self, route: Route, profile: Option<&Path>) -> Result<(), String> {
+    fn preflight(&self, route: Route, profile: Option<&Path>) -> Result<(), CommandError> {
         let Some((provider, _)) = route.broker() else {
             return Ok(());
         };
@@ -181,17 +197,27 @@ impl Installation {
         }
         let (status, output) = run_preflight(&mut check, profile.is_some(), CHECK_TIMEOUT)
             .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut => format!(
-                    "managed {provider} launcher check timed out; ask the worker administrator to check its CLI and policy"
-                ),
-                _ => format!("cannot check the managed {provider} launcher: {error}"),
+                io::ErrorKind::TimedOut => CommandError {
+                    reason: Uncertainty::BrokerCheckTimedOut,
+                    detail: format!("managed {provider} launcher check timed out; ask the worker administrator to check its CLI and policy"),
+                },
+                _ => CommandError {
+                    reason: Uncertainty::BrokerCheckFailed,
+                    detail: format!("cannot check the managed {provider} launcher: {error}"),
+                },
             })?;
         if !status.success() {
-            return Err(format!("managed {provider} launcher check failed; ask the worker administrator to check its CLI and policy"));
+            return Err(CommandError {
+                reason: Uncertainty::BrokerCheckFailed,
+                detail: format!("managed {provider} launcher check failed; ask the worker administrator to check its CLI and policy"),
+            });
         }
         let expected = format!("voff-{}-profile-v1\n", route.label());
         if profile.is_some() && output != expected.as_bytes() {
-            return Err(format!("managed {provider} launcher does not support submitter profiles; ask the worker administrator to upgrade it"));
+            return Err(CommandError {
+                reason: Uncertainty::BrokerCheckFailed,
+                detail: format!("managed {provider} launcher does not support submitter profiles; ask the worker administrator to upgrade it"),
+            });
         }
         Ok(())
     }
@@ -525,7 +551,7 @@ pub(super) fn launch(
         if let Err(error) = installation.preflight(route, Some(&profile_path)) {
             fs::remove_file(&profile_path).map_err(err)?;
             sync_dir(&control)?;
-            return Err(error);
+            return Err(error.detail);
         }
         let locked = registry(config)?;
         if locked.observe(&submitter.name, id)? != receipt {
@@ -551,7 +577,7 @@ pub(super) fn launch(
     accept_launch(&locked, id, receipt)
 }
 
-pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Command, String> {
+pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Command, CommandError> {
     let route = Route::parse(receipt)?;
     let spec = Spec::parse(receipt)?;
     let submitter = field(receipt, "submitter")?;
@@ -563,13 +589,13 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
         }
         None if route == Route::Claude => None,
         _ if route == Route::Standard => {
-            return Err("legacy standard dispatch has no pinned submitter profile".into());
+            return Err("legacy standard dispatch has no pinned submitter profile"
+                .to_owned()
+                .into());
         }
         _ => {
             let (provider, _) = route.broker().expect("an LLM route");
-            return Err(format!(
-                "{provider} dispatch has an invalid pinned profile record"
-            ));
+            return Err(format!("{provider} dispatch has an invalid pinned profile record").into());
         }
     };
     let installation = Installation::load(config, route)?;
@@ -580,9 +606,10 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
             && receipt["policy_sha256"] != historical_claude_digest(config)?)
     {
         let label = route.label();
-        return Err(format!(
-            "configured {label} launcher or policy changed after dispatch"
-        ));
+        return Err(CommandError {
+            reason: Uncertainty::LauncherChanged,
+            detail: format!("configured {label} launcher or policy changed after dispatch"),
+        });
     }
     installation.preflight(route, profile.as_deref())?;
     let mut command = Command::new(installation.launcher);

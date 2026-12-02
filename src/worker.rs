@@ -1,4 +1,5 @@
 use crate::access;
+use crate::uncertainty::{self, Reason as Uncertainty};
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,6 +30,7 @@ const REQUEST_LIMIT: u64 = crate::WORKER_REQUEST_LIMIT as u64;
 const ARTIFACT_LIMIT: u64 = 4096;
 const LEASE_ENV: &str = "VOFF_EXECUTION_LEASE";
 const STAGE_LOCK: &str = "stage.lock";
+const JOB_UNAVAILABLE: &str = "job is unavailable to this submitter and worker";
 
 struct Config {
     path: PathBuf,
@@ -109,6 +111,10 @@ fn private_dir(path: &Path, create: bool) -> Result<(), String> {
         }
     }
     let metadata = fs::symlink_metadata(path).map_err(err)?;
+    validate_private_dir(path, &metadata)
+}
+
+fn validate_private_dir(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
     if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
         return Err(format!("unsafe private directory: {}", path.display()));
     }
@@ -241,9 +247,14 @@ impl Registry<'_> {
         events::publish(self, id, receipt)
     }
 
-    fn uncertain(&self, id: &str, receipt: &mut Value, why: &str) -> Result<(), String> {
-        receipt["state"] = json!("uncertain");
-        receipt["diagnostic"] = json!(why);
+    fn uncertain(
+        &self,
+        id: &str,
+        receipt: &mut Value,
+        reason: Uncertainty,
+        detail: Option<&str>,
+    ) -> Result<(), String> {
+        mark_uncertain(receipt, reason, detail);
         self.publish(id, receipt)
     }
 
@@ -314,7 +325,12 @@ fn stage_lock(control: &Path, create: bool) -> Result<File, String> {
 
 fn read_stored_receipt(config: &Config, id: &str) -> Result<Option<Value>, String> {
     let control = config.control(id);
-    private_dir(&control, false)?;
+    let metadata = match fs::symlink_metadata(&control) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(err(error)),
+    };
+    validate_private_dir(&control, &metadata)?;
     let path = control.join("receipt.json");
     if !snapshot::exists(&path)? {
         return Ok(None);
@@ -326,13 +342,13 @@ fn read_stored_receipt(config: &Config, id: &str) -> Result<Option<Value>, Strin
 }
 
 fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
-    let value = read_stored_receipt(config, id)?.ok_or("job receipt is unavailable")?;
+    let value = read_stored_receipt(config, id)?.ok_or(JOB_UNAVAILABLE)?;
     if value["id"] != id
         || value["worker"] != config.worker
         || value["account"] != config.account
         || display(&value, "submitter", 120).is_err()
     {
-        return Err("job is unavailable to this submitter and worker".into());
+        return Err(JOB_UNAVAILABLE.into());
     }
     Ok(value)
 }
@@ -340,7 +356,7 @@ fn read_receipt(config: &Config, id: &str) -> Result<Value, String> {
 fn owned_receipt(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
     let receipt = read_receipt(config, id)?;
     if receipt["submitter"] != submitter {
-        return Err("job is unavailable to this submitter and worker".into());
+        return Err(JOB_UNAVAILABLE.into());
     }
     Ok(receipt)
 }
@@ -357,6 +373,9 @@ fn result(receipt: &Value) -> Value {
         "claimed",
         "launcher",
         "launcher_sha256",
+        "launcher_outcome",
+        "diagnostic",
+        uncertainty::FIELD,
         standard_profile::PINNED.receipt_field,
         claude_profile::PINNED.receipt_field,
         glm_profile::PINNED.receipt_field,
@@ -366,7 +385,25 @@ fn result(receipt: &Value) -> Value {
     ] {
         fields.remove(private);
     }
+    if let Some(reason) = Uncertainty::read(receipt) {
+        reason.expose(&mut visible);
+    } else if let Some(diagnostic) = uncertainty::diagnostic(receipt) {
+        visible["diagnostic"] = json!(diagnostic);
+    }
     visible
+}
+
+fn mark_uncertain(receipt: &mut Value, reason: Uncertainty, detail: Option<&str>) {
+    if !receipt["exit_code"].is_null() || !receipt["signal"].is_null() {
+        receipt["launcher_outcome"] = json!({
+            "exit_code": receipt["exit_code"], "signal": receipt["signal"],
+        });
+    }
+    receipt["state"] = json!("uncertain");
+    receipt["exit_code"] = Value::Null;
+    receipt["signal"] = Value::Null;
+    receipt[uncertainty::FIELD] = json!(reason);
+    receipt["diagnostic"] = json!(detail.unwrap_or_else(|| reason.description()));
 }
 
 fn collected(receipt: &Value) -> bool {
@@ -398,8 +435,7 @@ fn reconcile(
             isolation::clean_abandoned_marker(config, id)?;
         }
         if active {
-            value["state"] = json!("uncertain");
-            value["diagnostic"] = json!("accepted execution has no live controller lease");
+            mark_uncertain(value, Uncertainty::ControllerLeaseLost, None);
             return Ok(true);
         }
     }
@@ -535,7 +571,7 @@ fn accept_launch(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Resul
         });
     }
     if child.spawn().is_err() {
-        registry.uncertain(id, &mut receipt, "could not start detached controller")?;
+        registry.uncertain(id, &mut receipt, Uncertainty::ControllerStartFailed, None)?;
     }
     Ok(result(&receipt))
 }
@@ -632,15 +668,18 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         let mut command = if let Some(prepared) = prepared {
             match prepared {
                 Ok(command) => command,
-                Err(why) => return registry.uncertain(id, &mut receipt, &why),
+                Err(failure) => {
+                    return registry.uncertain(
+                        id,
+                        &mut receipt,
+                        failure.reason,
+                        Some(&failure.detail),
+                    );
+                }
             }
         } else {
             if receipt["launcher"] != json!(config.launcher) {
-                return registry.uncertain(
-                    id,
-                    &mut receipt,
-                    "configured launcher changed after launch",
-                );
+                return registry.uncertain(id, &mut receipt, Uncertainty::LauncherChanged, None);
             }
             let mut command = Command::new(&config.launcher);
             command.arg(&workspace);
@@ -648,7 +687,14 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         };
         let fixtures = match isolation::Fixtures::start(config, id, &receipt, &mut command) {
             Ok(fixtures) => fixtures,
-            Err(why) => return registry.uncertain(id, &mut receipt, &why),
+            Err(why) => {
+                return registry.uncertain(
+                    id,
+                    &mut receipt,
+                    Uncertainty::IsolationPreparationFailed,
+                    Some(&why),
+                );
+            }
         };
         receipt["claimed"] = json!(true);
         receipt["claimed_ms"] = json!(millis());
@@ -664,11 +710,12 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             .stderr(Stdio::piped());
         let mut launcher = match cancel::spawn(&mut command) {
             Ok(child) => child,
-            Err(_) => {
+            Err(error) => {
                 return registry.uncertain(
                     id,
                     &mut receipt,
-                    "could not execute the configured launcher",
+                    Uncertainty::LauncherStartFailed,
+                    Some(&error.to_string()),
                 );
             }
         };
@@ -726,7 +773,8 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
                     return registry.uncertain(
                         id,
                         &mut receipt,
-                        &format!("isolation fixture verification failed: {why}"),
+                        Uncertainty::isolation_verification(&why),
+                        Some(&why),
                     );
                 }
             }
@@ -966,7 +1014,7 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     if op == "status" && !snapshot::exists(&config.control(id).join("receipt.json"))? {
         return snapshot::unpublished(config, submitter, id)?
             .map(|reservation| status::with_activity(&config.control(id), reservation))
-            .ok_or_else(|| "job is unavailable to this submitter and worker".into());
+            .ok_or_else(|| JOB_UNAVAILABLE.into());
     }
     let receipt = registry.observe(submitter, id)?;
     if receipt["kind"] == "snapshot" && op != "status" {
@@ -1249,7 +1297,7 @@ exec "$@"
         let stored = read_receipt(&config, ID).unwrap();
         fs::write(&pinned, default).unwrap();
         assert_eq!(
-            execution::command(&config, ID, &stored).unwrap_err(),
+            execution::command(&config, ID, &stored).unwrap_err().detail,
             "pinned standard profile failed its integrity check"
         );
         fs::write(&pinned, &exact).unwrap();
@@ -1311,7 +1359,9 @@ exec "$@"
         );
         assert_eq!(read_receipt(&config, ID).unwrap(), receipt);
         assert_eq!(
-            execution::command(&config, ID, &receipt).unwrap_err(),
+            execution::command(&config, ID, &receipt)
+                .unwrap_err()
+                .detail,
             "legacy standard dispatch has no pinned submitter profile"
         );
     }
@@ -1462,14 +1512,14 @@ exec "$@"
         let stored = read_receipt(&config, ID).unwrap();
         fs::write(&pinned, default).unwrap();
         assert_eq!(
-            execution::command(&config, ID, &stored).unwrap_err(),
+            execution::command(&config, ID, &stored).unwrap_err().detail,
             "pinned claude profile failed its integrity check"
         );
         fs::write(&pinned, &exact).unwrap();
         let launcher_bytes = fs::read(&launcher).unwrap();
         fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
         assert_eq!(
-            execution::command(&config, ID, &stored).unwrap_err(),
+            execution::command(&config, ID, &stored).unwrap_err().detail,
             "configured claude launcher or policy changed after dispatch"
         );
         fs::write(&launcher, launcher_bytes).unwrap();
@@ -1596,7 +1646,7 @@ exec "$@"
         assert_eq!(stored["launcher"], json!(launcher));
         fs::write(&pinned, b"{}").unwrap();
         assert_eq!(
-            execution::command(&config, ID, &stored).unwrap_err(),
+            execution::command(&config, ID, &stored).unwrap_err().detail,
             "pinned glm profile failed its integrity check"
         );
         fs::write(&pinned, default).unwrap();
@@ -1709,7 +1759,7 @@ exec "$@"
         assert_eq!(stored["launcher"], json!(launcher));
         fs::write(&pinned, b"{}").unwrap();
         assert_eq!(
-            execution::command(&config, ID, &stored).unwrap_err(),
+            execution::command(&config, ID, &stored).unwrap_err().detail,
             "pinned codex profile failed its integrity check"
         );
         fs::write(&pinned, profile).unwrap();
@@ -1787,7 +1837,9 @@ exec "$@"
         );
         fs::write(profile, b"{}").unwrap();
         assert_eq!(
-            execution::command(&config, ID, &receipt).unwrap_err(),
+            execution::command(&config, ID, &receipt)
+                .unwrap_err()
+                .detail,
             "configured claude launcher or policy changed after dispatch"
         );
         assert_eq!(read_receipt(&config, ID).unwrap(), receipt);
@@ -1916,6 +1968,45 @@ printf 'voff-claude-profile-v1\n'
             .iter()
             .map(|event| event["kind"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn status_watch_and_admin_show_only_safe_uncertainty_for_a_legacy_receipt() {
+        const PRIVATE_DETAIL: &str = "synthetic-private-path\nsynthetic-private-token";
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let mut old = read_receipt(&config, ID).unwrap();
+        old["state"] = json!("uncertain");
+        old["exit_code"] = json!(0);
+        old["diagnostic"] = json!(format!(
+            "isolation fixture verification failed: {PRIVATE_DETAIL}"
+        ));
+        write_receipt(&config.control(ID), &old).unwrap();
+
+        let query = |op| dispatch(&config, &json!({"v": 1, "op": op, "id": ID})).unwrap();
+        let status = query("status");
+        let list = query("list");
+        let page = watch(&config, None);
+        let terminal = page["events"].as_array().unwrap().last().unwrap();
+        let reason = Uncertainty::IsolationVerificationFailed;
+        for view in [&status, &list["jobs"][0], terminal] {
+            assert_eq!(view["state"], "uncertain");
+            assert_eq!(view[uncertainty::FIELD], json!(reason));
+            assert_eq!(view["diagnostic"], reason.description());
+            assert_eq!(view.get("exit_code"), Some(&Value::Null));
+            assert_eq!(view.get("signal"), Some(&Value::Null));
+            assert!(!view.to_string().contains("synthetic-private"));
+        }
+        assert_eq!(watch(&config, None), page);
+        let administrative = status::report(&config, None);
+        assert!(
+            administrative.contains(reason.description()),
+            "{administrative}"
+        );
+        assert!(!administrative.contains("synthetic-private"));
+        let stored = read_receipt(&config, ID).unwrap();
+        assert_eq!(stored["diagnostic"], old["diagnostic"]);
+        assert_eq!(stored["exit_code"], 0);
     }
 
     #[test]

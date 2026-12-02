@@ -284,7 +284,7 @@ impl Fixtures {
                 .zip(&current)
                 .any(|(before, after)| !before.same_as(after))
             {
-                return Err("an isolation marker was replaced during execution".into());
+                return Err(crate::uncertainty::ISOLATION_MARKER_REPLACED.into());
             }
             Ok(evidence(&self.sibling))
         })();

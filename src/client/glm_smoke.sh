@@ -36,8 +36,9 @@ model="$(printf '%s\n' "$catalog" | /usr/bin/perl -ane '
 
 printf '%s\n' '{"retry":{"enabled":false,"provider":{"maxRetries":0,"timeoutMs":60000}}}' \
     >"$PI_CODING_AGENT_DIR/settings.json" || exit 24
-reply="$(run_pi --mode json --print --provider zai --model "$model" --thinking off \
-    --system-prompt 'Return the requested text exactly.' 'Reply with exactly PONG')" || exit 24
+smoke_provider=glm
+capture_provider_reply run_pi --mode json --print --provider zai --model "$model" --thinking off \
+    --system-prompt 'Return the requested text exactly.' 'Reply with exactly PONG'
 
 # Keep Pi events private and emit only the validated result. Pi can exit
 # successfully after a provider error, so verify the terminal message itself.

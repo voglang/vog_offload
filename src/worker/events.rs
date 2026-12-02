@@ -2,6 +2,7 @@ use super::{
     collected, controlled_file, display, err, field, hex, millis, private_dir, publish_json,
     read_receipt, read_stored_receipt, reconcile, snapshot, write_receipt, Config, Registry,
 };
+use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -203,6 +204,7 @@ impl Stream {
             started_ms: state.cancellation_start(receipt),
             exit_code: outcome(receipt, "exit_code"),
             signal: outcome(receipt, "signal"),
+            uncertainty_reason: Uncertainty::read(receipt),
             collected: collected(receipt),
         });
         Ok(())
@@ -210,6 +212,9 @@ impl Stream {
 }
 
 fn outcome(receipt: &Value, key: &str) -> Option<i32> {
+    if receipt["state"] == "uncertain" {
+        return None;
+    }
     receipt[key]
         .as_i64()
         .and_then(|value| i32::try_from(value).ok())
@@ -266,6 +271,8 @@ struct Event {
     started_ms: Option<u64>,
     exit_code: Option<i32>,
     signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uncertainty_reason: Option<Uncertainty>,
     collected: bool,
 }
 
@@ -274,8 +281,9 @@ impl Event {
         State::read(receipt).is_ok_and(|state| self.state == state)
             && self.collected == collected(receipt)
             && self.started_ms == self.state.cancellation_start(receipt)
-            && self.exit_code == outcome(receipt, "exit_code")
-            && self.signal == outcome(receipt, "signal")
+            && (self.state == State::Uncertain
+                || (self.exit_code == outcome(receipt, "exit_code")
+                    && self.signal == outcome(receipt, "signal")))
     }
 
     fn view(&self, stream: &Stream, id: &str, receipt: &Value) -> Value {
@@ -298,6 +306,12 @@ impl Event {
         });
         if let Some(started_ms) = self.started_ms {
             view["started_ms"] = json!(started_ms);
+        }
+        if self.state == State::Uncertain {
+            self.uncertainty_reason
+                .or_else(|| Uncertainty::read(receipt))
+                .unwrap_or(Uncertainty::Unrecorded)
+                .expose(&mut view);
         }
         view
     }

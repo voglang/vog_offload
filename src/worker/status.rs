@@ -2,6 +2,7 @@ use super::{
     controlled_file, display, err, field, hex, lease_is_live, logs, millis, private_dir,
     read_receipt, Config,
 };
+use crate::uncertainty::Reason as Uncertainty;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -131,6 +132,7 @@ struct Job {
     reason: String,
     state: &'static str,
     activity: Activity,
+    uncertainty_reason: Option<Uncertainty>,
     control_kib: Result<u64, String>,
     workspace_kib: Result<Option<u64>, String>,
 }
@@ -209,6 +211,7 @@ fn read_job(
         reason,
         state,
         activity,
+        uncertainty_reason: Uncertainty::read(&receipt),
         control_kib: allocated_kib(&config.control(id)),
         workspace_kib,
     })
@@ -324,6 +327,9 @@ pub(super) fn report(config: &Config, install: Option<&Path>) -> String {
                 writeln!(output, "    Requested by {requested_by:?}").unwrap();
             }
             writeln!(output, "    Reason {:?}", job.reason).unwrap();
+            if let Some(reason) = job.uncertainty_reason {
+                writeln!(output, "    {}", reason.description()).unwrap();
+            }
         }
     }
     writeln!(output, "\nUnmatched or unverified entries").unwrap();

@@ -2642,6 +2642,14 @@ fn worker_upgrades_a_controller_without_the_codex_system_configuration_policy() 
     );
 }
 
+#[test]
+fn worker_upgrades_a_controller_without_the_job_lifecycle_repairs() {
+    assert_controller_upgrade(
+        "__check-job-lifecycle-recovery",
+        "the updated job lifecycle",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

@@ -349,8 +349,10 @@ voff watch --host FGX --after "$cursor"
 Each event has an opaque `event_id`, a `job_id`, a `kind`, the job
 `state`, the worker’s `observed_ms` timestamp, and nullable `exit_code`
 and `signal`, along with available job attribution (topic, reason and
-requester). A job that exits nonzero is still `completed`. An
-`uncertain` outcome means the worker could not establish how it ended.
+requester). A job that exits nonzero is still `completed`. When the
+worker records an `uncertain` outcome, status and watch show an
+`uncertainty_reason` code and a short diagnostic. The job's exit code
+and signal are null because its outcome is unverified.
 
 Save the event IDs and the next cursor durably with your handling of
 the events. If the connection or consumer fails before that save, retry
@@ -658,6 +660,23 @@ copy on your path.
    ```
 
 Repeat steps 3–5 for each new submitter–worker pair, including self-offload.
+
+### Upgrade a worker to 0.1.37
+
+Use the 0.1.37 release binary to preview and apply the upgrade on the worker.
+The provisioning plan includes **Replace controller** for a 0.1.36
+installation.
+
+```sh
+./target/release/voff worker provision --preview
+sudo ./target/release/voff worker provision
+```
+
+New executions use bounded broker checks that leave other jobs responsive and
+wait for same-group descendants before recording completion. The upgraded
+controller can resume interrupted verified cleanup. Already-running jobs finish
+with their original controllers. Run `voff smoke codex` from a 0.1.37 submitter
+for the updated Codex failure diagnostics.
 
 ### Uninstall a worker
 

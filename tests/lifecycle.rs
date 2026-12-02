@@ -586,6 +586,71 @@ printf 'pending' > result.txt
 }
 
 #[test]
+fn unknown_and_foreign_jobs_share_an_unavailable_response() {
+    let fixture = Fixture::new();
+    let (state, owner, foreign) = cancellation_worker(&fixture);
+    let unavailable = json!({
+        "v": 1,
+        "ok": false,
+        "code": "rejected",
+        "error": "job is unavailable to this submitter and worker",
+    });
+    let assert_unavailable = |config| {
+        for op in [
+            "status",
+            "logs",
+            "launch",
+            "collect",
+            "clean",
+            "release",
+            "exec-snapshot",
+            "cancel",
+            "collect-snapshot",
+            "read-output",
+            "clean-snapshot",
+            "discard-snapshot",
+        ] {
+            let request = json!({"v": 1, "op": op, "id": FIRST});
+            let reply = endpoint(config, &request, false).unwrap();
+            assert_eq!(reply, unavailable, "{op}");
+        }
+    };
+    assert_unavailable(&owner);
+    assert!(!state.join("control").join(FIRST).exists());
+
+    stage_task(&owner, FIRST, b"exit 0\n");
+    assert_unavailable(&foreign);
+    assert_eq!(
+        rpc(&owner, json!({"v": 1, "op": "status", "id": FIRST}))["state"],
+        "staged"
+    );
+
+    fs::write(state.join("control").join(FIRST).join("receipt.json"), b"{").unwrap();
+    let cancel = json!({"v": 1, "op": "cancel", "id": FIRST});
+    let reply = endpoint(&owner, &cancel, false).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid receipt:"),
+        "{reply}"
+    );
+
+    std::os::unix::fs::symlink(state.join("missing"), state.join("control").join(SECOND)).unwrap();
+    let cancel = json!({"v": 1, "op": "cancel", "id": SECOND});
+    let reply = endpoint(&owner, &cancel, false).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("unsafe private directory:"),
+        "{reply}"
+    );
+}
+
+#[test]
 fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
     let fixture = Fixture::new();
     let (state, owner, _) = cancellation_worker(&fixture);

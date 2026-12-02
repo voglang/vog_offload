@@ -1,6 +1,7 @@
 use super::{
     check_identity, resolve_config, result, rpc, snapshot, ssh_command, valid_id, Configured, Route,
 };
+use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde_json::{json, Value};
 use std::{
@@ -76,6 +77,9 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
         "event_id": event_id, "job_id": job_id, "kind": kind, "state": state,
         "observed_ms": observed_ms, "exit_code": exit_code, "signal": signal,
     });
+    if let Some(reason) = Uncertainty::read(event) {
+        reason.expose(&mut view);
+    }
     if let Some(started_ms) = event.get("started_ms") {
         view["started_ms"] = json!(started_ms
             .as_u64()
@@ -321,6 +325,31 @@ mod tests {
         assert!(view["signal"].is_null());
         event["started_ms"] = json!(-1);
         assert!(event_view(&event, "event").is_err());
+    }
+
+    #[test]
+    fn watch_reconstructs_uncertainty_from_allowlisted_values() {
+        let mut response = response();
+        let event = &mut response["result"]["events"][0];
+        event["state"] = json!("uncertain");
+        event["kind"] = json!("uncertain");
+        event["uncertainty_reason"] = json!("broker_check_timed_out");
+        event["diagnostic"] = json!("synthetic-private diagnostic\n");
+        let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
+        let event = &page["events"][0];
+        assert_eq!(event["uncertainty_reason"], "broker_check_timed_out");
+        assert_eq!(
+            event["diagnostic"],
+            "The configured broker launcher check timed out."
+        );
+        assert_eq!(event.get("exit_code"), Some(&Value::Null));
+        assert_eq!(event.get("signal"), Some(&Value::Null));
+        assert!(!page.to_string().contains("synthetic-private"));
+
+        response["result"]["events"][0]["uncertainty_reason"] = json!("synthetic-private-code");
+        let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
+        assert_eq!(page["events"][0]["uncertainty_reason"], "unrecorded");
+        assert!(!page.to_string().contains("synthetic-private"));
     }
 
     #[test]

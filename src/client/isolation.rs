@@ -357,13 +357,22 @@ fn terminal_outcome(value: &Value) -> Result<(), String> {
     {
         return Ok(());
     }
+    if let Some(reason) = crate::uncertainty::Reason::read(value) {
+        return Err(format!(
+            "The outcome of isolation job {} on worker {} is uncertain. {}",
+            value["id"],
+            value["worker"],
+            reason.description()
+        ));
+    }
     let mut error = format!(
         "Isolation job {} on worker {} finished in state {} with exit code {}, signal {} and invocation count {}.",
         value["id"], value["worker"], value["state"], value["exit_code"], value["signal"],
         value["invocations"]
     );
-    if let Some(diagnostic) = value["diagnostic"].as_str() {
-        error.push_str(&format!(" Worker diagnostic {diagnostic:?}."));
+    if let Some(diagnostic) = crate::uncertainty::diagnostic(value) {
+        error.push(' ');
+        error.push_str(diagnostic);
     }
     Err(error)
 }
@@ -547,8 +556,8 @@ fi' DEBUG
                 "did not produce the expected own-canary and denial evidence",
             ),
             ("startup", "nono: Operation not permitted"),
-            ("post-missing", "isolation fixture verification failed"),
-            ("replaced", "an isolation marker was replaced"),
+            ("post-missing", "could not verify the isolation fixtures"),
+            ("replaced", "An isolation marker was replaced"),
             ("no-host-marker", "cannot verify synthetic host credential"),
             ("no-standard-launcher", "sudo voff worker provision"),
         ] {
@@ -570,6 +579,21 @@ fi' DEBUG
                     .as_str()
                     .unwrap()
                     .contains(expected));
+            }
+            if matches!(mode, "post-missing" | "replaced") {
+                let terminal = &job["last_terminal"];
+                assert_eq!(terminal["state"], "uncertain");
+                assert_eq!(terminal.get("exit_code"), Some(&Value::Null));
+                assert_eq!(terminal.get("signal"), Some(&Value::Null));
+                assert!(terminal.get("launcher_outcome").is_none());
+                let control = worker_marker(&temp, job["id"].as_str().unwrap());
+                let stored: Value = read_record(&control.with_file_name("receipt.json")).unwrap();
+                assert_eq!(
+                    stored["launcher_outcome"],
+                    json!({"exit_code": 0, "signal": null})
+                );
+                assert_eq!(stored.get("exit_code"), Some(&Value::Null));
+                assert_eq!(stored.get("signal"), Some(&Value::Null));
             }
             if job["last_terminal"].is_object() {
                 assert!(!worker_marker(&temp, job["id"].as_str().unwrap()).exists());

@@ -1381,7 +1381,11 @@ fn public_job(
         }
     }
     view.insert("activity".into(), status::public_activity(value)?);
-    Ok(Value::Object(view))
+    let mut view = Value::Object(view);
+    if let Some(reason) = crate::uncertainty::Reason::read(value) {
+        reason.expose(&mut view);
+    }
+    Ok(view)
 }
 
 pub(crate) fn provisioned_name(name: &str) -> bool {
@@ -2483,5 +2487,23 @@ mod tests {
         assert!(!view.to_string().contains("private"));
         assert!(public_job(&record, &route, "eve", None).is_err());
         assert!(public_job(&record, &route, "alice", Some("unexpected")).is_err());
+
+        let mut uncertain = record;
+        uncertain["state"] = json!("uncertain");
+        uncertain["exit_code"] = json!(0);
+        uncertain["uncertainty_reason"] = json!("private\nunknown diagnostic code");
+        let view = public_job(&uncertain, &route, "alice", Some(id)).unwrap();
+        assert_eq!(view["uncertainty_reason"], "unrecorded");
+        assert_eq!(view.get("exit_code"), Some(&Value::Null));
+        assert_eq!(view.get("signal"), Some(&Value::Null));
+        assert!(!view.to_string().contains("private"));
+
+        uncertain["uncertainty_reason"] = json!("controller_lease_lost");
+        let view = public_job(&uncertain, &route, "alice", Some(id)).unwrap();
+        assert_eq!(view["uncertainty_reason"], "controller_lease_lost");
+        assert_eq!(
+            view["diagnostic"],
+            "The accepted execution has no live controller lease."
+        );
     }
 }

@@ -34,7 +34,10 @@ pub(super) const GLM: Provider = Provider {
     credentials: &["/Library/Application Support/org.voglang.voff/glm-token"],
     credential_option: Some("--glm-key-file"),
     deadline: DEADLINE,
-    script: include_str!("glm_smoke.sh"),
+    script: concat!(
+        include_str!("provider_smoke_capture.sh"),
+        include_str!("glm_smoke.sh"),
+    ),
 };
 
 pub(super) const CODEX: Provider = Provider {
@@ -60,8 +63,9 @@ pub(super) struct Provider {
     script: &'static str,
 }
 
-const CLAUDE_SCRIPT: &str = r#"#!/bin/sh
-exec 2>/dev/null
+const CLAUDE_SCRIPT: &str = concat!(
+    include_str!("provider_smoke_capture.sh"),
+    r#"exec 2>/dev/null
 set -eu
 umask 077
 
@@ -87,12 +91,13 @@ export CLAUDE_CODE_MAX_RETRIES=0 CLAUDE_CODE_NONSTREAMING_TIMEOUT_RETRIES=0
 export API_TIMEOUT_MS=60000
 # A fresh home and empty setting sources preserve the brokered OAuth route.
 # Keep provider output in memory and only emit the validated fields.
-reply="$(claude --print --output-format json --no-session-persistence \
+smoke_provider=claude
+capture_provider_reply claude --print --output-format json --no-session-persistence \
     --setting-sources '' --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
     --disable-slash-commands --tools '' --disallowedTools '*' \
     --max-turns 1 --model fable --effort high \
     --system-prompt 'Return the requested text exactly.' \
-    'Reply with exactly PONG' </dev/null)" || exit 24
+    'Reply with exactly PONG' </dev/null
 
 result="$(printf '%s' "$reply" | /usr/bin/perl -MJSON::PP -e '
     local $/;
@@ -109,7 +114,8 @@ result="$(printf '%s' "$reply" | /usr/bin/perl -MJSON::PP -e '
     print encode_json({ model => $models[0], output => "PONG" });
 ')" || exit 25
 printf '%s\n' "$result" >result.json
-"#;
+"#,
+);
 
 #[derive(Serialize)]
 struct Receipt {
@@ -505,6 +511,11 @@ impl Terminal {
             ("claude", Some(23)) => "Claude CLI is unavailable in the worker sandbox".into(),
             ("claude", Some(24)) => "Claude CLI failed through the broker. Check the worker CLI version, broker and enrollment".into(),
             ("claude", Some(25)) => "Claude CLI did not report one resolved Fable model and the exact PONG reply".into(),
+            ("claude" | "glm", Some(27)) => format!("{name} request timed out waiting for a brokered reply"),
+            ("claude" | "glm", Some(28)) => format!("{name} reported an authentication or access error. Check worker enrollment and the broker"),
+            ("claude" | "glm", Some(29)) => format!("{name} reported a rate or usage limit"),
+            ("claude" | "glm", Some(30)) => format!("{name} reported temporary overload"),
+            ("claude" | "glm", Some(33)) => format!("{name} reported a usage quota or billing limit"),
             ("codex", Some(23)) => "Codex CLI is unavailable in the worker sandbox".into(),
             ("codex", Some(24)) => "Codex CLI failed through the broker. Check the worker Codex version, broker and subscription enrollment".into(),
             ("codex", Some(25)) => "Codex CLI did not report one completed turn with exact PONG and no tool items".into(),
@@ -765,10 +776,10 @@ exit "$MOCK_EXIT"
             "result":"PONG","modelUsage":{MODEL:{"outputTokens":1}},
             "diagnostic":PROVIDER_CANARY,
         });
-        let run = |reply: &Value, code: &str| {
+        let run_with_diagnostic = |reply: &Value, code: &str, diagnostic: &str| {
             let output = script_command(&temp.0, &credential)
                 .env("MOCK_REPLY", reply.to_string())
-                .env("MOCK_DIAGNOSTIC", PROVIDER_CANARY)
+                .env("MOCK_DIAGNOSTIC", format!("{diagnostic} {PROVIDER_CANARY}"))
                 .env("MOCK_EXIT", code)
                 .output()
                 .unwrap();
@@ -776,6 +787,7 @@ exit "$MOCK_EXIT"
             assert!(output.stderr.is_empty());
             output.status.code()
         };
+        let run = |reply: &Value, code: &str| run_with_diagnostic(reply, code, "");
         assert_eq!(run(&base, "0"), Some(0));
         let result = fs::read(temp.0.join(OUTPUT)).unwrap();
         assert_eq!(
@@ -812,6 +824,30 @@ exit "$MOCK_EXIT"
             assert!(!temp.0.join(OUTPUT).exists());
         }
         assert_eq!(run(&base, "1"), Some(24));
+        for (provider_error, expected) in [
+            ("You've hit your Fable limit · resets 7pm", 33),
+            ("API Error: 529 Overloaded", 30),
+            ("API Error: 429 Too Many Requests", 29),
+        ] {
+            let reply = json!({"type":"result","subtype":"success","is_error":true,
+                "result":format!("{provider_error} {PROVIDER_CANARY}")});
+            assert_eq!(run(&reply, "0"), Some(expected));
+            assert_eq!(run(&reply, "1"), Some(expected));
+        }
+        for (diagnostic, expected) in [
+            ("API Error: HTTP 401 Unauthorized", 28),
+            ("request timed out", 27),
+        ] {
+            assert_eq!(run_with_diagnostic(&base, "1", diagnostic), Some(expected));
+        }
+        assert_eq!(
+            run(
+                &json!({"type":"error","error":{"type":"rate_limit_error",
+            "details":{"error_code":"enforced_spend_limit_reached"},"message":PROVIDER_CANARY}}),
+                "1"
+            ),
+            Some(33)
+        );
         assert!(!temp.0.join(OUTPUT).exists());
     }
 
@@ -979,6 +1015,28 @@ exit "$MOCK_EXIT"
             Some(25)
         );
         assert_eq!(run(catalog, &complete, "1"), Some(24));
+        for (status, code, expected) in [
+            (401, "1003", 28),
+            (429, "1302", 29),
+            (429, "1305", 30),
+            (429, "1308", 33),
+        ] {
+            let body = json!({"error":{"code":code,"message":PROVIDER_CANARY}});
+            let failure = json!({"type":"message_end", "message":{
+                "role":"assistant", "provider":"zai", "model":GLM_MODEL, "stopReason":"error",
+                "errorMessage":format!("{status} {body}"),
+            }});
+            assert_eq!(
+                run(catalog, std::slice::from_ref(&failure), "0"),
+                Some(expected)
+            );
+            assert_eq!(run(catalog, &[failure], "1"), Some(expected));
+        }
+        let timeout = json!({"type":"message_end", "message":{
+            "role":"assistant", "provider":"zai", "model":GLM_MODEL, "stopReason":"error",
+            "errorMessage":format!("request timed out {PROVIDER_CANARY}"),
+        }});
+        assert_eq!(run(catalog, &[timeout], "0"), Some(27));
         assert_eq!(run("zai glm-9.1-flash", &complete, "0"), Some(26));
         assert!(!temp.0.join(OUTPUT).exists());
     }

@@ -1,6 +1,7 @@
 use super::{
     controlled_file, err, millis, owned_receipt, registry, result, stage_lock, Config, Registry,
 };
+use crate::uncertainty::Reason as Uncertainty;
 use serde_json::{json, Value};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -93,10 +94,10 @@ pub(super) fn monitor<'a>(
     let mut cancelling_since: Option<Instant> = None;
     let mut forced = false;
     let mut stopped = false;
-    let record_uncertain = |why: &str| {
+    let record_uncertain = |reason, detail: Option<&str>| {
         let registry = registry(config)?;
         let mut receipt = owned_receipt(config, submitter, id)?;
-        registry.uncertain(id, &mut receipt, why)?;
+        registry.uncertain(id, &mut receipt, reason, detail)?;
         Ok(None)
     };
 
@@ -105,7 +106,10 @@ pub(super) fn monitor<'a>(
             match exited(group) {
                 Ok(exited) => launcher_exited = exited,
                 Err(error) => {
-                    return record_uncertain(&format!("could not observe launcher exit: {error}"));
+                    return record_uncertain(
+                        Uncertainty::LauncherExitObservationFailed,
+                        Some(&error.to_string()),
+                    );
                 }
             }
         }
@@ -131,18 +135,22 @@ pub(super) fn monitor<'a>(
                 Some(started) => started,
                 None => {
                     if let Err(error) = request_stop(group, libc::SIGTERM) {
-                        return record_uncertain(&format!(
-                            "could not stop job process group: {error}"
-                        ));
+                        return record_uncertain(
+                            Uncertainty::ProcessGroupStopFailed,
+                            Some(&format!("could not stop job process group: {error}")),
+                        );
                     }
                     *cancelling_since.insert(Instant::now())
                 }
             };
             if !forced && started.elapsed() >= TERM_GRACE {
                 if let Err(error) = request_stop(group, libc::SIGKILL) {
-                    return record_uncertain(&format!(
-                        "could not force job process group to stop: {error}"
-                    ));
+                    return record_uncertain(
+                        Uncertainty::ProcessGroupStopFailed,
+                        Some(&format!(
+                            "could not force job process group to stop: {error}"
+                        )),
+                    );
                 }
                 forced = true;
             }
@@ -155,20 +163,21 @@ pub(super) fn monitor<'a>(
             match group_stopped(group) {
                 Ok(confirmed) => stopped = confirmed,
                 Err(error) => {
-                    return record_uncertain(&format!(
-                        "could not verify job process group stopped: {error}"
-                    ));
+                    return record_uncertain(
+                        Uncertainty::ProcessGroupVerificationFailed,
+                        Some(&error.to_string()),
+                    );
                 }
             }
         }
         if let Some(started) = cancelling_since {
             if started.elapsed() >= STOP_LIMIT && !(stopped && drained) {
-                let why = if stopped {
-                    "execution logs did not close after stopping the job process group"
+                let reason = if stopped {
+                    Uncertainty::CancellationLogsOpen
                 } else {
-                    "job process group did not stop within the cancellation deadline"
+                    Uncertainty::CancellationDeadlineExceeded
                 };
-                return record_uncertain(why);
+                return record_uncertain(reason, None);
             }
         }
 
@@ -186,7 +195,8 @@ pub(super) fn monitor<'a>(
                     registry.uncertain(
                         id,
                         &mut receipt,
-                        &format!("could not reap launcher: {error}"),
+                        Uncertainty::LauncherReapFailed,
+                        Some(&error.to_string()),
                     )?;
                     return Ok(None);
                 }

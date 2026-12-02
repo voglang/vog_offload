@@ -11,6 +11,7 @@ mod provision;
 mod snapshot;
 mod submitter_grants;
 mod submitter_profile;
+mod uncertainty;
 mod watch;
 mod worker;
 
@@ -478,6 +479,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-isolation-markers"
                     | "__check-job-activity"
                     | "__check-claude-profile"
+                    | "__check-job-lifecycle-recovery"
             ) =>
         {
             return Ok(())
@@ -775,6 +777,8 @@ mod tests {
         assert!(run_args(&["__check-homebrew-read-group", "extra"]).is_err());
         assert!(run_args(&["__check-job-cancel"]).is_ok());
         assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
+        assert!(run_args(&["__check-job-lifecycle-recovery"]).is_ok());
+        assert!(run_args(&["__check-job-lifecycle-recovery", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
         assert!(run_args(&["__check-glm-broker"]).is_ok());
