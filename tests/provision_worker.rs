@@ -2663,6 +2663,14 @@ fn worker_upgrades_a_0_1_39_controller_without_proof_rooms() {
     assert_controller_upgrade("__check-proof-room", "Claude proof rooms");
 }
 
+#[test]
+fn worker_upgrades_a_0_1_40_controller_without_the_runtime_extraction_fix() {
+    assert_controller_upgrade(
+        "__check-proof-runtime-extraction",
+        "isolated proof-room runtime extraction",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

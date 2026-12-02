@@ -544,6 +544,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-job-lifecycle-recovery"
                     | "__check-discard-failed-snapshot"
                     | "__check-proof-room"
+                    | "__check-proof-runtime-extraction"
             ) =>
         {
             return Ok(())

@@ -115,7 +115,7 @@ pub(crate) fn prepare(workspace: &Path, harness: &Path, nono: &Path) -> Result<P
         .arg(&archive)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(private_file(&harness.join("runtime.stderr"))?)
+        .stderr(Stdio::inherit())
         .spawn()
         .map_err(|error| format!("cannot start isolated proof-room runtime setup: {error}"))?;
 
