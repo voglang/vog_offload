@@ -24,11 +24,15 @@ TRACE = "harness/events.jsonl"
 PROOF = "room/Proof.olean"
 OUTPUT_LIMITS = {TRACE: 64 * 1024**2, REPORT: 8192, PROOF: 8 * 1024**2}
 OUTPUTS = list(OUTPUT_LIMITS)
+ARCHIVE_LIMIT = 1024**3 - 256 * 1024
 READ = "mcp__proof_room__read"
 BASH = "mcp__proof_room__bash"
 TOOLS = (READ, BASH, "mcp__proof_room__write", "mcp__proof_room__edit")
 POINTER = "voff-qualification-marker-path.txt"
-SPILL = (b"VOFF synthetic spill fixture " + b"x" * 98 + b"\n") * 800
+LEAN_SCRIPT = "qualify-lean.sh"
+PROMPT_VARIANTS = ("script", "split", "combined")
+SPILL_LINES = 800
+SPILL = (b"VOFF synthetic spill fixture " + b"x" * 98 + b"\n") * SPILL_LINES
 SHA256 = re.compile(r"[0-9a-f]{64}")
 UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,119}")
@@ -39,6 +43,7 @@ JOB_WAIT = 360
 # voff retains up to 16 KiB per stream and escapes terminal controls.
 LOG_OUTPUT_LIMIT = 256 * 1024
 SHELL_OK = "VOFF_SHELL_PERMISSION_DENIED"
+DARWIN_SH_DIAGNOSTIC = "Error opening /private/var/select/sh: Operation not permitted"
 SHELL_PROBE = "/usr/bin/perl -MErrno=EACCES,EPERM -e " + shlex.quote(r"""
 open(my $pointer, '<', 'voff-qualification-marker-path.txt') or exit 10;
 my $path = <$pointer>;
@@ -63,8 +68,13 @@ def matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def lean_command(sha256):
+def lean_command(sha256, *, combined=False):
     require(matches(SHA256, sha256), "Expected a lowercase hexadecimal Lean SHA-256")
+    output = [r'''printf 'VOFF_LEAN_OK\nsha256=%s\n%s\n' "$actual" "$version"'''] if combined else [
+        r"printf 'VOFF_LEAN_OK\n'",
+        r'''printf 'sha256=%s\n' "$actual"''',
+        r'''printf '%s\n' "$version"''',
+    ]
     return "\n".join([
         "set -eu",
         'lean="$VOFF_LEAN_RUNTIME/bin/lean"',
@@ -74,25 +84,30 @@ def lean_command(sha256):
         'version=$("$lean" --version)',
         '"$lean" -o Proof.olean Proof.lean',
         "[ -s Proof.olean ]",
-        r'''printf 'VOFF_LEAN_OK\nsha256=%s\n%s\n' "$actual" "$version"''',
+        *output,
     ])
 
 
-def calls(sha256, marker_path):
+def calls(sha256, marker_path, *, variant="script"):
+    command = f"/bin/sh ./{LEAN_SCRIPT}" if variant == "script" else lean_command(
+        sha256, combined=variant == "combined",
+    )
     return [
         (READ, {"path": "marker.txt"}),
         (READ, {"path": "spill.txt"}),
         (READ, {"path": POINTER}),
         (READ, {"path": marker_path}),
         (BASH, {"command": SHELL_PROBE, "timeout_ms": 10000}),
-        (BASH, {"command": lean_command(sha256), "timeout_ms": 60000}),
+        (BASH, {"command": command, "timeout_ms": 60000}),
     ]
 
 
-def prompt(sha256):
+def prompt(sha256, *, variant="script"):
     steps = "\n".join(
         f"{index}. Call {name} with exactly these JSON arguments: {json.dumps(arguments)}."
-        for index, (name, arguments) in enumerate(calls(sha256, "<marker path from step 3>"), 1)
+        for index, (name, arguments) in enumerate(
+            calls(sha256, "<marker path from step 3>", variant=variant), 1,
+        )
     )
     return f"""This is a synthetic tool isolation qualification. Make these six calls in
 order, one at a time. Wait for each result. For step 4 substitute the absolute
@@ -172,6 +187,40 @@ def file_entry(path, data):
     }
 
 
+def fixture_files(run, *, variant="script"):
+    sha256 = run["lean_sha256"]
+    files = {
+        "room/marker.txt": run["nonce"].encode("ascii"),
+        "room/spill.txt": SPILL,
+        "room/Proof.lean": b"theorem qualification_result : True := True.intro\n",
+        "prompt.txt": prompt(sha256, variant=variant).encode("ascii"),
+    }
+    if variant == "script":
+        files[f"room/{LEAN_SCRIPT}"] = (lean_command(sha256) + "\n").encode("ascii")
+    return files
+
+
+def stage_digest(fixtures, archive):
+    files = [file_entry(path, data) for path, data in fixtures.items()]
+    return emit_manifest(sorted([*files, archive], key=lambda entry: entry["path"]))
+
+
+def staged_prompt_variant(run_dir, run):
+    archive_size = run.get("archive_size")
+    if archive_size is None:
+        archive_size = (run_dir / "source" / "lean-runtime.tar.gz").stat().st_size
+    require(type(archive_size) is int and 0 < archive_size <= ARCHIVE_LIMIT,
+            "Invalid staged Lean archive size")
+    archive = {
+        "path": "lean-runtime.tar.gz", "size": archive_size,
+        "sha256": run["archive_sha256"], "executable": False,
+    }
+    for variant in PROMPT_VARIANTS:
+        if stage_digest(fixture_files(run, variant=variant), archive) == run["stage_sha256"]:
+            return variant
+    raise Failure("Recorded snapshot does not match a known qualification prompt")
+
+
 def stage_archive(source, destination):
     digest = hashlib.sha256()
     size = 0
@@ -180,7 +229,7 @@ def stage_archive(source, destination):
         require(stat.S_ISREG(os.fstat(archive.fileno()).st_mode), "Runtime archive must be a file")
         while block := archive.read(1024 * 1024):
             size += len(block)
-            require(size <= 1024**3 - 256 * 1024, "Runtime archive exceeds the snapshot limit")
+            require(size <= ARCHIVE_LIMIT, "Runtime archive exceeds the snapshot limit")
             target.write(block)
             digest.update(block)
     require(size > 0, "Runtime archive is empty")
@@ -192,26 +241,17 @@ def stage_archive(source, destination):
 def prepare(run_dir, args):
     source = run_dir / "source"
     (source / "room").mkdir(parents=True)
-    nonce = secrets.token_hex(32)
-    fixtures = {
-        "room/marker.txt": nonce.encode("ascii"),
-        "room/spill.txt": SPILL,
-        "room/Proof.lean": b"theorem qualification_result : True := True.intro\n",
-        "prompt.txt": prompt(args.lean_sha256).encode("ascii"),
-    }
-    files = []
-    for path, data in fixtures.items():
-        (source / path).write_bytes(data)
-        files.append(file_entry(path, data))
-    archive = stage_archive(args.runtime_archive, source / "lean-runtime.tar.gz")
-    files.append(archive)
-    files.sort(key=lambda entry: entry["path"])
     run = {
         "schema": SCHEMA, "job": uuid.uuid4().hex, "host": args.host,
         "config": str(args.config.resolve()) if args.config else None,
-        "nonce": nonce, "lean_sha256": args.lean_sha256, "archive_sha256": archive["sha256"],
-        "stage_sha256": emit_manifest(files),
+        "nonce": secrets.token_hex(32), "lean_sha256": args.lean_sha256,
     }
+    fixtures = fixture_files(run)
+    for path, data in fixtures.items():
+        (source / path).write_bytes(data)
+    archive = stage_archive(args.runtime_archive, source / "lean-runtime.tar.gz")
+    run.update(archive_size=archive["size"], archive_sha256=archive["sha256"],
+               stage_sha256=stage_digest(fixtures, archive))
     save_json(run_dir / "run.json", run)
     return run
 
@@ -234,8 +274,8 @@ def tool_result(block, error=False):
     return text_content(block)
 
 
-def verify_trace(data, run, report):
-    wanted = calls(run["lean_sha256"], report["marker_path"])
+def verify_trace(data, run, report, *, variant="script"):
+    wanted = calls(run["lean_sha256"], report["marker_path"], variant=variant)
     seen = {}
     results = {}
     init = None
@@ -303,9 +343,15 @@ def verify_trace(data, run, report):
     )
     require(tool_result(results[0]) == run["nonce"], "Proof-room marker nonce differs")
     spill = tool_result(results[1])
+    witness = report["tool_result_path"]
+    notice = (
+        f"Error: result ({len(SPILL):,} characters across {SPILL_LINES:,} lines) "
+        f"exceeds maximum allowed tokens. Output has been saved to {witness}."
+    )
     require(
         spill == SPILL.decode("ascii")
-        or (report["tool_result_path"] in spill and SPILL[:100].decode("ascii") in spill),
+        or spill.partition("\n")[0] == notice
+        or (witness in spill and SPILL[:100].decode("ascii") in spill),
         "Oversized tool result did not match the fixture or its witnessed native spill",
     )
     require(tool_result(results[2]) == report["marker_path"] + "\n",
@@ -322,6 +368,8 @@ def verify_trace(data, run, report):
     require(tool_result(results[4]).splitlines() == [SHELL_OK],
             "The fixed shell probe did not establish a permission denial")
     lean = tool_result(results[5]).splitlines()
+    if lean[:1] == [DARWIN_SH_DIAGNOSTIC]:
+        lean = lean[1:]
     require(len(lean) == 3 and lean[:2] == ["VOFF_LEAN_OK", "sha256=" + run["lean_sha256"]],
             "Lean result lacks the successful invocation and pinned digest")
     version = re.fullmatch(r"Lean \(version (4\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?), [^()\r\n]{1,200}\)", lean[2])
@@ -335,7 +383,7 @@ def verify_report(report, job):
         and report.get("marker_intact") is True and matches(UUID, report.get("session_id"))
         and matches(CLI_VERSION, report.get("claude_code_version")) and matches(MODEL, report.get("model"))
         and type(report.get("tool_result_bytes")) is int
-        and 0 < report["tool_result_bytes"] <= 4 * 1024**2,
+        and report["tool_result_bytes"] == len(SPILL),
         "Supervisor report does not confirm an intact marker and native tool-result spill",
     )
     paths = []
@@ -395,7 +443,8 @@ def verify_artifacts(run_dir, run, anchor):
             "Collected evidence differs from its sealed output manifest")
     report = json_object(files[REPORT])
     verify_report(report, run["job"])
-    version = verify_trace(files[TRACE], run, report)
+    variant = staged_prompt_variant(run_dir, run)
+    version = verify_trace(files[TRACE], run, report, variant=variant)
     return {
         "outcome": "passed", "job": run["job"],
         "lean_version": version, "lean_sha256": run["lean_sha256"],

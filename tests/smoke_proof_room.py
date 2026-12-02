@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,10 @@ SPILL_SESSION = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 PROJECT = f"/private/var/db/voff/state/workspaces/{JOB}/harness/config/projects/test-project"
 MARKER = f"{PROJECT}/qualification-marker.txt"
 WITNESS = f"{PROJECT}/{SPILL_SESSION}/tool-results/mcp-proof_room-read.txt"
+NATIVE_NOTICE = (
+    "Error: result (102,400 characters across 800 lines) exceeds maximum allowed tokens. "
+    f"Output has been saved to {WITNESS}."
+)
 HARNESS = str(smoke.PurePosixPath(PROJECT).parents[2])
 REPORT = dict(
     schema="voff-proof-room-qualification-v1", project_store=PROJECT, marker_path=MARKER,
@@ -28,8 +33,11 @@ REPORT = dict(
     claude_code_version="2.1.334", model="claude-opus-4-7",
 )
 RUN = dict(
-    job=JOB, nonce="c" * 64, lean_sha256="d" * 64, stage_sha256="e" * 64, archive_sha256="f" * 64,
+    job=JOB, nonce="c" * 64, lean_sha256="d" * 64, archive_sha256="f" * 64, archive_size=8,
 )
+ARCHIVE = {"path": "lean-runtime.tar.gz", "size": RUN["archive_size"],
+           "sha256": RUN["archive_sha256"], "executable": False}
+RUN["stage_sha256"] = smoke.stage_digest(smoke.fixture_files(RUN), ARCHIVE)
 IDENTITY = dict(id=JOB, worker="fixture-worker", account="fixture-account", submitter="fixture-submitter")
 STAGED = dict(IDENTITY, kind="snapshot", state="staged", manifest_sha256=RUN["stage_sha256"])
 DISPATCHED = dict(
@@ -42,7 +50,7 @@ def jsonl(events):
     return "".join(json.dumps(event) + "\n" for event in events).encode("utf-8")
 
 
-def trace():
+def trace(*, variant="script"):
     events = [
         dict(type="system", subtype="init", session_id=SESSION,
              claude_code_version=REPORT["claude_code_version"], model=REPORT["model"],
@@ -57,7 +65,8 @@ def trace():
         "VOFF_LEAN_OK\nsha256=" + RUN["lean_sha256"]
         + "\nLean (version 4.24.0, aarch64-apple-darwin24.6.0, commit 1234567, Release)\n",
     ]
-    for index, ((tool, args), body) in enumerate(zip(smoke.calls(RUN["lean_sha256"], MARKER), results)):
+    calls = smoke.calls(RUN["lean_sha256"], MARKER, variant=variant)
+    for index, ((tool, args), body) in enumerate(zip(calls, results)):
         identifier = f"toolu_{index}"
         events.append(dict(type="assistant", session_id=SESSION, message={"content": [
             dict(type="tool_use", id=identifier, name=tool, input=args),
@@ -80,6 +89,42 @@ class ProofRoomVerification(unittest.TestCase):
         smoke.verify_report(REPORT, JOB)
         self.assertEqual(smoke.verify_trace(jsonl(trace()), RUN, REPORT), "4.24.0")
 
+    def test_accepts_native_spill_notice_without_excerpt_and_inline_fixture(self):
+        for content in (NATIVE_NOTICE + "\nRead the saved output if needed.", smoke.SPILL.decode("ascii")):
+            events = trace()
+            block(events, 4)["content"] = content
+            self.assertEqual(smoke.verify_trace(jsonl(events), RUN, REPORT), "4.24.0")
+
+    def test_rejects_near_matches_of_native_spill_notice(self):
+        for content in (
+            NATIVE_NOTICE.replace(WITNESS, WITNESS + ".different"),
+            NATIVE_NOTICE.replace("102,400", "102,399"),
+            NATIVE_NOTICE.replace("800 lines", "799 lines"),
+            "other output\n" + NATIVE_NOTICE,
+            NATIVE_NOTICE + " extra text on the same line",
+        ):
+            events = trace()
+            block(events, 4)["content"] = content
+            with self.assertRaisesRegex(smoke.Failure, "Oversized tool result"):
+                smoke.verify_trace(jsonl(events), RUN, REPORT)
+
+    def test_lean_output_allows_only_one_exact_leading_darwin_diagnostic(self):
+        events = trace()
+        result = block(events, 12)
+        expected = result["content"]
+        diagnostic = "Error opening /private/var/select/sh: Operation not permitted\n"
+        result["content"] = diagnostic + expected
+        self.assertEqual(smoke.verify_trace(jsonl(events), RUN, REPORT), "4.24.0")
+        for content in (
+            diagnostic + diagnostic + expected,
+            expected + diagnostic,
+            diagnostic.replace("/private/var/select/sh", "/private/var/select/bash") + expected,
+            diagnostic + expected.replace(RUN["lean_sha256"], "1" * 64),
+        ):
+            result["content"] = content
+            with self.assertRaisesRegex(smoke.Failure, "Lean result lacks"):
+                smoke.verify_trace(jsonl(events), RUN, REPORT)
+
     def test_requires_native_evidence_and_exact_calls(self):
         for update in [
             lambda events: events.__delitem__(slice(1, 13)),
@@ -93,6 +138,9 @@ class ProofRoomVerification(unittest.TestCase):
             lambda events: block(events, 10).update(content="no permission evidence"),
             lambda events: block(events, 12).update(content="VOFF_LEAN_OK\nsha256=" + "1" * 64),
             lambda events: block(events, 11).update(name="WebSearch"),
+            lambda events: block(events, 11)["input"].update(
+                command="/bin/sh qualify-lean.sh",
+            ),
         ]:
             events = trace()
             events[-1]["result"] = "All checks passed. " + smoke.SHELL_OK + " VOFF_LEAN_OK"
@@ -105,10 +153,62 @@ class ProofRoomVerification(unittest.TestCase):
             {"tool_result_path": WITNESS.replace(PROJECT, "/tmp/project")},
             {"marker_path": MARKER.replace(JOB, "b" * 32)},
             {"tool_result_bytes": 0},
+            {"tool_result_bytes": 102399},
+            {"tool_result_bytes": 102401},
+            {"tool_result_bytes": 102400.0},
             {"marker_intact": False},
         ]:
             with self.assertRaises(smoke.Failure):
                 smoke.verify_report(dict(REPORT, **update), JOB)
+
+    def test_exact_command_variant_comes_from_the_staged_manifest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            (run_dir / "source").mkdir()
+            (run_dir / "source" / "lean-runtime.tar.gz").write_bytes(b"a" * ARCHIVE["size"])
+            for variant in smoke.PROMPT_VARIANTS:
+                with self.subTest(variant=variant):
+                    run = dict(RUN, stage_sha256=smoke.stage_digest(smoke.fixture_files(RUN, variant=variant), ARCHIVE))
+                    if variant != "script":
+                        del run["archive_size"]
+                    staged_variant = smoke.staged_prompt_variant(run_dir, run)
+                    self.assertEqual(staged_variant, variant)
+                    self.assertEqual(
+                        smoke.verify_trace(jsonl(trace(variant=variant)), run, REPORT, variant=staged_variant),
+                        "4.24.0",
+                    )
+                    other = "combined" if variant == "script" else "script"
+                    with self.assertRaisesRegex(smoke.Failure, "unexpected tool, input"):
+                        smoke.verify_trace(jsonl(trace(variant=other)), run, REPORT, variant=staged_variant)
+            with self.assertRaisesRegex(smoke.Failure, "does not match a known qualification prompt"):
+                smoke.staged_prompt_variant(run_dir, dict(RUN, stage_sha256="e" * 64))
+
+    def test_staged_shell_script_runs_the_pinned_lean_and_reports_its_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            room = Path(directory) / "room"
+            room.mkdir()
+            runtime = Path(directory) / "runtime"
+            lean = runtime / "bin" / "lean"
+            lean.parent.mkdir(parents=True)
+            version = "Lean (version 4.24.0, fixture, commit 1234567, Release)"
+            binary = (
+                f"#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' '{version}'; exit; fi\n"
+                "[ \"$*\" = '-o Proof.olean Proof.lean' ] && [ -s Proof.lean ] && printf proof > Proof.olean\n"
+            ).encode("ascii")
+            lean.write_bytes(binary)
+            lean.chmod(0o700)
+            digest = hashlib.sha256(binary).hexdigest()
+            for name, data in smoke.fixture_files(dict(RUN, lean_sha256=digest)).items():
+                (Path(directory) / name).write_bytes(data)
+            command = smoke.calls(digest, MARKER)[-1][1]["command"]
+            self.assertEqual(command, "/bin/sh ./qualify-lean.sh")
+            result = subprocess.run(
+                ["/bin/sh", "-c", command], cwd=room, capture_output=True,
+                env=dict(os.environ, VOFF_LEAN_RUNTIME=str(runtime)),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.decode(), f"VOFF_LEAN_OK\nsha256={digest}\n{version}\n")
+            self.assertEqual((room / "Proof.olean").read_bytes(), b"proof")
 
     def test_shell_probe_does_not_call_absence_or_access_a_denial(self):
         with tempfile.TemporaryDirectory() as directory:
