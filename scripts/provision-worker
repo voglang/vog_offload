@@ -1114,7 +1114,7 @@ print_plan_summary() {
     local -a create=(Create ' directory') repair=(Repair ' directory')
     local -a install=(Install '') replace=(Replace '') keep=(Keep '')
 
-    printf '\nSummary\n'
+    printf '\nSummary (voff v%s)\n' "$VOFF_CLI_VERSION"
     if [ -z "$group_record" ]; then
         printf '  Create %s account and group\n' "$account"
     elif [ -z "$user_record" ]; then

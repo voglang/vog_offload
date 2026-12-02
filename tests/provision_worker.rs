@@ -660,6 +660,7 @@ printf '%s\n' 'fixture Claude setup finished'
         command
             .env_clear()
             .env("FIXTURE", &self.root)
+            .env("VOFF_CLI_VERSION", env!("CARGO_PKG_VERSION"))
             .args([
                 "--noprofile",
                 "--norc",
@@ -1602,11 +1603,12 @@ fn interactive_glm_hides_key_and_leaves_preview_and_cancellation_read_only() {
 
 const APPLY_PLAN_PROMPT: &str = "Apply this plan?";
 const PREVIEW_END: &str = "Preview only. No changes applied.";
+const SUMMARY_HEADING: &str = concat!("\nSummary (voff v", env!("CARGO_PKG_VERSION"), ")\n");
 const CLAUDE_TOKEN_PROMPT: &str =
     "Paste the Claude setup token (input hidden). Finish with Return on an empty line:";
 
 fn summary_rows<'a>(plan: &'a str, ending: &str) -> Vec<&'a str> {
-    let (details, summary) = plan.split_once("\nSummary\n").expect(plan);
+    let (details, summary) = plan.split_once(SUMMARY_HEADING).expect(plan);
     let (summary, rest) = summary.split_once(ending).expect(plan);
     assert!(summary.ends_with('\n'), "{plan}");
     assert!(
@@ -2187,7 +2189,7 @@ fn worker_provision_previews_and_declines_apply_at_eof() {
     let (account, details) = details.split_once("\nJob permissions\n").expect(&plan);
     let (permissions, details) = details.split_once("\nSSH and enrollment\n").expect(&plan);
     let (ssh, details) = details.split_once("\nVerification hashes\n").expect(&plan);
-    let (hashes, _) = details.split_once("\nSummary\n").expect(&plan);
+    let (hashes, _) = details.split_once(SUMMARY_HEADING).expect(&plan);
     assert!(
         account.contains("Dedicated local non-admin account and group voffworker"),
         "{plan}"
