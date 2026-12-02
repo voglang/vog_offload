@@ -298,6 +298,9 @@ checks the enrolled account. The last published bearer survives a failed
 refresh. Jobs receive the per-session substitute credential for
 `POST /backend-api/codex/responses` and keep their Codex state in the
 job workspace.
+The default Codex profile permits an exact read of the `/etc` entry so
+the CLI can resolve it on macOS. It permits recursive reads under
+`/private/etc/codex` for administrator-provided Codex configuration.
 
 `voff worker provision --claude` enrolls the worker subscription at a
 terminal. On first use the administrator signs in as the invoking user

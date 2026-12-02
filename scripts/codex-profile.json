@@ -25,13 +25,14 @@
       "/usr/share",
       "/System/Library",
       "/System/Cryptexes",
+      "/private/etc/codex",
       "/private/var/db/dyld",
       "/usr/local/bin",
       "/usr/local/Caskroom/codex",
       "/usr/local/lib"
     ],
     "allow_file": ["/dev/null"],
-    "read_file": ["/dev/random", "/dev/urandom", "/dev/zero"],
+    "read_file": ["/dev/random", "/dev/urandom", "/dev/zero", "/etc"],
     "deny": [
       "/Library/Application Support/org.voglang.voff",
       "/private/var/db/voff/home",

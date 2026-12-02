@@ -292,6 +292,10 @@ Codex CLI gets a private workspace home and sends Responses requests to
 a loopback endpoint using a substitute bearer. Submitters with the
 existing LLM grant can use the route once enrollment succeeds.
 
+Use voff 0.1.36 or later on both ends for Codex system configuration
+lookup. On an enrolled worker, rerun `sudo voff worker provision` to
+update the controller and reuse the existing subscription login.
+
 From a paired submitter with that grant, run the focused qualification.
 For model work, stage a snapshot and select Codex at dispatch.
 

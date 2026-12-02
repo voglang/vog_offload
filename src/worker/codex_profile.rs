@@ -28,6 +28,45 @@ mod tests {
     }
 
     #[test]
+    fn admits_the_previous_profile_without_system_configuration_reads() {
+        let mut profile: Value = serde_json::from_str(DEFAULT).unwrap();
+        for (field, path) in [("read", "/private/etc/codex"), ("read_file", "/etc")] {
+            let paths = profile["filesystem"][field].as_array_mut().unwrap();
+            let original_len = paths.len();
+            paths.retain(|entry| entry != path);
+            assert_eq!(paths.len() + 1, original_len);
+        }
+        let profile = profile.to_string();
+        assert_eq!(
+            admit(&profile).unwrap(),
+            crate::digest(profile.as_bytes()).unwrap()
+        );
+    }
+
+    #[test]
+    fn limits_system_configuration_reads_to_the_etc_entry_and_codex_directory() {
+        let default: Value = serde_json::from_str(DEFAULT).unwrap();
+        for (field, path) in [
+            ("read", "/etc"),
+            ("read", "/private/etc"),
+            ("read", "/private/etc/ssh"),
+            ("read_file", "/etc/passwd"),
+            ("read_file", "/private/etc/ssh/sshd_config"),
+        ] {
+            let mut profile = default.clone();
+            profile["filesystem"][field]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(path));
+            let error = admit(&profile.to_string()).unwrap_err();
+            assert!(
+                error.contains(&format!("filesystem.{field} disallows {path:?}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_changes_to_the_responses_route_and_credential_isolation() {
         let default: Value = serde_json::from_str(DEFAULT).unwrap();
         for (section, key, value) in [

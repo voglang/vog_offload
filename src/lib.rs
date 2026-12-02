@@ -474,6 +474,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-claude-broker"
                     | "__check-glm-broker"
                     | "__check-codex-broker"
+                    | "__check-codex-system-config"
                     | "__check-isolation-markers"
                     | "__check-job-activity"
                     | "__check-claude-profile"
@@ -780,6 +781,8 @@ mod tests {
         assert!(run_args(&["__check-glm-broker", "extra"]).is_err());
         assert!(run_args(&["__check-codex-broker"]).is_ok());
         assert!(run_args(&["__check-codex-broker", "extra"]).is_err());
+        assert!(run_args(&["__check-codex-system-config"]).is_ok());
+        assert!(run_args(&["__check-codex-system-config", "extra"]).is_err());
         assert!(run_args(&["__check-isolation-markers"]).is_ok());
         assert!(run_args(&["__check-isolation-markers", "extra"]).is_err());
         assert!(run_args(&["__check-job-activity"]).is_ok());

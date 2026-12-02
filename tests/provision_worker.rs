@@ -2628,17 +2628,35 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
 
 #[test]
 fn worker_upgrades_a_controller_without_the_standard_native_toolchain_policy() {
+    assert_controller_upgrade(
+        "__check-standard-native-toolchain",
+        "the standard native toolchain policy",
+    );
+}
+
+#[test]
+fn worker_upgrades_a_controller_without_the_codex_system_configuration_policy() {
+    assert_controller_upgrade(
+        "__check-codex-system-config",
+        "the Codex system configuration policy",
+    );
+}
+
+fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);
     assert!(initial.status.success(), "{initial:?}");
 
     let controller = fixture.install().join("voff");
-    let previous = br#"#!/bin/sh
+    let previous = format!(
+        r#"#!/bin/sh
 case "$*" in
-    '__check-standard-native-toolchain') exit 1 ;;
+    '{missing_check}') exit 1 ;;
     *) exit 0 ;;
 esac
-"#;
+"#
+    );
+    let previous = previous.as_bytes();
     fs::write(&controller, previous).unwrap();
     let preview = fixture
         .configured_command()
@@ -2660,8 +2678,11 @@ esac
         "/usr/bin/true",
     ]));
     assert!(!unsupported.status.success(), "{unsupported:?}");
-    assert!(String::from_utf8_lossy(&unsupported.stderr)
-        .contains("supplied controller does not support the standard native toolchain policy"));
+    assert!(
+        String::from_utf8_lossy(&unsupported.stderr).contains(&format!(
+            "supplied controller does not support {missing_policy}"
+        ))
+    );
     assert_eq!(fs::read(&controller).unwrap(), previous);
 
     let applied = fixture.run(None);
