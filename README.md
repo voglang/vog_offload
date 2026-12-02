@@ -6,7 +6,7 @@ Surplex is the working proof of concept. This repository starts with the
 requirements learned from using it for builds, reviews and blind evals.
 
 Authorized submitters can stage snapshots, execute standard commands and
-collect verified outputs. Workers can also offer brokered Claude and GLM routes
+collect verified outputs. Workers can also offer brokered Claude, GLM and Codex routes
 to submitters with an explicit LLM grant. Provisioning supports submitters
 on macOS and Linux and workers on macOS. The [design and acceptance criteria](DESIGN.md)
 describe the execution modes and provider qualification.
@@ -52,6 +52,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff smoke watch` | Check live job activity and recover both a success and a failure on reconnect. |
 | Submitter | `voff smoke cancel` | Cancel a running STANDARD job and verify its child stops while a sibling finishes. |
 | Submitter | `voff smoke claude` | Send a small Claude request through the worker broker and verify its response. |
+| Submitter | `voff smoke codex` | Qualify the worker’s Codex subscription route with a focused request. |
 | Submitter | `voff smoke glm` | Send one request through the Pi/Z.ai broker and verify the response and model. |
 | Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
@@ -275,6 +276,36 @@ worker key only for Z.ai Coding Plan chat completions. The smoke checks
 that the job cannot open the worker key, verifies the model and the
 `PONG` response, and cleans the job after collection.
 
+## Enable Codex on a worker
+
+Install the Codex CLI in a shared location on the Mac worker. In a
+worker terminal, review the provisioning plan and complete the device
+sign-in with the ChatGPT account intended for this worker.
+
+```sh
+sudo voff worker provision --codex
+```
+
+The worker maintains its own subscription login. The supervisor refreshes
+the credential before starting a broker session when needed. The job’s
+Codex CLI gets a private workspace home and sends Responses requests to
+a loopback endpoint using a substitute bearer. Submitters with the
+existing LLM grant can use the route once enrollment succeeds.
+
+From a paired submitter with that grant, run the focused qualification.
+For model work, stage a snapshot and select Codex at dispatch.
+
+```sh
+voff smoke codex --host FGX
+voff exec "$JOB_ID" --host FGX --mode llm --provider codex \
+  --output result.json -- /bin/sh job.sh
+```
+
+The smoke selects the highest-priority Astra entry in the worker CLI’s
+bundled catalog. The receipt records that requested model and the
+verified reply. Codex’s completion events do not identify the model
+that served the request.
+
 ## Check whether a job is active
 
 Run `voff status JOB_ID --host FGX` to inspect one job, or omit the ID to
@@ -460,10 +491,10 @@ to itself, run:
 voff smoke
 ```
 
-The suite runs lifecycle, isolation, watch and cancellation. It also makes one live request for each configured Claude or GLM
+The suite runs lifecycle, isolation, watch and cancellation. It also makes one live request for each configured Claude, GLM or Codex
 route available to this submitter.
 Select one check with `voff smoke lifecycle`, `voff smoke isolation`,
-`voff smoke watch`, `voff smoke cancel`, `voff smoke claude`, or `voff smoke glm`.
+`voff smoke watch`, `voff smoke cancel`, `voff smoke claude`, `voff smoke glm`, or `voff smoke codex`.
 With multiple paired workers, add `--host NAME`.
 
 The watch check runs two STANDARD jobs together. One stays quiet and

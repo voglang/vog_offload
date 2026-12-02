@@ -80,6 +80,8 @@ claude_supervisor=$data/claude-supervisor
 claude_token=$install/claude-token
 glm_supervisor=$data/glm-supervisor
 glm_token=$install/glm-token
+codex_supervisor=$data/codex-supervisor
+codex_enrolled=$install/codex-enrolled
 isolation_credential=$install/isolation-credential
 home_entries=(Library .config)
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
@@ -319,8 +321,8 @@ check_install_contents() {
     for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
         exists "$path" || continue
         case "${path##*/}" in
-            account-identity|worker.json|authorized_keys|lifecycle-profile.json|claude-profile.json) root_path "$path" file 644 ;;
-            voff|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|launch-glm|ssh-entry) root_path "$path" file 755 ;;
+            account-identity|worker.json|authorized_keys|lifecycle-profile.json|claude-profile.json|codex-enrolled) root_path "$path" file 644 ;;
+            voff|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|launch-glm|launch-codex|ssh-entry) root_path "$path" file 755 ;;
             claude-token|glm-token|isolation-credential)
                 [ "$directory" = "$install" ] || fail "unexpected credential in retirement staging at $path"
                 root_path "$path" file
@@ -415,7 +417,7 @@ check_data() {
         exists "$path" || continue
         case "${path##*/}" in
             home) check_home "$path" ;;
-            state|claude-supervisor|glm-supervisor)
+            state|claude-supervisor|glm-supervisor|codex-supervisor)
                 [[ "${path##*/}" = state || "$directory" = "$data" ]] ||
                     fail "unexpected supervisor state in retirement staging at $path"
                 [ ! -L "$path" ] && [ -d "$path" ] || fail "expected worker directory at $path"
@@ -641,7 +643,8 @@ inspect() {
             done
         fi
         for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist" \
-            "$claude_supervisor" "$claude_token" "$glm_supervisor" "$glm_token" "$isolation_credential"; do
+            "$claude_supervisor" "$claude_token" "$glm_supervisor" "$glm_token" \
+            "$codex_supervisor" "$codex_enrolled" "$isolation_credential"; do
             ! exists "$path" || fail "active worker path reappeared after retirement at $path"
         done
         if exists "$archive"; then
@@ -999,6 +1002,9 @@ print_plan() {
     if exists "$glm_supervisor"; then
         printf '  Delete private GLM supervisor state at %s\n' "$glm_supervisor"
     fi
+    if exists "$codex_supervisor"; then
+        printf '  Permanently delete the dedicated Codex login and bearer state at %s\n' "$codex_supervisor"
+    fi
     if exists "$data"; then
         printf '  Retain the worker data directory %s\n' "$data"
     fi
@@ -1182,7 +1188,8 @@ plan_fingerprint() {
     worker_service_labels
     for path in "$entry" "$keys" "$data" "$state" "$archive_data" \
         "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir" \
-        "$claude_token" "$claude_supervisor" "$glm_token" "$glm_supervisor" "$isolation_credential"; do
+        "$claude_token" "$claude_supervisor" "$glm_token" "$glm_supervisor" \
+        "$codex_enrolled" "$codex_supervisor" "$isolation_credential"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
     worker_home_fingerprint || return 1
@@ -1442,12 +1449,16 @@ retire_worker() {
         rm -f "$glm_token" || fail "cannot delete the dedicated Z.ai API key at $glm_token"
         ! exists "$glm_token" || fail "the dedicated Z.ai API key remains at $glm_token"
     fi
+    if exists "$codex_enrolled"; then
+        rm -f "$codex_enrolled" || fail "cannot remove the Codex enrollment marker at $codex_enrolled"
+        ! exists "$codex_enrolled" || fail "the Codex enrollment marker remains at $codex_enrolled"
+    fi
     if exists "$isolation_credential"; then
         rm -f "$isolation_credential" || fail "cannot remove the isolation fixture at $isolation_credential"
         ! exists "$isolation_credential" || fail "the isolation fixture remains at $isolation_credential"
     fi
     local supervisor
-    for supervisor in "$claude_supervisor" "$glm_supervisor"; do
+    for supervisor in "$claude_supervisor" "$glm_supervisor" "$codex_supervisor"; do
         if exists "$supervisor"; then
             check_data "$data"
             rm -rf -x "$supervisor" || fail "cannot delete supervisor state at $supervisor"
@@ -1494,7 +1505,8 @@ remove_live_install() {
         fi
         rm -f "$install/voff" "$install/nono" "$install/lifecycle-nono" \
             "$install/launch-lifecycle" "$install/launch-standard" "$install/lifecycle-profile.json" \
-            "$install/launch-claude" "$install/claude-profile.json" \
+            "$install/launch-claude" "$install/claude-profile.json" "$install/launch-glm" \
+            "$install/launch-codex" "$codex_enrolled" \
             "$install/.access.lock" "$install/.access-initializing" \
             "$install/worker.json" "$install/account-identity" ||
             fail "cannot clear the retired worker installation at $install"

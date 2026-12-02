@@ -1,0 +1,122 @@
+# Embedded after the managed launcher paths.
+set -euo pipefail
+umask 077
+
+fail() {
+    printf 'Codex broker: %s\n' "$*" >&2
+    exit 1
+}
+
+managed_path=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin
+nono=$install_dir/nono
+voff=$install_dir/voff
+bearer=$supervisor/codex-bearer
+auth=$supervisor/codex-login/auth.json
+
+cd -- "$home"
+export PATH=$managed_path LC_ALL=C
+hash -r
+[ ! -L "$supervisor" ] && [ -d "$supervisor" ] && [ -O "$supervisor" ] &&
+    [ "$(/usr/bin/stat -f %Lp "$supervisor")" = 700 ] ||
+    fail 'unsafe supervisor state directory'
+codex=$(PATH=/opt/homebrew/bin:/usr/local/bin type -P codex) ||
+    fail 'install the Codex CLI in a standard Homebrew location'
+[ -f "$codex" ] && [ -x "$codex" ] || fail 'the managed Codex CLI is not executable'
+
+run_login_helper() {
+    /usr/bin/env -i HOME="$supervisor" TMPDIR="$supervisor" PATH="$managed_path" LC_ALL=C \
+        "$voff" "$1" </dev/null
+}
+
+check_profile_path() {
+    local id=$1 profile=$2 control=$state/control/$1
+    [[ "$id" =~ ^[a-f0-9]{32}$ && "$profile" = "$control/codex-profile.json" ]] &&
+        [ "$(cd -- "$control" && pwd -P)" = "$control" ] &&
+        [ -f "$profile" ] && [ ! -L "$profile" ] ||
+        fail 'expected the managed Codex profile for this job'
+}
+
+if [ "${1-}" = --check ]; then
+    [ "$#" -le 2 ] || fail 'expected at most one job profile with --check'
+    run_login_helper __check-codex-login >/dev/null || fail 'the worker login is unavailable'
+    /usr/bin/env -i HOME="$supervisor" TMPDIR="$supervisor" PATH="$managed_path" LC_ALL=C \
+        "$codex" --version >/dev/null 2>&1 || fail 'the managed Codex CLI could not run'
+    if [ "$#" -eq 2 ]; then
+        profile=$2
+        control=${profile%/*}
+        check_profile_path "${control##*/}" "$profile"
+        /usr/bin/env -i HOME="$home" PATH="$managed_path" LC_ALL=C \
+            "$nono" profile validate "$profile" >/dev/null 2>&1 ||
+            fail 'the installed nono cannot validate the submitted Codex profile'
+    fi
+    printf '%s\n' 'voff-codex-profile-v1'
+    exit 0
+fi
+
+[ "$#" -ge 3 ] || fail 'expected a job workspace, profile and command'
+workspace=$1 profile=$2
+shift 2
+id=${workspace##*/}
+[[ "$id" =~ ^[a-f0-9]{32}$ && "$workspace" = "$state/workspaces/$id" ]] &&
+    [ "$(cd -- "$workspace" && pwd -P)" = "$workspace" ] ||
+    fail 'expected a physical workspace under the managed state directory'
+check_profile_path "$id" "$profile"
+
+# The trusted helper publishes the bearer for nono and returns only the
+# account ID. The job starts after the helper has exited.
+account_id=$(run_login_helper __refresh-codex) || fail 'the worker login refresh failed'
+[[ "$account_id" =~ ^[a-zA-Z0-9_-]{1,128}$ ]] || fail 'invalid broker account ID'
+exec /usr/bin/env -i HOME="$supervisor" TMPDIR="$supervisor" PATH="$managed_path" LC_ALL=C \
+    XDG_CONFIG_HOME="$supervisor/config" XDG_DATA_HOME="$supervisor/data" \
+    XDG_CACHE_HOME="$supervisor/cache" XDG_STATE_HOME="$supervisor/state" \
+    "$nono" run --silent --no-diagnostics --no-audit --no-rollback --strict-broker-path \
+    --profile "$profile" --workdir "$workspace" --allow "$workspace" -- \
+    /bin/bash --noprofile --norc -p -ec '
+        fail() { printf "Codex broker: %s\n" "$*" >&2; exit 1; }
+        auth=$1 bearer=$2 supervisor=$3 workspace=$4 managed_path=$5 codex=$6 account_id=$7
+        shift 7
+        if { : <"$auth"; } 2>/dev/null; then fail "login file is readable in the job"; fi
+        if { : <"$bearer"; } 2>/dev/null; then fail "bearer file is readable in the job"; fi
+        if { : <"$supervisor"; } 2>/dev/null; then fail "supervisor state is readable in the job"; fi
+        phantom=${VOFF_CODEX_PHANTOM-}
+        nonce=${NONO_PROXY_TOKEN-}
+        base=${VOFF_CODEX_BASE_URL-}
+        [[ "$nonce" =~ ^[a-f0-9]{64}$ && "$phantom" = "voff-codex-$nonce" ]] ||
+            fail "expected a substitute credential"
+        [[ "$base" =~ ^http://(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/voff_codex/?$ ]] ||
+            fail "expected a loopback Codex route"
+        port=${BASH_REMATCH[2]}
+        ((10#$port > 0 && 10#$port <= 65535)) || fail "invalid loopback port"
+
+        cd -- "$workspace"
+        umask 077
+        runtime=$(/usr/bin/mktemp -d "$workspace/.voff-codex.XXXXXXXX")
+        /bin/mkdir "$runtime/bin" "$runtime/home" "$runtime/tmp"
+        printf "#!/bin/bash -p\ncodex=%q\n" "$codex" >"$runtime/bin/codex"
+        /bin/cat >>"$runtime/bin/codex" <<"CODEX"
+set -euo pipefail
+: "${VOFF_CODEX_BASE_URL:?missing Codex proxy route}" "${VOFF_CODEX_ACCOUNT_ID:?missing Codex account}"
+if [ "${1-}" = debug ] && [ "${2-}" = models ]; then
+    shift 2
+    bundled=--bundled
+    for argument in "$@"; do
+        if [ "$argument" = --bundled ]; then bundled=; fi
+    done
+    exec "$codex" debug models ${bundled:+"$bundled"} "$@"
+fi
+exec "$codex" \
+    -c "cli_auth_credentials_store=\"file\"" \
+    -c "check_for_update_on_startup=false" \
+    -c "model_provider=\"voff\"" \
+    -c "model_providers.voff.name=\"Voff subscription\"" \
+    -c "model_providers.voff.base_url=\"${VOFF_CODEX_BASE_URL}/backend-api/codex\"" \
+    -c "model_providers.voff.wire_api=\"responses\"" \
+    -c "model_providers.voff.env_key=\"VOFF_CODEX_PHANTOM\"" \
+    -c "model_providers.voff.env_http_headers={\"ChatGPT-Account-ID\"=\"VOFF_CODEX_ACCOUNT_ID\"}" \
+    -c "model_providers.voff.supports_websockets=false" "$@"
+CODEX
+        /bin/chmod 700 "$runtime/bin/codex"
+        exec /usr/bin/env -i PATH="$runtime/bin:$managed_path" LC_ALL=C HOME="$workspace" TMPDIR="$runtime/tmp" \
+            CODEX_HOME="$runtime/home" VOFF_CODEX_PHANTOM="$phantom" VOFF_CODEX_BASE_URL="${base%/}" \
+            VOFF_CODEX_ACCOUNT_ID="$account_id" "$@"
+    ' voff-codex "$auth" "$bearer" "$supervisor" "$workspace" "$managed_path" "$codex" "$account_id" "$@"

@@ -23,6 +23,7 @@ const CLAUDE_PROFILE_0_1_27: &str = include_str!("fixtures/claude-profile-0.1.27
 const CLAUDE_PROFILE_0_1_25: &str = include_str!("fixtures/claude-profile-0.1.25.json");
 const CREDENTIAL_READER: &str = include_str!("../scripts/read-provider-credential.pl");
 const GLM_LAUNCHER: &str = include_str!("../scripts/launch-glm");
+const CODEX_LAUNCHER: &str = include_str!("../scripts/launch-codex");
 const INITIAL_SSH_MEMBERS: &str = "operator\nother\n";
 // Exact managed recipe shipped before the bundled recipe upgrade.
 const PREVIOUS_RECIPE: &str = r#"#!/bin/sh
@@ -140,7 +141,7 @@ impl WorkerFixture {
             (arm_homebrew, 1),
             (intel_homebrew, 1),
             (claude_paths, 1),
-            (sudo, 2),
+            (sudo, 4),
         ] {
             assert_eq!(SCRIPT.matches(literal).count(), count, "{literal}");
         }
@@ -154,6 +155,14 @@ impl WorkerFixture {
             .replace(ssh_prefix, &format!("{path}/ssh/"))
             .replace(arm_homebrew, &format!("{path}/arm-homebrew-nono"))
             .replace(intel_homebrew, &format!("{path}/intel-homebrew-nono"))
+            .replace(
+                "/opt/homebrew/bin/codex",
+                &format!("{path}/arm-homebrew-codex"),
+            )
+            .replace(
+                "/usr/local/bin/codex",
+                &format!("{path}/intel-homebrew-codex"),
+            )
             .replace(claude_paths, &format!("cli_path={path}/commands"))
             .replace(sudo, &format!("{path}/commands/sudo"))
             .replace(root_check, "0 -eq 0");
@@ -256,6 +265,7 @@ case "$target" in
             "$FIXTURE/data/state") owner=state-owner ;;
             "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
             "$FIXTURE/data/glm-supervisor") owner=glm-supervisor-owner ;;
+            "$FIXTURE/data/codex-supervisor") owner=codex-supervisor-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/claude-token") owner=claude-token-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/glm-token") owner=glm-token-owner ;;
@@ -306,6 +316,7 @@ case "$target" in
     "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
     "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
     "$FIXTURE/data/glm-supervisor") owner=glm-supervisor-owner ;;
+    "$FIXTURE/data/codex-supervisor") owner=codex-supervisor-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/claude-token) owner=claude-token-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/glm-token) owner=glm-token-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/isolation-credential) owner=isolation-marker-owner ;;
@@ -566,9 +577,31 @@ exec /bin/mv "$@"
             r#"
 case "$1 $2 $3 $4" in
     '-n -u #601 --')
-        [ "$5" = "$FIXTURE/library/Application Support/org.voglang.voff/launch-glm" ]
-        [ "$6" = --check ] && [ "$#" -eq 6 ]
-        [ "${FAIL_GLM_READINESS-no}" = no ]
+        [ "$#" -eq 6 ]
+        case "$5" in
+            "$FIXTURE/library/Application Support/org.voglang.voff/launch-glm")
+                [ "$6" = --check ] && [ "${FAIL_GLM_READINESS-no}" = no ]
+                ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/voff")
+                supervisor=$FIXTURE/data/codex-supervisor
+                [ "$(cat "$FIXTURE/account/codex-supervisor-owner")" = '601 601' ]
+                printf '%s\n' "$6" >>"$FIXTURE/account/codex-calls"
+                case "$6" in
+                    __enroll-codex)
+                        if [ ! -e "$supervisor/codex-login/auth.json" ]; then
+                            [ -t 0 ]
+                            umask 077
+                            /bin/mkdir "$supervisor/codex-login"
+                            printf 'INERT_worker_device_login\n' >"$supervisor/codex-login/auth.json"
+                        fi
+                        [ "${FAIL_CODEX_ENROLL-no}" = no ]
+                        ;;
+                    __refresh-codex) [ -f "$supervisor/codex-login/auth.json" ] ;;
+                    *) exit 99 ;;
+                esac
+                ;;
+            *) exit 99 ;;
+        esac
         ;;
     '-n -u #501 --') shift 4; exec "$@" ;;
     *) exit 98 ;;
@@ -635,7 +668,14 @@ printf '%s\n' 'fixture Claude setup finished'
                 "provision-worker",
             ])
             .arg(binary)
-            .args([recipe, PROFILE, &launcher, CREDENTIAL_READER, GLM_LAUNCHER]);
+            .args([
+                recipe,
+                PROFILE,
+                &launcher,
+                CREDENTIAL_READER,
+                GLM_LAUNCHER,
+                CODEX_LAUNCHER,
+            ]);
         command
     }
 
@@ -1362,6 +1402,74 @@ fn claude_token_import_retention_and_rotation_are_private() {
     assert_private(&rotated);
     assert_ne!(installed.metadata().unwrap().ino(), meta.ino());
     assert_eq!(fs::read_to_string(&installed).unwrap(), second);
+}
+
+#[test]
+fn codex_enrollment_is_explicit_and_resumes_without_copying_a_login() {
+    let fixture = WorkerFixture::new();
+    let supervisor = fixture.root.join("data/codex-supervisor");
+    let auth = supervisor.join("codex-login/auth.json");
+    let marker = fixture.install().join("codex-enrolled");
+    let calls = fixture.root.join("account/codex-calls");
+    let command = || {
+        let mut command = fixture.configured_command();
+        command.arg("--codex");
+        command
+    };
+
+    let missing_cli = command().arg("--preview").output().unwrap();
+    assert!(missing_cli.status.success(), "{missing_cli:?}");
+    let plan = String::from_utf8_lossy(&missing_cli.stdout);
+    assert!(plan.contains("Install the Codex CLI"), "{plan}");
+    assert!(plan.contains("Codex device authorization"), "{plan}");
+    assert!(!supervisor.exists() && !calls.exists());
+
+    let cli = fixture.root.join("arm-homebrew-codex");
+    fs::write(&cli, "#!/bin/sh\nexit 99\n").unwrap();
+    fs::set_permissions(cli, Permissions::from_mode(0o755)).unwrap();
+    let missing_terminal = WorkerFixture::confirm(&mut command());
+    assert!(!missing_terminal.status.success(), "{missing_terminal:?}");
+    assert!(String::from_utf8_lossy(&missing_terminal.stderr).contains("interactive terminal"));
+    assert!(!fixture.install().exists());
+
+    let cancelled = run_in_terminal(&mut command(), b"no\n");
+    assert!(cancelled.status.success(), "{cancelled:?}");
+    assert!(!supervisor.exists() && !calls.exists());
+
+    let base_worker = fixture.run(None);
+    assert!(base_worker.status.success(), "{base_worker:?}");
+    assert!(!supervisor.exists() && !marker.exists());
+    assert!(fixture.install().join("launch-codex").is_file());
+
+    let interrupted = run_in_terminal(command().env("FAIL_CODEX_ENROLL", "yes"), b"yes\n");
+    assert!(!interrupted.status.success(), "{interrupted:?}");
+    assert!(auth.is_file() && !marker.exists());
+    assert_eq!(auth.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let inode = auth.metadata().unwrap().ino();
+
+    let resumed = WorkerFixture::confirm(&mut command());
+    assert!(resumed.status.success(), "{resumed:?}");
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "voff-codex-enrollment-v1\n"
+    );
+    assert_eq!(
+        marker.metadata().unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let retained = WorkerFixture::confirm(&mut command());
+    assert!(retained.status.success(), "{retained:?}");
+    assert!(String::from_utf8_lossy(&retained.stdout).contains("No changes applied."));
+    assert_eq!(
+        fs::read_to_string(calls).unwrap(),
+        "__enroll-codex\n__enroll-codex\n__refresh-codex\n"
+    );
+    assert_eq!(auth.metadata().unwrap().ino(), inode);
+    for output in [interrupted, resumed, retained] {
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("INERT_worker_device_login"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("INERT_worker_device_login"));
+    }
 }
 
 #[test]

@@ -134,7 +134,10 @@ project directory and must recall the value with the same session ID
 and resolved model. This uses two live model turns. For Pi/GLM, select
 `--mode llm --provider glm` and qualify the deployed route with
 `voff smoke glm --host NAME` before moving an eval stage onto it.
-Codex remains outstanding.
+Codex stages can select `--mode llm --provider codex` once
+`voff smoke codex --host NAME` qualifies the worker subscription route.
+A single-turn smoke qualifies dispatch and inference. Native Codex
+transcript export and resume across jobs require a separate rehearsal.
 
 On 2026-11-29 the operator ran the two-turn probe on `FGXV7L97N5-kai`.
 Seed job `980d0399555948ae8d13f3c10d92ac68` and resume job

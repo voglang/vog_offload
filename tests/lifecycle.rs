@@ -846,12 +846,13 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
         &["smoke", "cancel", "--help"],
         &["smoke", "claude", "--help"],
         &["smoke", "glm", "--help"],
+        &["smoke", "codex", "--help"],
     ] {
         let result = Command::new(binary()).args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let help = String::from_utf8_lossy(&result.stdout);
         for phrase in [
-            "Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm]",
+            "Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex]",
             "full suite",
             "Cancel checks cancellation of a running job",
             "--host NAME",
@@ -870,11 +871,11 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown smoke group providers"), "{error}");
     assert!(
-        error.contains("Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm]"),
+        error.contains("Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex]"),
         "{error}"
     );
 
-    for group in ["isolation", "watch", "cancel", "claude", "glm"] {
+    for group in ["isolation", "watch", "cancel", "claude", "glm", "codex"] {
         let result = Command::new(binary())
             .args(["smoke", group, "--resume", "/unused-receipt"])
             .output()
@@ -964,6 +965,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     assert!(full_stderr.contains("Cancel smoke failed"), "{full_stderr}");
     assert!(full_stderr.contains("Claude smoke failed"), "{full_stderr}");
     assert!(full_stderr.contains("GLM smoke failed"), "{full_stderr}");
+    assert!(full_stderr.contains("Codex smoke failed"), "{full_stderr}");
     let receipt = failed_attempt(command().arg("lifecycle"), "sole");
     assert_eq!(
         failed_attempt(
@@ -1012,7 +1014,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     let receipt: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(receipt["host"], "external");
     assert_eq!(receipt["selection"], "cancel");
-    for check in ["Lifecycle", "Isolation", "Watch", "Claude"] {
+    for check in ["Lifecycle", "Isolation", "Watch", "Claude", "GLM", "Codex"] {
         assert!(!stdout.contains(check), "{stdout}");
         assert!(!stderr.contains(check), "{stderr}");
     }

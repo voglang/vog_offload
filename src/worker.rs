@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod broker_profile;
 mod cancel;
 mod claude_profile;
+mod codex_profile;
 mod events;
 mod execution;
 mod glm_profile;
@@ -359,6 +360,7 @@ fn result(receipt: &Value) -> Value {
         standard_profile::PINNED.receipt_field,
         claude_profile::PINNED.receipt_field,
         glm_profile::PINNED.receipt_field,
+        codex_profile::PINNED.receipt_field,
         cancel::CONTROLLER_CAPABILITY,
         events::HISTORY,
     ] {
@@ -1350,7 +1352,7 @@ exec "$@"
         assert!(execution::launch(&config, &granted, ID, &execute)
             .unwrap_err()
             .contains("launch-claude"));
-        for other in ["codex", "fable"] {
+        for other in ["fable", "pi"] {
             let mut unsupported = execute.clone();
             unsupported["provider"] = json!(other);
             assert_eq!(
@@ -1368,7 +1370,7 @@ exec "$@"
         implicit.as_object_mut().unwrap().remove("provider");
         assert_eq!(
             execution::launch(&config, &granted, ID, &implicit).unwrap_err(),
-            "llm execution requires provider claude or glm"
+            "llm execution requires provider claude, glm or codex"
         );
         let launcher = fixture.directory.join("launch-claude");
         fs::write(
@@ -1617,6 +1619,110 @@ exec "$@"
         assert_eq!(
             fs::read_to_string(config.workspace(ID).join(".launches")).unwrap(),
             "glm launched\n"
+        );
+    }
+
+    #[test]
+    fn codex_dispatch_requires_enrollment_and_pins_its_profile() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        let mut submitter = access::Submitter {
+            name: "fixture-user".into(),
+            llm: false,
+        };
+        let profile = include_str!("../scripts/codex-profile.json");
+        let dispatch = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "llm", "provider": "codex",
+            "argv": ["/bin/sh", "-c", "printf 'codex ran\n' > output"],
+            "outputs": ["output"],
+            "profile": profile,
+        });
+        assert!(execution::launch(&config, &submitter, ID, &dispatch)
+            .unwrap_err()
+            .contains("administrator must grant llm mode"));
+        submitter.llm = true;
+        assert!(execution::providers(&config, &submitter).is_empty());
+        assert!(execution::launch(&config, &submitter, ID, &dispatch)
+            .unwrap_err()
+            .contains("Codex credential broker is not configured"));
+
+        let marker = fixture.directory.join("codex-enrolled");
+        fs::write(&marker, b"fake-codex-enrollment\n").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(execution::providers(&config, &submitter), ["codex"]);
+        assert!(execution::launch(&config, &submitter, ID, &dispatch)
+            .unwrap_err()
+            .contains("Codex enrollment marker"));
+        fs::write(&marker, b"voff-codex-enrollment-v1\n").unwrap();
+
+        let launcher = fixture.directory.join("launch-codex");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --check ]; then
+    [ "$#" -eq 2 ] && [ "${2##*/}" = "codex-profile.json" ]
+    [ ! -f "${0%/*}/login-unavailable" ]
+    printf 'voff-codex-profile-v1\n'
+    exit
+fi
+[ "$PWD" = "$1" ]
+/bin/cat "$2" > received-profile
+shift 2
+exec "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+        fs::copy(&launcher, fixture.directory.join("voff")).unwrap();
+
+        let pinned = config.control(ID).join("codex-profile.json");
+        let unavailable = fixture.directory.join("login-unavailable");
+        fs::write(&unavailable, []).unwrap();
+        assert!(execution::launch(&config, &submitter, ID, &dispatch)
+            .unwrap_err()
+            .contains("managed Codex launcher check failed"));
+        assert!(!pinned.exists());
+        assert_eq!(read_receipt(&config, ID).unwrap()["state"], "staged");
+        fs::remove_file(unavailable).unwrap();
+
+        let accepted = execution::launch(&config, &submitter, ID, &dispatch).unwrap();
+        assert_eq!(accepted["provider"], "codex");
+        assert_eq!(
+            accepted["policy_sha256"],
+            crate::digest(profile.as_bytes()).unwrap()
+        );
+        assert!(accepted.get(codex_profile::PINNED.receipt_field).is_none());
+        let stored = read_receipt(&config, ID).unwrap();
+        assert_eq!(stored["launcher"], json!(launcher));
+        fs::write(&pinned, b"{}").unwrap();
+        assert_eq!(
+            execution::command(&config, ID, &stored).unwrap_err(),
+            "pinned codex profile failed its integrity check"
+        );
+        fs::write(&pinned, profile).unwrap();
+
+        let lease = controlled_file(&config.control(ID).join("lease.lock"), false).unwrap();
+        lock(&lease, false).unwrap();
+        execute_accepted(&config, ID, lease).unwrap();
+        let completed = result(&read_receipt(&config, ID).unwrap());
+        assert_eq!(completed["exit_code"], 0);
+        assert_eq!(completed["invocations"], 1);
+        assert_eq!(
+            fs::read(config.workspace(ID).join("output")).unwrap(),
+            b"codex ran\n"
+        );
+        assert_eq!(
+            fs::read(config.workspace(ID).join("received-profile")).unwrap(),
+            profile.as_bytes()
+        );
+        fs::remove_file(marker).unwrap();
+        assert_eq!(
+            execution::launch(&config, &submitter, ID, &dispatch).unwrap(),
+            completed
         );
     }
 

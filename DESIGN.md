@@ -291,6 +291,14 @@ The job receives a substitute key and a loopback route for its own nono
 session. A focused qualification checks the model response and denial of
 access to the worker credential.
 
+The Codex route adapts Surplex’s ChatGPT subscription supervisor.
+The administrator authorizes a dedicated worker login by device code.
+Before publishing a new bearer, the supervisor serializes refreshes and
+checks the enrolled account. The last published bearer survives a failed
+refresh. Jobs receive the per-session substitute credential for
+`POST /backend-api/codex/responses` and keep their Codex state in the
+job workspace.
+
 `voff worker provision --claude` enrolls the worker subscription at a
 terminal. On first use the administrator signs in as the invoking user
 and pastes the setup token into a hidden prompt. Voff chooses the storage
@@ -575,23 +583,26 @@ voff smoke watch --host FGX
 voff smoke cancel --host FGX
 voff smoke claude --host FGX
 voff smoke glm --host FGX
+voff smoke codex --host FGX
 ```
 
 The current suite includes lifecycle, workspace isolation, watch catch-up, cancellation
-and focused Claude and GLM checks for configured, granted callers.
+and focused Claude, GLM and Codex checks for configured, granted callers.
 Isolation checks a job’s own workspace and a known sibling input through
 the deployed launcher. The watch check observes a quiet success and a job that emits output
 and fails. It recovers both terminal events from a saved cursor and
 verifies their identities on replay. The STANDARD isolation smoke also checks
 that a child inherits the restrictions on sibling inputs, a synthetic host
 credential, and a controller marker. Deployment checks also cover filesystem
-permissions on a host owner’s private files. Codex and provider group selection are planned.
+permissions on a host owner’s private files. Provider group selection is planned.
 
 Include checks for transport and worker identity, a small real build,
 dispatch and reconnect with verified collection and cleanup, concurrent
 job isolation, configured experiment controls, and each configured
-provider route. Each provider check sends a small real request through
-the broker and records the resolved model. Selecting Fable exercises
+provider route. Each check sends a small real request through the
+broker. Claude and GLM record the model reported by their CLIs.
+Codex records the requested catalog entry and verifies the completed
+turn through its native CLI events. Selecting Fable exercises
 that route and its prerequisites without spending a call on Codex or
 GLM. Smoke jobs use synthetic inputs and clean up only their own jobs.
 

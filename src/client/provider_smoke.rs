@@ -22,25 +22,41 @@ const OUTPUT_LIMIT: usize = 128;
 pub(super) const CLAUDE: Provider = Provider {
     id: "claude",
     name: "Claude",
-    credential: "/Library/Application Support/org.voglang.voff/claude-token",
-    credential_option: "--claude-token-file",
+    credentials: &["/Library/Application Support/org.voglang.voff/claude-token"],
+    credential_option: Some("--claude-token-file"),
+    deadline: DEADLINE,
     script: CLAUDE_SCRIPT,
 };
 
 pub(super) const GLM: Provider = Provider {
     id: "glm",
     name: "GLM",
-    credential: "/Library/Application Support/org.voglang.voff/glm-token",
-    credential_option: "--glm-key-file",
+    credentials: &["/Library/Application Support/org.voglang.voff/glm-token"],
+    credential_option: Some("--glm-key-file"),
+    deadline: DEADLINE,
     script: include_str!("glm_smoke.sh"),
+};
+
+pub(super) const CODEX: Provider = Provider {
+    id: "codex",
+    name: "Codex",
+    credentials: &[
+        "/private/var/db/voff/codex-supervisor/codex-login/auth.json",
+        "/private/var/db/voff/codex-supervisor/codex-bearer",
+    ],
+    credential_option: None,
+    // Includes the trusted refresh, the offline catalog lookup and inference.
+    deadline: Duration::from_secs(240),
+    script: include_str!("codex_smoke.sh"),
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct Provider {
     id: &'static str,
     name: &'static str,
-    credential: &'static str,
-    credential_option: &'static str,
+    credentials: &'static [&'static str],
+    credential_option: Option<&'static str>,
+    deadline: Duration,
     script: &'static str,
 }
 
@@ -123,15 +139,47 @@ struct Terminal {
 
 #[derive(Serialize)]
 struct VerifiedResult {
-    model: String,
+    #[serde(flatten)]
+    model: ModelEvidence,
     output: &'static str,
     manifest_sha256: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ModelEvidence {
+    Reported {
+        model: String,
+    },
+    Codex {
+        requested_model: String,
+        worker_credentials_denied: bool,
+    },
+}
+
+impl ModelEvidence {
+    fn slug(&self) -> &str {
+        match self {
+            Self::Reported { model } => model,
+            Self::Codex {
+                requested_model, ..
+            } => requested_model,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SmokeOutput {
     model: String,
+    output: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexOutput {
+    requested_model: String,
+    worker_credentials_denied: bool,
     output: String,
 }
 
@@ -142,8 +190,13 @@ pub(super) fn smoke(
     requested: bool,
 ) -> Result<(), String> {
     if let Some((receipt, model)) = run_with(provider, settings, config, requested, ssh_command)? {
+        let observed = if provider.id == "codex" {
+            format!("The CLI returned PONG with requested model {model}")
+        } else {
+            format!("{model} returned PONG")
+        };
         println!(
-            "{} smoke passed. {model} returned PONG and the worker credential could not be opened. Receipt saved at {}",
+            "{} smoke passed. {observed} and worker credential access was denied. Receipt saved at {}",
             provider.name,
             receipt.display()
         );
@@ -189,12 +242,16 @@ fn run_with(
     check_identity(&identity, &settings.route, None)?;
     if !available(&identity, provider)? {
         return if requested {
+            let import = provider
+                .credential_option
+                .map_or_else(String::new, |option| {
+                    format!(" or use {option} FILE to import an existing credential")
+                });
             Err(format!(
                 "{name} is unavailable to this submitter on the selected worker. \
-                 Ask the worker administrator to run sudo voff worker provision --{} \
-                 or use {} FILE to import an existing credential. \
+                 Ask the worker administrator to run sudo voff worker provision --{}{import}. \
                  Ask them to grant you --mode llm using voff worker authorize submitter.",
-                provider.id, provider.credential_option,
+                provider.id,
             ))
         } else {
             Ok(None)
@@ -257,7 +314,7 @@ fn run_with(
     }
     saved?;
     let result = receipt.verified_result.expect("verified smoke result");
-    Ok(Some((path, result.model)))
+    Ok(Some((path, result.model.slug().to_owned())))
 }
 
 impl Receipt {
@@ -286,18 +343,18 @@ impl Receipt {
             command,
         )
         .map_err(|_| format!("Worker did not acknowledge staging the {name} smoke fixture"))?;
-        let argv = [
-            "/bin/sh".into(),
-            "job.sh".into(),
-            provider.credential.into(),
-        ];
+        let argv: Vec<String> = ["/bin/sh", "job.sh"]
+            .into_iter()
+            .chain(provider.credentials.iter().copied())
+            .map(str::to_owned)
+            .collect();
         let request =
             execution::exec_request(&self.job_id, "llm", Some(provider.id), &[OUTPUT], &argv)?;
         let dispatch = execution::execute_on(&self.route, &self.submitter, state_dir, request, command)
             .map_err(|_| format!("Worker did not acknowledge {name} smoke dispatch. Check the worker {name} provision and your LLM grant."))?;
         self.policy_sha256 = dispatch["policy_sha256"].as_str().map(str::to_owned);
         save(receipt, self)?;
-        self.terminal = Some(self.wait_terminal(name, &dispatch, command)?);
+        self.terminal = Some(self.wait_terminal(provider, &dispatch, command)?);
         save(receipt, self)?;
         self.terminal.as_ref().unwrap().verify(provider)?;
 
@@ -318,10 +375,11 @@ impl Receipt {
 
     fn wait_terminal(
         &self,
-        name: &str,
+        provider: Provider,
         dispatch: &Value,
         command: &mut impl FnMut(&Route) -> Command,
     ) -> Result<Terminal, String> {
+        let name = provider.name;
         let start = Instant::now();
         loop {
             let status = execution::control(
@@ -344,7 +402,7 @@ impl Receipt {
                 Some("completed") => "completed",
                 Some("uncertain") => "uncertain",
                 Some("cancelled") => "cancelled",
-                Some("running" | "cancelling") if start.elapsed() < DEADLINE => {
+                Some("running" | "cancelling") if start.elapsed() < provider.deadline => {
                     thread::sleep(Duration::from_millis(500));
                     continue;
                 }
@@ -435,6 +493,16 @@ impl Terminal {
             ("claude", Some(23)) => "Claude CLI is unavailable in the worker sandbox".into(),
             ("claude", Some(24)) => "Claude CLI failed through the broker. Check the worker CLI version, broker and enrollment".into(),
             ("claude", Some(25)) => "Claude CLI did not report one resolved Fable model and the exact PONG reply".into(),
+            ("codex", Some(23)) => "Codex CLI is unavailable in the worker sandbox".into(),
+            ("codex", Some(24)) => "Codex CLI failed through the broker. Check the worker Codex version, broker and subscription enrollment".into(),
+            ("codex", Some(25)) => "Codex CLI did not report one completed turn with exact PONG and no tool items".into(),
+            ("codex", Some(26)) => "Could not resolve the Astra model from the worker Codex catalog".into(),
+            ("codex", Some(27)) => "Codex CLI timed out waiting for a brokered reply".into(),
+            ("codex", Some(28)) => "Codex received an HTTP 401 or 403. Check worker subscription enrollment and the broker".into(),
+            ("codex", Some(29)) => "Codex received an HTTP 429 from its brokered route".into(),
+            ("codex", Some(30)) => "Codex received an HTTP endpoint, proxy or server error".into(),
+            ("codex", Some(31)) => "Codex could not load its job-local configuration".into(),
+            ("codex", Some(32)) => "Codex encountered a transport or certificate error on the brokered route".into(),
             _ => format!("{name} smoke job exited unexpectedly. Check the worker {name} launcher and profile"),
         };
         Err(message)
@@ -446,6 +514,38 @@ fn verified_result(
     bytes: &[u8],
     manifest_sha256: String,
 ) -> Result<VerifiedResult, String> {
+    if provider.id == "codex" {
+        let CodexOutput {
+            requested_model,
+            worker_credentials_denied,
+            output,
+        } = serde_json::from_slice(bytes).map_err(|_| "Invalid Codex smoke output")?;
+        let version = requested_model
+            .strip_prefix("gpt-")
+            .and_then(|slug| slug.strip_suffix("-astra"));
+        if output != "PONG"
+            || requested_model.len() > 48
+            || !version.is_some_and(|version| version.split('.').all(numeric))
+        {
+            return Err(
+                "Codex smoke output does not identify the requested Astra model and exact PONG"
+                    .into(),
+            );
+        }
+        if !worker_credentials_denied {
+            return Err(
+                "Codex smoke output does not establish denial of worker credential access".into(),
+            );
+        }
+        return Ok(VerifiedResult {
+            model: ModelEvidence::Codex {
+                requested_model,
+                worker_credentials_denied,
+            },
+            output: "PONG",
+            manifest_sha256,
+        });
+    }
     let (prefix, separator, version_parts) = if provider.id == "glm" {
         ("glm-", '.', Some(2))
     } else {
@@ -456,9 +556,7 @@ fn verified_result(
     let valid_model = output.model.len() <= 48
         && output.model.strip_prefix(prefix).is_some_and(|version| {
             let mut parts = version.split(separator);
-            version_parts.is_none_or(|count| parts.clone().count() == count)
-                && parts
-                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            version_parts.is_none_or(|count| parts.clone().count() == count) && parts.all(numeric)
         });
     if output.output != "PONG" || !valid_model {
         return Err(format!(
@@ -467,10 +565,16 @@ fn verified_result(
         ));
     }
     Ok(VerifiedResult {
-        model: output.model,
+        model: ModelEvidence::Reported {
+            model: output.model,
+        },
         output: "PONG",
         manifest_sha256,
     })
+}
+
+fn numeric(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -485,7 +589,9 @@ mod tests {
     const MODEL: &str = "claude-fable-5-2";
     const CLAUDE_PROFILE: &str = include_str!("../../scripts/claude-profile.json");
     const GLM_PROFILE: &str = include_str!("../../scripts/glm-profile.json");
+    const CODEX_PROFILE: &str = include_str!("../../scripts/codex-profile.json");
     const GLM_MODEL: &str = "glm-5.10";
+    const CODEX_MODEL: &str = "gpt-6.12-astra";
 
     fn settings(temp: &Temp) -> Configured {
         Configured {
@@ -521,6 +627,12 @@ mod tests {
         assert_eq!(available(&json!({}), GLM), Ok(false));
         assert_eq!(available(&json!({"providers":["claude"]}), GLM), Ok(false));
         assert_eq!(available(&json!({"providers":["glm"]}), GLM), Ok(true));
+        assert_eq!(available(&json!({}), CODEX), Ok(false));
+        assert_eq!(
+            available(&json!({"providers":["claude","glm"]}), CODEX),
+            Ok(false)
+        );
+        assert_eq!(available(&json!({"providers":["codex"]}), CODEX), Ok(true));
         let mut checks = 0;
         let mut command = |_: &Route| {
             checks += 1;
@@ -549,14 +661,24 @@ mod tests {
             run_with(GLM, settings(&temp), None, false, &mut command).unwrap(),
             None
         );
-        let error = run_with(GLM, settings(&temp), None, true, command).unwrap_err();
+        let error = run_with(GLM, settings(&temp), None, true, &mut command).unwrap_err();
         assert!(
             error.contains("sudo voff worker provision --glm"),
             "{error}"
         );
         assert!(error.contains("--glm-key-file FILE"), "{error}");
         assert!(error.contains("--mode llm"), "{error}");
-        assert_eq!(checks, 4);
+        assert_eq!(
+            run_with(CODEX, settings(&temp), None, false, &mut command).unwrap(),
+            None
+        );
+        let error = run_with(CODEX, settings(&temp), None, true, command).unwrap_err();
+        assert!(
+            error.contains("sudo voff worker provision --codex"),
+            "{error}"
+        );
+        assert!(error.contains("--mode llm"), "{error}");
+        assert_eq!(checks, 6);
         assert!(!temp.0.join("state").exists());
     }
 
@@ -849,11 +971,194 @@ exit "$MOCK_EXIT"
         assert!(!temp.0.join(OUTPUT).exists());
     }
 
+    fn codex_command(root: &Path, credentials: [&Path; 2]) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("job.sh")
+            .args(credentials)
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root)
+            .env("PWD", root)
+            .env("HOME", root)
+            .env("CODEX_HOME", root.join("codex-home"))
+            .env("VOFF_CODEX_BASE_URL", "http://127.0.0.1:34567/voff_codex")
+            .env(
+                "VOFF_CODEX_PHANTOM",
+                format!("voff-codex-{}", "a".repeat(64)),
+            )
+            .env("VOFF_CODEX_ACCOUNT_ID", "fixture-account");
+        command
+    }
+
+    #[test]
+    fn codex_fixture_checks_both_credentials_and_rejects_alternate_authentication() {
+        let temp = Temp::new();
+        fs::write(temp.0.join("job.sh"), CODEX.script).unwrap();
+        let codex_home = temp.0.join("codex-home");
+        fs::create_dir(&codex_home).unwrap();
+        let auth = temp.0.join("auth.json");
+        let bearer = temp.0.join("bearer");
+        let command = || codex_command(&temp.0, [&auth, &bearer]);
+        let check = |mut command: Command, code| {
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(
+                output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        };
+        check(command(), 22);
+        fs::write(&auth, PROVIDER_CANARY).unwrap();
+        check(command(), 21);
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&auth, fs::Permissions::from_mode(0o000)).unwrap();
+            check(command(), 22);
+            fs::write(&bearer, PROVIDER_CANARY).unwrap();
+            check(command(), 21);
+        }
+        for (name, value) in [
+            ("VOFF_CODEX_PHANTOM", PROVIDER_CANARY),
+            ("OPENAI_API_KEY", PROVIDER_CANARY),
+            (
+                "VOFF_CODEX_BASE_URL",
+                "https://chatgpt.com/backend-api/codex",
+            ),
+        ] {
+            let mut bad = command();
+            bad.env(name, value);
+            check(bad, 20);
+        }
+        fs::write(codex_home.join("auth.json"), PROVIDER_CANARY).unwrap();
+        check(command(), 20);
+        assert!(!temp.0.join(OUTPUT).exists());
+    }
+
+    #[test]
+    fn codex_fixture_selects_the_catalog_priority_and_requires_one_toolless_pong() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = Temp::new();
+        fs::write(temp.0.join("job.sh"), CODEX.script).unwrap();
+        fs::create_dir(temp.0.join("codex-home")).unwrap();
+        let auth = temp.0.join("auth.json");
+        let bearer = temp.0.join("bearer");
+        for path in [&auth, &bearer] {
+            fs::write(path, PROVIDER_CANARY).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let codex = temp.0.join("codex");
+        fs::write(
+            &codex,
+            r#"#!/bin/sh
+printf '%s\n' "$1" >>calls
+case "$1" in
+    debug) [ "$*" = 'debug models' ] || exit 1
+           printf '%s\n' "$MOCK_CATALOG"; exit ;;
+    exec) printf '%s\n' "$@" >arguments ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' "$MOCK_EVENTS"
+printf '%s\n' "$MOCK_DIAGNOSTIC" >&2
+[ "$MOCK_EXIT" != alarm ] || kill -ALRM "$$"
+exit "$MOCK_EXIT"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let catalog = json!({"models":[
+            {"slug":"gpt-8.1-astra","priority":9},
+            {"slug":"gpt-12.1-sol","priority":1},
+            {"slug":"gpt-8.1-astra-preview","priority":0},
+            {"slug":CODEX_MODEL,"priority":2},
+            {"slug":"gpt-6-astra","priority":5}
+        ]});
+        let message =
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"PONG"}});
+        let terminal = json!({"type":"turn.completed"});
+        let complete = [message.clone(), terminal.clone()];
+        let run = |catalog: &Value, events: &[Value], code: &str, diagnostic: &str| {
+            let header = [
+                json!({"type":"thread.started"}),
+                json!({"type":"turn.started"}),
+            ];
+            let reply = header
+                .iter()
+                .chain(events)
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let output = codex_command(&temp.0, [&auth, &bearer])
+                .env("MOCK_CATALOG", catalog.to_string())
+                .env("MOCK_EVENTS", reply)
+                .env("MOCK_DIAGNOSTIC", format!("{diagnostic} {PROVIDER_CANARY}"))
+                .env("MOCK_EXIT", code)
+                .output()
+                .unwrap();
+            assert!(
+                output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            output.status.code()
+        };
+        assert_eq!(run(&catalog, &complete, "0", ""), Some(0));
+        let result = fs::read(temp.0.join(OUTPUT)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result).unwrap(),
+            json!({
+                "worker_credentials_denied":true, "requested_model":CODEX_MODEL, "output":"PONG",
+            })
+        );
+        assert_eq!(
+            fs::read_to_string(temp.0.join("calls")).unwrap(),
+            "debug\nexec\n"
+        );
+        let arguments = fs::read_to_string(temp.0.join("arguments")).unwrap();
+        for option in [
+            "--json\n--ephemeral\n--skip-git-repo-check\n",
+            "--sandbox\nread-only\n--disable\nshell_tool\n",
+            "model_providers.voff.request_max_retries=0\n",
+            "model_providers.voff.stream_max_retries=0\n",
+            "--model\ngpt-6.12-astra\n",
+        ] {
+            assert!(arguments.contains(option), "{arguments}");
+        }
+        fs::remove_file(temp.0.join(OUTPUT)).unwrap();
+        for (code, diagnostic, expected) in [
+            ("1", "unclassified", 24),
+            ("1", "unexpected status 401 Unauthorized", 28),
+            ("1", "certificate error", 32),
+            ("alarm", "", 27),
+        ] {
+            assert_eq!(run(&catalog, &complete, code, diagnostic), Some(expected));
+        }
+        for bad in [
+            vec![message.clone()],
+            vec![message.clone(), message.clone(), terminal.clone()],
+            vec![
+                json!({"type":"item.started","item":{"type":"command_execution"}}),
+                message,
+                terminal.clone(),
+            ],
+            vec![
+                json!({"type":"item.completed","item":{"type":"agent_message","text":"PONG\n"}}),
+                terminal,
+            ],
+        ] {
+            assert_eq!(run(&catalog, &bad, "0", ""), Some(25));
+        }
+        let tied = json!({"models":[{"slug":CODEX_MODEL,"priority":2},{"slug":"gpt-8.1-astra","priority":2}]});
+        assert_eq!(run(&tied, &complete, "0", ""), Some(26));
+        assert!(!temp.0.join(OUTPUT).exists());
+    }
+
     #[test]
     fn client_only_records_the_expected_output_and_resolved_model() {
         let bytes = serde_json::to_vec(&json!({"model":MODEL,"output":"PONG"})).unwrap();
         let result = verified_result(CLAUDE, &bytes, "verified-hash".into()).unwrap();
-        assert_eq!(result.model, MODEL);
+        assert_eq!(result.model.slug(), MODEL);
         assert_eq!(result.output, "PONG");
         for invalid in [
             json!({"model":"fable","output":"PONG"}),
@@ -873,6 +1178,18 @@ exit "$MOCK_EXIT"
             let bytes = serde_json::to_vec(&json!({"model":model,"output":"PONG"})).unwrap();
             assert!(verified_result(GLM, &bytes, "ignored".into()).is_err());
         }
+        for invalid in [
+            json!({"model":CODEX_MODEL,"output":"PONG"}),
+            json!({"requested_model":CODEX_MODEL,"output":"PONG","worker_credentials_denied":false}),
+            json!({"requested_model":"gpt-6.12-sol","output":"PONG","worker_credentials_denied":true}),
+            json!({"requested_model":CODEX_MODEL,"output":"PONG","worker_credentials_denied":true,"model":PROVIDER_CANARY}),
+        ] {
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            let error = verified_result(CODEX, &bytes, "ignored".into())
+                .err()
+                .unwrap();
+            assert!(!error.contains(PROVIDER_CANARY), "{error}");
+        }
     }
 
     #[test]
@@ -880,16 +1197,20 @@ exit "$MOCK_EXIT"
         for success in [true, false] {
             smoke_wire_result(CLAUDE, MODEL, CLAUDE_PROFILE, success);
             smoke_wire_result(GLM, GLM_MODEL, GLM_PROFILE, success);
+            smoke_wire_result(CODEX, CODEX_MODEL, CODEX_PROFILE, success);
         }
     }
 
     fn smoke_wire_result(provider: Provider, model: &str, profile: &str, success: bool) {
         let temp = Temp::new();
         let settings = settings(&temp);
-        let bytes = serde_json::to_vec(&json!({
-            "model":model, "output":if success { "PONG" } else { PROVIDER_CANARY },
-        }))
-        .unwrap();
+        let output = if success { "PONG" } else { PROVIDER_CANARY };
+        let output = if provider.id == "codex" {
+            json!({"requested_model":model,"output":output,"worker_credentials_denied":true})
+        } else {
+            json!({"model":model,"output":output})
+        };
+        let bytes = serde_json::to_vec(&output).unwrap();
         let manifest = Manifest {
             files: vec![Entry {
                 path: OUTPUT.into(),
@@ -956,7 +1277,7 @@ exit "$MOCK_EXIT"
                             }
                         } elsif ($request->{op} eq "exec-snapshot") {
                             die unless $request->{provider} eq $ENV{PROVIDER} && $request->{mode} eq "llm"
-                                && join("\0", @{$request->{argv}}) eq "/bin/sh\0job.sh\0$ENV{CREDENTIAL}"
+                                && join("\0", @{$request->{argv}}) eq join("\0", "/bin/sh", "job.sh", @{decode_json($ENV{CREDENTIALS})})
                                 && join("\0", @{$request->{outputs}}) eq "result.json"
                                 && $request->{profile} eq $ENV{PROFILE};
                             for my $field (qw(argv provider mode outputs)) {
@@ -977,7 +1298,7 @@ exit "$MOCK_EXIT"
                     .env("REPLY", reply.to_string())
                     .env("PROFILE", profile)
                     .env("PROVIDER", provider.id)
-                    .env("CREDENTIAL", provider.credential)
+                    .env("CREDENTIALS", json!(provider.credentials).to_string())
                     .env("POLICY_SHA256", &policy_sha256)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -1002,7 +1323,16 @@ exit "$MOCK_EXIT"
         if success {
             assert_eq!(result.unwrap(), Some((path, model.into())));
             assert_eq!(receipt["outcome"], "passed");
-            assert_eq!(receipt["verified_result"]["model"], model);
+            if provider.id == "codex" {
+                assert_eq!(receipt["verified_result"]["requested_model"], model);
+                assert_eq!(
+                    receipt["verified_result"]["worker_credentials_denied"],
+                    true
+                );
+                assert!(receipt["verified_result"].get("model").is_none());
+            } else {
+                assert_eq!(receipt["verified_result"]["model"], model);
+            }
             assert_eq!(receipt["verified_result"]["output"], "PONG");
             assert_eq!(receipt["verified_result"]["manifest_sha256"], hash);
             assert_eq!(receipt["cleaned"], true);

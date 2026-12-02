@@ -1,5 +1,5 @@
 #!/bin/bash
-# Embedded by the CLI. The first six arguments are supplied by the CLI.
+# Embedded by the CLI. The first seven arguments are supplied by the CLI.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 077
@@ -9,18 +9,19 @@ fail() {
     exit 1
 }
 
-[ "$#" -ge 6 ] || fail 'missing embedded installer inputs'
+[ "$#" -ge 7 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
 profile=$3
 claude_launcher=$4
 credential_reader=$5
 glm_launcher=$6
-shift 6
+codex_launcher=$7
+shift 7
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--glm | --glm-key-file FILE] [--preview]
+Usage: voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--glm | --glm-key-file FILE] [--codex] [--preview]
 
 Provision this Mac as a worker for standard jobs and the lifecycle smoke. Provisioning
 installs the bundled nono policy. Use --nono PATH to select an executable.
@@ -44,14 +45,18 @@ by the invoking user.
 Run sudo voff worker provision --glm to enroll a dedicated Z.ai API key
 at a hidden terminal prompt. It uses the installed key if one exists.
 Use --glm-key-file FILE to import or rotate the key from a private file
-owned by the invoking user. Build-only workers can omit provider enrollment.
+owned by the invoking user.
+Run sudo voff worker provision --codex to enroll a dedicated ChatGPT subscription
+with Codex device authorization. First-time enrollment requires a terminal and
+the Codex CLI in a standard Homebrew location. Subsequent runs reuse the enrolled
+worker account. Build-only workers can omit provider enrollment.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
     exit 0
 fi
 
-worker= nono= claude_token_source= glm_key_source= claude=no glm=no preview=no
+worker= nono= claude_token_source= glm_key_source= claude=no glm=no codex=no preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --name|--nono|--claude-token-file|--glm-key-file)
@@ -74,6 +79,11 @@ while [ "$#" -gt 0 ]; do
         --glm)
             [ "$glm" = no ] || fail 'repeated --glm'
             glm=yes
+            shift
+            ;;
+        --codex)
+            [ "$codex" = no ] || fail 'repeated --codex'
+            codex=yes
             shift
             ;;
         --worker) fail 'use --name NAME for the worker name' ;;
@@ -111,6 +121,7 @@ home=$data_dir/home
 state=$data_dir/state
 claude_supervisor=$data_dir/claude-supervisor
 glm_supervisor=$data_dir/glm-supervisor
+codex_supervisor=$data_dir/codex-supervisor
 sshd_main=/private/etc/ssh/sshd_config
 sshd_dir=/private/etc/ssh/sshd_config.d
 sshd_rule=$sshd_dir/000-voff.conf
@@ -127,6 +138,8 @@ installed_claude_profile=$install_dir/claude-profile.json
 installed_claude_token=$install_dir/claude-token
 installed_glm_launcher=$install_dir/launch-glm
 installed_glm_token=$install_dir/glm-token
+installed_codex_launcher=$install_dir/launch-codex
+codex_enrolled=$install_dir/codex-enrolled
 isolation_marker=$install_dir/isolation-credential
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
@@ -225,6 +238,7 @@ check_inputs() {
     [ -n "$claude_launcher" ] && [ -n "$credential_reader" ] ||
         fail 'missing embedded Claude broker inputs'
     [ -n "$glm_launcher" ] || fail 'missing embedded GLM launcher'
+    [ -n "$codex_launcher" ] || fail 'missing embedded Codex launcher'
     if [ -n "$claude_token_source" ]; then
         claude_source_metadata=$(read_credential_source claude inspect "$claude_token_source") ||
             fail 'cannot inspect Claude token source'
@@ -239,6 +253,8 @@ check_inputs() {
     recipe_hash=$(printf '%s' "$recipe" | digest) || fail 'cannot hash bundled lifecycle recipe'
     claude_launcher_hash=$(render_claude_launcher | digest) || fail 'cannot hash bundled Claude launcher'
     glm_launcher_hash=$(render_glm_launcher | digest) || fail 'cannot hash bundled GLM launcher'
+    codex_launcher_hash=$(render_codex_launcher | digest) || fail 'cannot hash bundled Codex launcher'
+    codex_enrolled_hash=$(render_codex_enrolled | digest) || fail 'cannot hash Codex enrollment marker'
     standard_launcher_hash=$(render_standard_launcher | digest) ||
         fail 'cannot hash bundled standard launcher'
     standard_launcher_0_1_23_hash=$(render_previous_standard_launcher /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin | digest) ||
@@ -376,6 +392,7 @@ verify_managed_directory_permissions() {
     require_directory_permissions "$state" "$uid" 700
     require_directory_permissions "$claude_supervisor" "$uid" 700
     require_directory_permissions "$glm_supervisor" "$uid" 700
+    if exists "$codex_supervisor"; then require_directory_permissions "$codex_supervisor" "$uid" 700; fi
     require_directory_permissions "$enrollment_dir" "$uid" 700
 }
 
@@ -473,6 +490,24 @@ render_glm_launcher() {
     printf '#!/bin/bash -p\ninstall_dir=%q\nhome=%q\nstate=%q\nsupervisor=%q\n' \
         "$install_dir" "$home" "$state" "$glm_supervisor"
     printf '%s' "$glm_launcher"
+}
+
+render_codex_launcher() {
+    printf '#!/bin/bash -p\ninstall_dir=%q\nhome=%q\nstate=%q\nsupervisor=%q\n' \
+        "$install_dir" "$home" "$state" "$codex_supervisor"
+    printf '%s' "$codex_launcher"
+}
+
+render_codex_enrolled() {
+    printf '%s\n' voff-codex-enrollment-v1
+}
+
+codex_cli_available() {
+    local path
+    for path in /opt/homebrew/bin/codex /usr/local/bin/codex; do
+        if [ -f "$path" ] && [ -x "$path" ]; then return 0; fi
+    done
+    return 1
 }
 
 render_enrollment_plist() {
@@ -880,6 +915,7 @@ controller_status() {
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-profile >/dev/null 2>&1 &&
                 "$installed_binary" __check-glm-broker >/dev/null 2>&1 &&
+                "$installed_binary" __check-codex-broker >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-activity >/dev/null 2>&1 &&
                 "$installed_binary" __check-isolation-markers >/dev/null 2>&1 &&
                 "$installed_binary" __check-standard-native-toolchain >/dev/null 2>&1; then
@@ -1003,6 +1039,8 @@ preflight() {
     claude_supervisor_metadata=$observed_metadata claude_supervisor_repair=$directory_repair
     managed_directory_status "$glm_supervisor" "$uid" 700
     glm_supervisor_metadata=$observed_metadata glm_supervisor_repair=$directory_repair
+    managed_directory_status "$codex_supervisor" "$uid" 700
+    codex_supervisor_metadata=$observed_metadata codex_supervisor_repair=$directory_repair
     enrollment_status
     if legacy_installation; then fail_legacy_installation; fi
     access_status
@@ -1015,6 +1053,10 @@ preflight() {
     standard_launcher_status
     claude_launcher_status
     file_status "$installed_glm_launcher" 755 "$glm_launcher_hash"
+    file_status "$installed_codex_launcher" 755 "$codex_launcher_hash"
+    file_status "$codex_enrolled" 644 "$codex_enrolled_hash"
+    codex_enrolled_status=no
+    if exists "$codex_enrolled"; then codex_enrolled_status=yes; fi
     historical_claude_profile_status
     isolation_marker_status
     claude_token_metadata=$(credential_status "$installed_claude_token" 'Claude token') || exit 1
@@ -1083,6 +1125,7 @@ print_plan_summary() {
         if [ -z "$state_metadata" ]; then create+=('job state'); fi
         if [ -z "$claude_supervisor_metadata" ]; then create+=('Claude broker state'); fi
         if [ -z "$glm_supervisor_metadata" ]; then create+=('GLM broker state'); fi
+        if [ "$codex" = yes ] && [ -z "$codex_supervisor_metadata" ]; then create+=('Codex broker state'); fi
         if [ -z "$enrollment_metadata" ]; then create+=(enrollment); fi
         print_plan_action "${create[@]}"
     fi
@@ -1097,6 +1140,9 @@ print_plan_summary() {
     fi
     if [ "$glm_supervisor_repair" = yes ] || directory_ownership_pending "$glm_supervisor_metadata"; then
         repair+=('GLM broker state')
+    fi
+    if [ "$codex_supervisor_repair" = yes ] || directory_ownership_pending "$codex_supervisor_metadata"; then
+        repair+=('Codex broker state')
     fi
     if [ "$enrollment_repair" = yes ] || directory_ownership_pending "$enrollment_metadata"; then
         repair+=(enrollment)
@@ -1121,6 +1167,7 @@ print_plan_summary() {
             upgrade) replace+=('Claude launcher') ;;
         esac
         if ! exists "$installed_glm_launcher"; then install+=('GLM launcher'); fi
+        if ! exists "$installed_codex_launcher"; then install+=('Codex launcher'); fi
         print_plan_action "${install[@]}"
         print_plan_action "${replace[@]}"
         if [ "$binary_action" != upgrade ]; then
@@ -1159,6 +1206,11 @@ print_plan_summary() {
     elif [ "$glm_setup" = yes ]; then
         printf '  Set up Z.ai API key\n'
     fi
+    if [ "$planned_codex_enrolled" = yes ]; then
+        keep+=('Codex worker enrollment')
+    elif [ "$codex" = yes ]; then
+        printf '  Enroll the worker ChatGPT subscription with Codex device authorization\n'
+    fi
     case "$planned_membership" in
         member) keep+=('Remote Login access') ;;
         unrestricted) keep+=('Remote Login settings') ;;
@@ -1194,6 +1246,7 @@ planned_home_metadata=$home_metadata
 planned_state_metadata=$state_metadata
 planned_claude_supervisor_metadata=$claude_supervisor_metadata
 planned_glm_supervisor_metadata=$glm_supervisor_metadata
+planned_codex_supervisor_metadata=$codex_supervisor_metadata
 planned_enrollment_metadata=$enrollment_metadata
 planned_identity="$uid $user_guid $group_guid"
 planned_recipe_action=$recipe_action
@@ -1205,6 +1258,7 @@ planned_claude_launcher_hash=$installed_claude_launcher_hash
 planned_historical_claude_profile_hash=$historical_claude_profile_hash
 planned_claude_token_metadata=$claude_token_metadata
 planned_glm_token_metadata=$glm_token_metadata
+planned_codex_enrolled=$codex_enrolled_status
 planned_glm_launcher=missing
 if exists "$installed_glm_launcher"; then planned_glm_launcher=present; fi
 claude_setup=no
@@ -1237,7 +1291,16 @@ Account and paths
   Account-private Claude broker state at $claude_supervisor
   GLM broker launcher at $installed_glm_launcher
   Account-private GLM broker state at $glm_supervisor
+  Codex broker launcher at $installed_codex_launcher
 PLAN
+if [ "$planned_codex_enrolled" = yes ] || [ "$codex" = yes ]; then
+    printf '  Account-private Codex login and broker state at %s\n' "$codex_supervisor"
+else
+    printf '  Codex broker credentials are unconfigured\n'
+fi
+if [ "$codex" = yes ] && ! codex_cli_available; then
+    printf '  Install the Codex CLI in /opt/homebrew/bin or /usr/local/bin before applying\n'
+fi
 if [ -n "$planned_claude_token_metadata$claude_token_source" ] || [ "$claude_setup" = yes ]; then
     printf '  Dedicated Claude token at %s\n' "$installed_claude_token"
 else
@@ -1328,6 +1391,14 @@ if [ "$preview" = yes ]; then
     exit 0
 fi
 
+if [ "$codex" = yes ]; then
+    codex_cli_available ||
+        fail 'install the Codex CLI in /opt/homebrew/bin or /usr/local/bin and rerun provisioning'
+    if [ "$planned_codex_enrolled" = no ] && [ -z "$planned_codex_supervisor_metadata" ]; then
+        [[ -t 0 ]] || fail 'first-time --codex setup requires an interactive terminal'
+    fi
+fi
+
 if [ "$claude_setup" = yes ]; then
     [[ -t 0 ]] && { exec 9<>/dev/tty; } 2>/dev/null ||
         fail 'first-time --claude setup requires an interactive terminal. For file import use --claude-token-file FILE'
@@ -1382,6 +1453,8 @@ check_claude_launcher_plan
     fail 'the installed Claude token changed after preview. Review a new plan'
 [ "$glm_token_metadata" = "$planned_glm_token_metadata" ] ||
     fail 'the installed Z.ai API key changed after preview. Review a new plan'
+[ "$codex_enrolled_status" = "$planned_codex_enrolled" ] ||
+    fail 'the Codex enrollment changed after preview. Review a new plan'
 if { [ "$planned_glm_launcher" = present ] && ! exists "$installed_glm_launcher"; } ||
     { [ "$planned_glm_launcher" = missing ] && exists "$installed_glm_launcher"; }; then
     fail 'the installed GLM launcher changed after preview. Review a new plan'
@@ -1391,6 +1464,7 @@ fi
     [ "$state_metadata" = "$planned_state_metadata" ] &&
     [ "$claude_supervisor_metadata" = "$planned_claude_supervisor_metadata" ] &&
     [ "$glm_supervisor_metadata" = "$planned_glm_supervisor_metadata" ] &&
+    [ "$codex_supervisor_metadata" = "$planned_codex_supervisor_metadata" ] &&
     [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
     [ "$uid $user_guid $group_guid" = "$planned_identity" ] ||
     fail 'managed worker directory metadata changed after preview. Review a new plan'
@@ -1483,6 +1557,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support submitted Claude profiles'
     "$stage/voff" __check-glm-broker >/dev/null 2>&1 ||
         fail 'the supplied controller does not support the GLM broker'
+    "$stage/voff" __check-codex-broker >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support the Codex broker'
     "$stage/voff" __check-job-activity >/dev/null 2>&1 ||
         fail 'the supplied controller does not support live job observations'
     "$stage/voff" __check-isolation-markers >/dev/null 2>&1 ||
@@ -1498,6 +1574,8 @@ render_launcher >"$stage/launch-lifecycle"
 render_standard_launcher >"$stage/launch-standard"
 render_claude_launcher >"$stage/launch-claude"
 render_glm_launcher >"$stage/launch-glm"
+render_codex_launcher >"$stage/launch-codex"
+render_codex_enrolled >"$stage/codex-enrolled"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
 : >"$stage/authorized_keys"
@@ -1517,6 +1595,10 @@ if [ "$claude_supervisor_repair" = yes ]; then
 fi
 if [ "$glm_supervisor_repair" = yes ]; then
     repair_directory "$glm_supervisor" "$planned_glm_supervisor_metadata" "$uid" 700
+    changed=1
+fi
+if [ "$codex_supervisor_repair" = yes ]; then
+    repair_directory "$codex_supervisor" "$planned_codex_supervisor_metadata" "$uid" 700
     changed=1
 fi
 if [ "$enrollment_repair" = yes ]; then
@@ -1638,6 +1720,18 @@ if [ "$(stat -f %u "$glm_supervisor")" = 0 ]; then
     changed=1
 fi
 
+if [ "$codex" = yes ] && ! exists "$codex_supervisor"; then
+    mkdir -m 700 "$codex_supervisor"
+    changed=1
+fi
+if exists "$codex_supervisor"; then
+    managed_directory_status "$codex_supervisor" "$uid" 700
+    if [ "$(stat -f %u "$codex_supervisor")" = 0 ]; then
+        chown "$uid:$uid" "$codex_supervisor"
+        changed=1
+    fi
+fi
+
 if ! exists "$enrollment_dir"; then
     mkdir -m 700 "$enrollment_dir"
     changed=1
@@ -1706,6 +1800,7 @@ else
     publish "$installed_claude_launcher" 755 "$stage/launch-claude"
 fi
 publish "$installed_glm_launcher" 755 "$stage/launch-glm"
+publish "$installed_codex_launcher" 755 "$stage/launch-codex"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
@@ -1713,6 +1808,7 @@ preflight
 [ "$standard_launcher_action" = retain ] || fail 'cannot verify the installed standard launcher'
 [ "$claude_launcher_action" = retain ] || fail 'cannot verify the installed Claude launcher'
 [ -f "$installed_glm_launcher" ] || fail 'cannot verify the installed GLM launcher'
+[ -f "$installed_codex_launcher" ] || fail 'cannot verify the installed Codex launcher'
 [ "$historical_claude_profile_hash" = "$planned_historical_claude_profile_hash" ] ||
     fail 'the historical Claude policy changed after preview. Review a new plan'
 verify_managed_directory_permissions
@@ -1782,6 +1878,18 @@ if [ -n "$planned_glm_token_metadata${glm_setup_key-}" ]; then
         changed=1
     fi
     unset glm_setup_key
+fi
+
+if [ "$codex" = yes ]; then
+    if [ "$planned_codex_enrolled" = yes ]; then
+        /usr/bin/sudo -n -u "#$uid" -- "$installed_binary" __refresh-codex >/dev/null ||
+            fail 'cannot verify the enrolled Codex worker subscription'
+    else
+        /usr/bin/sudo -n -u "#$uid" -- "$installed_binary" __enroll-codex ||
+            fail 'Codex worker enrollment did not complete. Rerun sudo voff worker provision --codex'
+        publish "$codex_enrolled" 644 "$stage/codex-enrolled"
+        file_status "$codex_enrolled" 644 "$codex_enrolled_hash"
+    fi
 fi
 
 if [ "$changed" -eq 0 ]; then

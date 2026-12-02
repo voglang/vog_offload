@@ -1251,6 +1251,7 @@ pub fn smoke(
         Some("cancel") => cancel_smoke::smoke(settings, config),
         Some("claude") => provider_smoke::smoke(provider_smoke::CLAUDE, settings, config, true),
         Some("glm") => provider_smoke::smoke(provider_smoke::GLM, settings, config, true),
+        Some("codex") => provider_smoke::smoke(provider_smoke::CODEX, settings, config, true),
         Some("lifecycle") => smoke_lifecycle(settings, config, resume),
         None if resume.is_some() => smoke_lifecycle(settings, config, resume),
         None => {
@@ -1260,7 +1261,8 @@ pub fn smoke(
             let cancel = cancel_smoke::smoke(settings.clone(), config);
             let claude =
                 provider_smoke::smoke(provider_smoke::CLAUDE, settings.clone(), config, false);
-            let glm = provider_smoke::smoke(provider_smoke::GLM, settings, config, false);
+            let glm = provider_smoke::smoke(provider_smoke::GLM, settings.clone(), config, false);
+            let codex = provider_smoke::smoke(provider_smoke::CODEX, settings, config, false);
             let errors: Vec<_> = [
                 ("Lifecycle", lifecycle),
                 ("Isolation", isolation),
@@ -1268,6 +1270,7 @@ pub fn smoke(
                 ("Cancel", cancel),
                 ("Claude", claude),
                 ("GLM", glm),
+                ("Codex", codex),
             ]
             .into_iter()
             .filter_map(|(check, result)| {

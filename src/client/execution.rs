@@ -44,6 +44,11 @@ const GLM_PROFILE: DispatchProfile<'static> = DispatchProfile {
     suffix: "-llm-glm",
     contents: include_str!("../../scripts/glm-profile.json"),
 };
+const CODEX_PROFILE: DispatchProfile<'static> = DispatchProfile {
+    name: "Codex LLM",
+    suffix: "-llm-codex",
+    contents: include_str!("../../scripts/codex-profile.json"),
+};
 pub(super) const VIEW_LIMIT: usize = 16 * 1024;
 
 struct DispatchProfile<'a> {
@@ -100,10 +105,10 @@ pub(super) fn exec_request(
 ) -> Result<Value, String> {
     validate_id(id)?;
     match (mode, provider) {
-        ("standard", None) | ("llm", Some("claude" | "glm")) => {}
+        ("standard", None) | ("llm", Some("claude" | "glm" | "codex")) => {}
         ("standard", Some(_)) => return Err("--provider requires --mode llm".into()),
-        ("llm", None) => return Err("--mode llm requires --provider claude or glm".into()),
-        ("llm", Some(_)) => return Err("--provider must be claude or glm".into()),
+        ("llm", None) => return Err("--mode llm requires --provider claude, glm or codex".into()),
+        ("llm", Some(_)) => return Err("--provider must be claude, glm or codex".into()),
         _ => return Err("--mode must be standard or llm".into()),
     }
     if argv.first().is_none_or(|program| program.trim().is_empty())
@@ -251,6 +256,7 @@ fn dispatch_profile(request: &Value) -> Result<DispatchProfile<'static>, String>
         (Some("standard"), None) => Ok(STANDARD_PROFILE),
         (Some("llm"), Some("claude")) => Ok(CLAUDE_PROFILE),
         (Some("llm"), Some("glm")) => Ok(GLM_PROFILE),
+        (Some("llm"), Some("codex")) => Ok(CODEX_PROFILE),
         _ => Err("invalid mode or provider in exec request".into()),
     }
 }

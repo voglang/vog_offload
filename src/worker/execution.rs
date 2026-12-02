@@ -1,7 +1,7 @@
 use super::{
-    accept_launch, claude_profile, effective_uid, err, field, glm_profile, isolation,
-    owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot, stage_lock,
-    standard_profile, sync_dir, Config,
+    accept_launch, claude_profile, codex_profile, effective_uid, err, field, glm_profile,
+    isolation, owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot,
+    stage_lock, standard_profile, sync_dir, Config,
 };
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
@@ -15,12 +15,15 @@ const CONFIG_FILE_LIMIT: u64 = 1024 * 1024;
 const DISPATCH_LIMIT: usize = 8192;
 const CLAUDE_TOKEN: &str = "claude-token";
 const GLM_TOKEN: &str = "glm-token";
+const CODEX_ENROLLMENT: &str = "codex-enrolled";
+const CODEX_ENROLLMENT_CONTENT: &[u8] = b"voff-codex-enrollment-v1\n";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Standard,
     Claude,
     Glm,
+    Codex,
 }
 
 impl Route {
@@ -31,8 +34,9 @@ impl Route {
             "llm" => match value.get("provider").and_then(Value::as_str) {
                 Some("claude") => Ok(Self::Claude),
                 Some("glm") => Ok(Self::Glm),
+                Some("codex") => Ok(Self::Codex),
                 Some(_) => Err("unsupported llm provider".into()),
-                None => Err("llm execution requires provider claude or glm".into()),
+                None => Err("llm execution requires provider claude, glm or codex".into()),
             },
             _ => Err("unsupported snapshot execution mode".into()),
         }
@@ -47,6 +51,7 @@ impl Route {
             Self::Standard => standard_profile::PINNED,
             Self::Claude => claude_profile::PINNED,
             Self::Glm => glm_profile::PINNED,
+            Self::Codex => codex_profile::PINNED,
         }
     }
 
@@ -55,6 +60,7 @@ impl Route {
             Self::Standard => standard_profile::admit(profile),
             Self::Claude => claude_profile::admit(profile),
             Self::Glm => glm_profile::admit(profile),
+            Self::Codex => codex_profile::admit(profile),
         }
     }
 
@@ -63,6 +69,7 @@ impl Route {
             Self::Standard => None,
             Self::Claude => Some(("Claude", CLAUDE_TOKEN)),
             Self::Glm => Some(("GLM", GLM_TOKEN)),
+            Self::Codex => Some(("Codex", CODEX_ENROLLMENT)),
         }
     }
 }
@@ -110,16 +117,16 @@ pub(super) fn providers(config: &Config, submitter: &Submitter) -> Vec<&'static 
     if !submitter.llm {
         return Vec::new();
     }
-    // A provisioned token marks the expected route. Broken metadata, a
-    // missing launcher and a failed login remain actionable dispatch errors.
+    // An installed credential or enrollment marker identifies a configured
+    // route. Dispatch reports broken metadata, launcher or login separately.
     let Ok(directory) = managed_directory(config) else {
         return Vec::new();
     };
-    [Route::Claude, Route::Glm]
+    [Route::Claude, Route::Glm, Route::Codex]
         .into_iter()
         .filter_map(|route| {
-            let (_, token) = route.broker()?;
-            match fs::symlink_metadata(directory.join(token)) {
+            let (_, marker) = route.broker()?;
+            match fs::symlink_metadata(directory.join(marker)) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 _ => Some(route.label()),
             }
@@ -139,14 +146,14 @@ impl Installation {
         let owner = if fixture { effective_uid() } else { 0 };
         let label = route.label();
         protected_directory(directory, owner, fixture)?;
-        if let Some((provider, token)) = route.broker() {
-            credential(
-                &directory.join(token),
-                owner,
-                worker_group(config, &format!("the {provider} broker"))?,
-                fixture,
-                provider,
-            )?;
+        if let Some((provider, marker)) = route.broker() {
+            let group = worker_group(config, &format!("the {provider} broker"))?;
+            if route == Route::Codex {
+                codex_enrollment(directory, owner, fixture)?;
+                protected_file(&directory.join("voff"), owner, fixture, true, label)?;
+            } else {
+                credential(&directory.join(marker), owner, group, fixture, provider)?;
+            }
         }
         let launcher = directory.join(format!("launch-{label}"));
         let launcher_sha256 = checksum(protected_file(&launcher, owner, fixture, true, label)?)?;
@@ -307,6 +314,27 @@ fn checksum(file: File) -> Result<String, String> {
         return Err("managed execution policy or launcher exceeds its size limit".into());
     }
     crate::digest(&bytes)
+}
+
+fn codex_enrollment(directory: &Path, owner: u32, fixture: bool) -> Result<(), String> {
+    let path = directory.join(CODEX_ENROLLMENT);
+    if !snapshot::exists(&path)? {
+        return Err("the Codex credential broker is not configured on this worker".into());
+    }
+    let file = protected_file(&path, owner, fixture, false, "Codex enrollment")?;
+    let metadata = file.metadata().map_err(err)?;
+    if metadata.mode() & 0o7777 != 0o644 || metadata.len() != CODEX_ENROLLMENT_CONTENT.len() as u64
+    {
+        return Err("unsafe managed Codex enrollment marker".into());
+    }
+    let mut content = Vec::new();
+    file.take(CODEX_ENROLLMENT_CONTENT.len() as u64 + 1)
+        .read_to_end(&mut content)
+        .map_err(err)?;
+    if content != CODEX_ENROLLMENT_CONTENT {
+        return Err("invalid managed Codex enrollment marker".into());
+    }
+    Ok(())
 }
 
 pub(super) fn launch(

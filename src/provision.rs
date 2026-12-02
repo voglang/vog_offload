@@ -11,6 +11,7 @@ const LIFECYCLE_PROFILE: &str = include_str!("../scripts/lifecycle-profile.json"
 const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
 const CREDENTIAL_READER: &str = include_str!("../scripts/read-provider-credential.pl");
 const GLM_LAUNCHER: &str = include_str!("../scripts/launch-glm");
+const CODEX_LAUNCHER: &str = include_str!("../scripts/launch-codex");
 const SUBMITTER_SCRIPT: &str = include_str!("../scripts/provision-submitter");
 
 fn shell(script: &str, command_name: &str) -> Command {
@@ -47,9 +48,14 @@ pub(crate) fn worker(args: &[OsString]) -> Result<(), String> {
         .arg(CLAUDE_LAUNCHER)
         .arg(CREDENTIAL_READER)
         .arg(GLM_LAUNCHER)
+        .arg(CODEX_LAUNCHER)
         .args(args)
         .exec();
     Err(format!("start worker provisioning: {error}"))
+}
+
+pub(crate) fn enroll_codex() -> Result<(), String> {
+    crate::codex_supervisor::enroll()
 }
 
 pub(crate) fn uninstall_worker(args: &[OsString]) -> Result<(), String> {

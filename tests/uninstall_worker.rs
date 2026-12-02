@@ -197,6 +197,7 @@ case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
             "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|"$FIXTURE/db/data/claude-supervisor"|"$FIXTURE/db/data/glm-supervisor"|\
+            "$FIXTURE/db/data/codex-supervisor"|\
             "$FIXTURE/db/data/home/Library"|"$FIXTURE/db/data/home/.config"|\
             "$FIXTURE/db/voff-archive/"*/data/home/Library|"$FIXTURE/db/voff-archive/"*/data/home/.config|\
             "$FIXTURE/db/voff-archive/"*/data/state|"$FIXTURE/db/voff-archive/"*/data/state/*|\
@@ -1161,6 +1162,68 @@ fn glm_key_and_supervisor_state_are_excluded_from_the_job_archive() {
         .unwrap();
     assert!(listing.status.success(), "{listing:?}");
     assert!(!String::from_utf8_lossy(&listing.stdout).contains("glm"));
+}
+
+#[test]
+fn codex_login_pin_and_bearer_are_removed_for_archive_and_permanent_deletion() {
+    for archive in [true, false] {
+        let worker = Worker::new("voffworker", None);
+        let supervisor = worker.root.join("db/data/codex-supervisor");
+        DirBuilder::new().mode(0o700).create(&supervisor).unwrap();
+        let login = supervisor.join("codex-login");
+        DirBuilder::new().mode(0o700).create(&login).unwrap();
+        let secrets = [
+            (login.join("auth.json"), "INERT_device_auth"),
+            (supervisor.join("codex-bearer"), "INERT_codex_bearer"),
+            (supervisor.join("codex-account"), "INERT_codex_account"),
+        ];
+        for (path, value) in &secrets {
+            worker.file(path, value, 0o600);
+        }
+        let marker = worker.install().join("codex-enrolled");
+        worker.file(&marker, "voff-codex-enrollment-v1\n", 0o644);
+        for launcher in ["launch-codex", "launch-glm"] {
+            worker.file(
+                worker.install().join(launcher),
+                "#!/bin/sh\nexit 0\n",
+                0o755,
+            );
+        }
+        let preview = worker.run(&["--preview"], b"", None);
+        assert!(preview.status.success(), "{preview:?}");
+        assert!(String::from_utf8_lossy(&preview.stdout)
+            .contains("Permanently delete the dedicated Codex login and bearer state"));
+        assert!(supervisor.exists() && marker.exists());
+        let applied = if archive {
+            let directory = worker.archive_dir();
+            worker.run(
+                &["--archive-dir", directory.to_str().unwrap()],
+                b"yes\n",
+                None,
+            )
+        } else {
+            worker.run(&["--delete-data"], b"DELETE\n", None)
+        };
+        assert!(applied.status.success(), "{applied:?}");
+        assert!(!supervisor.exists() && !marker.exists());
+        assert_retired(&worker);
+        for output in [preview, applied] {
+            for (_, secret) in &secrets {
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+                assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+            }
+        }
+        if archive {
+            let archive = assert_default_archive(&worker);
+            let listing = Command::new("/usr/bin/tar")
+                .arg("-tzf")
+                .arg(archive)
+                .output()
+                .unwrap();
+            assert!(listing.status.success(), "{listing:?}");
+            assert!(!String::from_utf8_lossy(&listing.stdout).contains("codex"));
+        }
+    }
 }
 
 #[test]

@@ -326,6 +326,7 @@ fn llm_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
     for (provider, profile) in [
         ("claude", include_str!("../scripts/claude-profile.json")),
         ("glm", include_str!("../scripts/glm-profile.json")),
+        ("codex", include_str!("../scripts/codex-profile.json")),
     ] {
         replay_llm_dispatch(provider, profile);
     }

@@ -1,0 +1,66 @@
+{
+  "meta": {
+    "name": "voff-codex",
+    "description": "Job workspace and brokered Codex Responses requests on macOS"
+  },
+  "groups": {
+    "include": ["deny_keychains_macos", "homebrew_macos"],
+    "exclude": [
+      "system_read_macos",
+      "system_read_linux_core",
+      "system_write_macos",
+      "system_write_linux",
+      "user_tools",
+      "homebrew_linux"
+    ]
+  },
+  "filesystem": {
+    "read": [
+      "/bin",
+      "/sbin",
+      "/usr/bin",
+      "/usr/sbin",
+      "/usr/lib",
+      "/usr/libexec",
+      "/usr/share",
+      "/System/Library",
+      "/System/Cryptexes",
+      "/private/var/db/dyld",
+      "/usr/local/bin",
+      "/usr/local/Caskroom/codex",
+      "/usr/local/lib"
+    ],
+    "allow_file": ["/dev/null"],
+    "read_file": ["/dev/random", "/dev/urandom", "/dev/zero"],
+    "deny": [
+      "/Library/Application Support/org.voglang.voff",
+      "/private/var/db/voff/home",
+      "/private/var/db/voff/state/control",
+      "/private/var/db/voff/claude-supervisor",
+      "/private/var/db/voff/glm-supervisor",
+      "/private/var/db/voff/codex-supervisor",
+      "/Users"
+    ]
+  },
+  "security": {"capability_elevation": false},
+  "workdir": {"access": "none"},
+  "network": {
+    "allow_domain": [{
+      "domain": "chatgpt.com",
+      "endpoints": [{"method": "POST", "path": "/backend-api/codex/responses"}]
+    }],
+    "deny_domain": ["chatgpt.com:80"],
+    "credentials": ["voff_codex"],
+    "custom_credentials": {
+      "voff_codex": {
+        "upstream": "https://chatgpt.com",
+        "credential_key": "file:///private/var/db/voff/codex-supervisor/codex-bearer",
+        "env_var": "VOFF_CODEX_PHANTOM",
+        "phantom_format": "voff-codex-{}",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+        "endpoint_rules": [{"method": "POST", "path": "/backend-api/codex/responses"}]
+      }
+    }
+  }
+}
