@@ -565,10 +565,11 @@ voff smoke --host FGX
 voff smoke lifecycle --host FGX
 voff smoke isolation --host FGX
 voff smoke watch --host FGX
+voff smoke cancel --host FGX
 voff smoke claude --host FGX
 ```
 
-The current suite includes lifecycle, workspace isolation, watch catch-up
+The current suite includes lifecycle, workspace isolation, watch catch-up, cancellation
 and the Claude check for configured, granted callers.
 Isolation checks a job’s own workspace and a known sibling input through
 the deployed launcher. The watch check observes a quiet success and a job that emits output

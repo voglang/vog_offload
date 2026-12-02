@@ -42,7 +42,7 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(
-        help.contains("voff smoke [lifecycle|isolation|watch|claude]"),
+        help.contains("voff smoke [lifecycle|isolation|watch|cancel|claude]"),
         "{help}"
     );
     assert!(help.contains("voff watch [--after CURSOR]"), "{help}");

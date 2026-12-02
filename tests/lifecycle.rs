@@ -843,14 +843,16 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
         &["smoke", "lifecycle", "--help"],
         &["smoke", "isolation", "--help"],
         &["smoke", "watch", "--help"],
+        &["smoke", "cancel", "--help"],
         &["smoke", "claude", "--help"],
     ] {
         let result = Command::new(binary()).args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let help = String::from_utf8_lossy(&result.stdout);
         for phrase in [
-            "Usage: voff smoke [lifecycle|isolation|watch|claude]",
+            "Usage: voff smoke [lifecycle|isolation|watch|cancel|claude]",
             "full suite",
+            "Cancel checks cancellation of a running job",
             "--host NAME",
             "--config CLIENT.json",
             "--resume RECEIPT",
@@ -867,11 +869,11 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown smoke group providers"), "{error}");
     assert!(
-        error.contains("Usage: voff smoke [lifecycle|isolation|watch|claude]"),
+        error.contains("Usage: voff smoke [lifecycle|isolation|watch|cancel|claude]"),
         "{error}"
     );
 
-    for group in ["isolation", "watch", "claude"] {
+    for group in ["isolation", "watch", "cancel", "claude"] {
         let result = Command::new(binary())
             .args(["smoke", group, "--resume", "/unused-receipt"])
             .output()
@@ -948,6 +950,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     assert!(full_stdout.contains("Lifecycle receipt: "), "{full_stdout}");
     assert!(full_stdout.contains("Isolation receipt: "), "{full_stdout}");
     assert!(full_stdout.contains("Watch receipt: "), "{full_stdout}");
+    assert!(full_stdout.contains("Cancel receipt: "), "{full_stdout}");
     assert!(
         full_stderr.contains("Lifecycle smoke failed"),
         "{full_stderr}"
@@ -957,6 +960,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
         "{full_stderr}"
     );
     assert!(full_stderr.contains("Watch smoke failed"), "{full_stderr}");
+    assert!(full_stderr.contains("Cancel smoke failed"), "{full_stderr}");
     let receipt = failed_attempt(command().arg("lifecycle"), "sole");
     assert_eq!(
         failed_attempt(
@@ -970,6 +974,7 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     let stdout = String::from_utf8_lossy(&resumed.stdout);
     assert!(stdout.contains("Lifecycle receipt: "), "{stdout}");
     assert!(!stdout.contains("Isolation receipt: "), "{stdout}");
+    assert!(!stdout.contains("Cancel receipt: "), "{stdout}");
 
     pair("backup");
     let error = command().output().unwrap();
@@ -988,6 +993,26 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
         command().args(["lifecycle", "--config"]).arg(&explicit),
         "external",
     );
+    let cancel = command()
+        .args(["cancel", "--config"])
+        .arg(&explicit)
+        .output()
+        .unwrap();
+    assert!(!cancel.status.success(), "{cancel:?}");
+    let stdout = String::from_utf8_lossy(&cancel.stdout);
+    let stderr = String::from_utf8_lossy(&cancel.stderr);
+    assert!(stderr.contains("SSH transport failed"), "{stderr}");
+    let path = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Cancel receipt: "))
+        .expect("cancel receipt path");
+    let receipt: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(receipt["host"], "external");
+    assert_eq!(receipt["selection"], "cancel");
+    for check in ["Lifecycle", "Isolation", "Watch", "Claude"] {
+        assert!(!stdout.contains(check), "{stdout}");
+        assert!(!stderr.contains(check), "{stderr}");
+    }
     fs::write(
         &explicit,
         client_config(json!({"external": worker_route, "other": worker_route})).to_string(),

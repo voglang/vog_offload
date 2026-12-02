@@ -39,7 +39,7 @@ On the submitter
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
-  voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+  voff smoke [lifecycle|isolation|watch|cancel|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
   sudo voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--preview]
@@ -72,12 +72,13 @@ Internal worker endpoint
   Invoke from an administrator-configured restricted SSH entry point.";
 
 const SMOKE_USAGE: &str = "\
-Usage: voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+Usage: voff smoke [lifecycle|isolation|watch|cancel|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
 STANDARD jobs that check workspace access and denial of protected reads by a job and its child.
 Watch checks live activity and recovers two jobs' exits from a saved cursor.
+Cancel checks cancellation of a running job, retry, watch, and discard.
 Claude sends one small request through the worker's Claude broker and verifies the
 reply. The full suite includes Claude when the worker offers you that route.
 
@@ -543,9 +544,12 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, args @ ..] if cmd == "smoke" => {
             let (group, opts) = leading_positional(args);
-            if let Some(group) = group
-                .filter(|group| !matches!(*group, "lifecycle" | "isolation" | "watch" | "claude"))
-            {
+            if let Some(group) = group.filter(|group| {
+                !matches!(
+                    *group,
+                    "lifecycle" | "isolation" | "watch" | "cancel" | "claude"
+                )
+            }) {
                 return Err(format!("unknown smoke group {group}\n{SMOKE_USAGE}"));
             }
             if matches!(opts, [flag] if is_help(flag)) {

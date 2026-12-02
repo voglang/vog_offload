@@ -50,6 +50,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
 | Submitter | `voff smoke watch` | Check live job activity and recover both a success and a failure on reconnect. |
+| Submitter | `voff smoke cancel` | Cancel a running STANDARD job and verify its child stops while a sibling finishes. |
 | Submitter | `voff smoke claude` | Send a small Claude request through the worker broker and verify its response. |
 | Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
@@ -219,7 +220,7 @@ voff smoke claude --host FGX
 
 The smoke expects `PONG` and records the model reported by Claude.
 A full `voff smoke` also exercises Claude when the worker advertises
-the route to that submitter. A focused lifecycle, isolation, or watch
+the route to that submitter. A focused lifecycle, isolation, watch, or cancellation
 check makes zero model requests.
 
 For a staged job, specify the provider at dispatch. The job can invoke
@@ -428,16 +429,21 @@ to itself, run:
 voff smoke
 ```
 
-The suite runs lifecycle, isolation and watch. It also makes a live Claude
+The suite runs lifecycle, isolation, watch and cancellation. It also makes a live Claude
 request when this submitter has access to a configured Claude route.
 Select one check with `voff smoke lifecycle`, `voff smoke isolation`,
-`voff smoke watch`, or `voff smoke claude`.
+`voff smoke watch`, `voff smoke cancel`, or `voff smoke claude`.
 With multiple paired workers, add `--host NAME`.
 
 The watch check runs two STANDARD jobs together. One stays quiet and
 succeeds. The other emits output and exits nonzero. The check inspects
 each job while it runs, reconnects with its saved event cursor, verifies
 both exits on replay, and collects and cleans both jobs.
+
+The cancellation check starts two STANDARD jobs. After a child reports
+that it is running, the submitter cancels its job and retries over a fresh
+connection. The check verifies the cancelled job's logs and the sibling's
+output, then discards the cancelled workspace and cleans the sibling.
 
 The isolation check stages two disposable STANDARD jobs. Each job and a
 child process read an allowed workspace marker, then attempt reads of a

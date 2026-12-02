@@ -1687,4 +1687,4 @@ fi
 printf '%s\n' 'Approve pending access requests on this worker with sudo voff worker authorize submitter.'
 printf '%s\n' 'On each authorized submitter, run voff submitter pair worker with the worker address. Tailnet pairing can discover this worker’s SSH host public key. Use --host-key FILE with an independently verified key if discovery is unavailable.'
 printf 'From the submitter, run voff status --host %q to verify access.\n' "$worker"
-printf 'Run voff smoke --host %q from the paired submitter to check lifecycle, workspace isolation and event catch-up.\n' "$worker"
+printf 'Run voff smoke --host %q from the paired submitter to check lifecycle, workspace isolation, event catch-up and cancellation.\n' "$worker"
