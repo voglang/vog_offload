@@ -1,9 +1,9 @@
 use super::{
     atomic_write, create_run,
     execution::{self, Destination, VIEW_LIMIT},
-    io_error, job_command, prepare_artifacts, public_job, random_id, read_record, save,
+    io_error, job_command, logs, prepare_artifacts, public_job, random_id, read_record, save,
     snapshot::{self, StageRequest},
-    ssh_command, storage_root, watch, Configured, Route, DEADLINE,
+    ssh_command, storage_root, watch, Configured, Diagnosis, Route, SmokePaths, DEADLINE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,19 +78,22 @@ impl Fixture {
         {
             return false;
         }
+        let (stdout, stderr) = self.expected_stream_bytes();
+        if activity["stdout_bytes"] != stdout || activity["stderr_bytes"] != stderr {
+            return false;
+        }
         match self {
-            Self::Quiet => {
-                activity["stdout_bytes"] == 0
-                    && activity["stderr_bytes"] == 0
-                    && activity.get("last_output_ms") == Some(&Value::Null)
-            }
-            Self::Noisy => {
-                activity["stdout_bytes"] == NOISY_STDOUT.len()
-                    && activity["stderr_bytes"] == NOISY_STDERR.len()
-                    && activity["last_output_ms"]
-                        .as_u64()
-                        .is_some_and(|output| started <= output && output <= observed)
-            }
+            Self::Quiet => activity.get("last_output_ms") == Some(&Value::Null),
+            Self::Noisy => activity["last_output_ms"]
+                .as_u64()
+                .is_some_and(|output| started <= output && output <= observed),
+        }
+    }
+
+    fn expected_stream_bytes(self) -> (usize, usize) {
+        match self {
+            Self::Quiet => (0, 0),
+            Self::Noisy => (NOISY_STDOUT.len(), NOISY_STDERR.len()),
         }
     }
 }
@@ -103,6 +106,8 @@ struct Job {
     last_observation: Option<Value>,
     terminal_event: Option<Value>,
     terminal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diagnosis: Option<Diagnosis>,
     verified_collection: Option<Value>,
     cleaned: Option<Value>,
 }
@@ -116,6 +121,7 @@ impl Job {
             last_observation: None,
             terminal_event: None,
             terminal: None,
+            diagnosis: None,
             verified_collection: None,
             cleaned: None,
         })
@@ -123,6 +129,17 @@ impl Job {
 
     fn expected_output(&self) -> String {
         format!("voff watch fixture {}\n", self.id)
+    }
+}
+
+enum Failure {
+    Check(String),
+    Job { index: usize, outcome: String },
+}
+
+impl From<String> for Failure {
+    fn from(outcome: String) -> Self {
+        Self::Check(outcome)
     }
 }
 
@@ -189,13 +206,22 @@ fn run_with(
     for job in &receipt.jobs {
         println!("Watch job: {}", job.id);
     }
+    let paths = SmokePaths {
+        receipt: &path,
+        config,
+    };
     let result = io::stdout()
         .flush()
-        .map_err(|error| io_error("publish watch receipt path", error))
+        .map_err(|error| Failure::Check(io_error("publish watch receipt path", error)))
         .and_then(|()| receipt.run(&settings.state_dir, &state, &path, &mut command));
     receipt.elapsed_ms = Some(start.elapsed().as_millis());
     receipt.outcome = if result.is_ok() { "passed" } else { "failed" }.into();
-    receipt.error = result.err();
+    receipt.error = result.err().map(|failure| match failure {
+        Failure::Check(outcome) => outcome,
+        Failure::Job { index, outcome } => {
+            receipt.record_failure(index, outcome, paths, &mut command)
+        }
+    });
     let saved = save(&path, &receipt);
     if let Some(error) = receipt.error {
         let save_error = saved
@@ -224,7 +250,7 @@ impl Receipt {
         state: &Path,
         path: &Path,
         command: &mut impl FnMut(&Route) -> Command,
-    ) -> Result<(), String> {
+    ) -> Result<(), Failure> {
         let submitter = snapshot::authenticated_submitter(&self.route, command)?;
         self.submitter = Some(submitter.clone());
         prepare_artifacts(&self.artifact_dir, state, true)?;
@@ -264,7 +290,8 @@ impl Receipt {
             save(path, self)?;
         }
         for index in 0..self.jobs.len() {
-            self.observe_live(index, &submitter, command)?;
+            self.observe_live(index, &submitter, command)
+                .map_err(|outcome| Failure::Job { index, outcome })?;
             save(path, self)?;
         }
 
@@ -275,7 +302,7 @@ impl Receipt {
         let after = saved
             .before_cursor
             .as_deref()
-            .ok_or("missing saved watch cursor")?;
+            .ok_or_else(|| "missing saved watch cursor".to_owned())?;
         let (_, events) = self.catch_up(&submitter, Some(after), command)?;
         for job in &mut self.jobs {
             job.terminal_event = events
@@ -284,12 +311,13 @@ impl Receipt {
                 .cloned();
         }
         save(path, self)?;
-        for job in &self.jobs {
-            let event = job.terminal_event.as_ref().ok_or_else(|| {
-                format!(
+        for (index, job) in self.jobs.iter().enumerate() {
+            let event = job.terminal_event.as_ref().ok_or_else(|| Failure::Job {
+                index,
+                outcome: format!(
                     "Watch did not recover the terminal event for job {}",
                     job.id
-                )
+                ),
             })?;
             if event["kind"] != "completed"
                 || event["exit_code"] != job.fixture.exit_code()
@@ -298,14 +326,20 @@ impl Receipt {
                 || event["reason"] != job.fixture.reason()
                 || event["requested_by"] != REQUESTED_BY
             {
-                return Err(format!(
-                    "Watch returned an unexpected terminal event: {event}"
-                ));
+                return Err(Failure::Job {
+                    index,
+                    outcome: format!(
+                        "Watch job {} returned an unexpected terminal event: {event}",
+                        job.id
+                    ),
+                });
             }
         }
         let (_, replay) = self.catch_up(&submitter, Some(after), command)?;
         if replay != events {
-            return Err("Watch replay returned different terminal events".into());
+            return Err(Failure::Check(
+                "Watch replay returned different terminal events".into(),
+            ));
         }
         self.replayed = true;
         save(path, self)?;
@@ -319,21 +353,25 @@ impl Receipt {
 
         for index in 0..self.jobs.len() {
             let job = &mut self.jobs[index];
-            let destination = self.artifact_dir.join(&job.id);
-            let collection = execution::collect_on(
-                &self.route,
-                &submitter,
-                &job.id,
-                &Destination::open(&destination)?,
-                command,
-            )?;
-            let output = fs::read(destination.join(OUTPUT))
+            let artifact_path = self.artifact_dir.join(&job.id);
+            let destination = Destination::open(&artifact_path)?;
+            let collection =
+                execution::collect_on(&self.route, &submitter, &job.id, &destination, command)
+                    .map_err(|error| Failure::Job {
+                        index,
+                        outcome: format!("Could not collect watch job {}: {error}", job.id),
+                    })?;
+            let output = fs::read(artifact_path.join(OUTPUT))
                 .map_err(|error| io_error("read verified watch artifact", error))?;
-            if output != job.expected_output().as_bytes() {
-                return Err(format!(
-                    "Watch job {} did not produce its expected bytes",
-                    job.id
-                ));
+            let expected = job.expected_output();
+            if output != expected.as_bytes() {
+                return Err(Failure::Job {
+                    index,
+                    outcome: format!(
+                        "Watch job {} did not produce its expected artifact bytes (expected {} bytes, observed {})",
+                        job.id, expected.len(), output.len()
+                    ),
+                });
             }
             job.verified_collection = Some(collection);
             save(path, self)?;
@@ -353,6 +391,50 @@ impl Receipt {
             save(path, self)?;
         }
         Ok(())
+    }
+
+    fn record_failure(
+        &mut self,
+        index: usize,
+        outcome: String,
+        paths: SmokePaths<'_>,
+        command: &mut impl FnMut(&Route) -> Command,
+    ) -> String {
+        let job = &self.jobs[index];
+        let retry = job_command("logs", &job.id, &self.host, paths.config, &self.route);
+        self.jobs[index].diagnosis = Some(Diagnosis {
+            outcome: outcome.clone(),
+            retry: retry.clone(),
+            stderr: None,
+            log_error: None,
+        });
+        // Preserve the failed observation and retry command before contacting the worker.
+        if let Err(error) = save(paths.receipt, self) {
+            return format!(
+                "{outcome}\nCould not save the watch failure diagnosis: {error}\nInspect logs with {retry}"
+            );
+        }
+        let job = &mut self.jobs[index];
+        let diagnosis = job.diagnosis.as_mut().expect("watch diagnosis recorded");
+        let submitter = self.submitter.as_deref().expect("authenticated submitter");
+        let diagnostic = match logs::fetch(
+            &mut |route, request| snapshot::control_request(route, request, 256 * 1024, command),
+            &self.route,
+            submitter,
+            &job.id,
+        ) {
+            Ok(logs) => {
+                let stderr = &logs["stderr"];
+                diagnosis.stderr = Some(stderr.clone());
+                logs::render_stream("stderr", stderr)
+            }
+            Err(error) => {
+                let diagnostic = format!("Could not retrieve stderr: {error}\n");
+                diagnosis.log_error = Some(error);
+                diagnostic
+            }
+        };
+        format!("{outcome}\n{diagnostic}Inspect logs with {retry}")
     }
 
     fn status(
@@ -381,17 +463,25 @@ impl Receipt {
         loop {
             let view = self.status(index, submitter, command)?;
             let job = &mut self.jobs[index];
+            if matches!(
+                view["state"].as_str(),
+                Some("cancelled" | "completed" | "uncertain")
+            ) {
+                job.terminal = Some(view.clone());
+            }
             let view = job.last_observation.insert(view);
-            if view["activity"]["observed_ms"].as_u64().is_none() {
+            let activity = &view["activity"];
+            if activity["observed_ms"].as_u64().is_none() {
                 return Err(format!(
                     "Worker {} returned no activity for watch job {}. Install the current voff release on the worker and run sudo voff worker provision there.",
                     self.host, job.id
                 ));
             }
             if view["state"] != "running" || started.elapsed() >= DEADLINE {
+                let (stdout, stderr) = job.fixture.expected_stream_bytes();
                 return Err(format!(
-                    "Watch job {} did not show the expected live activity: {view}",
-                    job.id
+                    "Watch job {} did not show the expected live activity. Expected stdout {stdout} bytes and stderr {stderr} bytes, observed stdout {} bytes and stderr {} bytes.\nWorker status: {view}",
+                    job.id, activity["stdout_bytes"], activity["stderr_bytes"]
                 ));
             }
             if job.fixture.activity_matches(view) {
@@ -401,10 +491,10 @@ impl Receipt {
         }
     }
 
-    fn verify_exits(&self) -> Result<(), String> {
+    fn verify_exits(&self) -> Result<(), Failure> {
         let mut latest_observation = 0;
         let mut earliest_finish = u64::MAX;
-        for job in &self.jobs {
+        for (index, job) in self.jobs.iter().enumerate() {
             let terminal = job.terminal.as_ref().expect("fixture terminal status");
             let dispatch = job.dispatch.as_ref().expect("fixture dispatch");
             let event = job.terminal_event.as_ref().expect("fixture terminal event");
@@ -417,10 +507,13 @@ impl Receipt {
                 terminal["finished_ms"].as_u64(),
                 observation["activity"]["observed_ms"].as_u64(),
             ) else {
-                return Err(format!(
-                    "Watch job {} is missing execution times: {terminal}",
-                    job.id
-                ));
+                return Err(Failure::Job {
+                    index,
+                    outcome: format!(
+                        "Watch job {} is missing execution times: {terminal}",
+                        job.id
+                    ),
+                });
             };
             if terminal["state"] != "completed"
                 || terminal["exit_code"] != job.fixture.exit_code()
@@ -434,18 +527,21 @@ impl Receipt {
                     .iter()
                     .any(|field| terminal[*field] != dispatch[*field])
             {
-                return Err(format!(
-                    "Watch job {} on worker {} returned an unexpected terminal status: {terminal}",
-                    job.id, self.host
-                ));
+                return Err(Failure::Job {
+                    index,
+                    outcome: format!(
+                        "Watch job {} on worker {} returned an unexpected terminal status: {terminal}",
+                        job.id, self.host
+                    ),
+                });
             }
             latest_observation = latest_observation.max(observed);
             earliest_finish = earliest_finish.min(finished);
         }
         if latest_observation >= earliest_finish {
-            return Err(
+            return Err(Failure::Check(
                 "Both watch fixtures must still be running at the last live observation".into(),
-            );
+            ));
         }
         Ok(())
     }
@@ -500,12 +596,11 @@ mod tests {
     use crate::client::tests::{fixture_worker_binary, Temp};
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
-    #[test]
-    fn smoke_recovers_both_exits_and_cleans_only_the_verified_fixtures() {
+    fn synthetic_worker(standard: &str) -> (Temp, PathBuf, PathBuf, Configured) {
         let temp = Temp::new();
         let worker_state = temp.0.join("worker-state");
         for (file, script) in [
-            ("launch-standard", "#!/bin/sh\nshift 2\nexec \"$@\"\n"),
+            ("launch-standard", standard),
             ("launch-lifecycle", "#!/bin/sh\nexit 99\n"),
             ("nono", "#!/bin/sh\nexit 99\n"),
         ] {
@@ -537,21 +632,38 @@ mod tests {
             host: "synthetic".into(),
             state_dir: temp.0.join("client-state"),
             artifact_dir: temp.0.join("artifacts"),
-            route: route.clone(),
+            route,
         };
+        (temp, worker_state, worker, settings)
+    }
+
+    fn worker_command(binary: &Path, worker: &Path) -> Command {
+        let mut command = Command::new(binary);
+        command
+            .arg("worker")
+            .arg(worker)
+            .env_remove("SSH_USER_AUTH");
+        command
+    }
+
+    fn piped(mut command: Command) -> Command {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn smoke_recovers_both_exits_and_cleans_only_the_verified_fixtures() {
+        let (temp, worker_state, worker, settings) =
+            synthetic_worker("#!/bin/sh\nshift 2\nexec \"$@\"\n");
         let binary = fixture_worker_binary();
+        let route = settings.route.clone();
         let mut connections = Vec::new();
         let mut command = |_: &Route| {
             connections.push(Instant::now());
-            let mut command = Command::new(&binary);
-            command
-                .arg("worker")
-                .arg(&worker)
-                .env_remove("SSH_USER_AUTH")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            command
+            piped(worker_command(&binary, &worker))
         };
         let sibling_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let sibling = temp.0.join("sibling");
@@ -592,6 +704,7 @@ mod tests {
                 NOISY_STDERR.len(),
             ),
         ] {
+            assert!(job.diagnosis.is_none());
             let status = job.last_observation.as_ref().unwrap();
             assert_eq!(status["id"], job.id);
             assert_eq!(status["state"], "running");
@@ -632,5 +745,109 @@ mod tests {
             .join(sibling_id)
             .join("untouched.txt");
         assert_eq!(fs::read(sibling_file).unwrap(), b"sibling\n");
+    }
+
+    #[test]
+    fn smoke_saves_live_mismatch_before_fetching_bounded_stderr() {
+        let launcher = r#"#!/bin/sh
+shift 2
+case "$5" in
+    *'voff watch stdout fixture'*)
+        printf 'launcher refused watch fixture\n' >&2
+        exit 23
+        ;;
+esac
+exec "$@"
+"#;
+        let binary = fixture_worker_binary();
+        for disconnect in [false, true] {
+            let (temp, _, worker, settings) = synthetic_worker(launcher);
+            let receipts = settings.state_dir.join("smoke");
+            let configuration = temp.0.join("operator's config.json");
+            let receipt_path = || {
+                fs::read_dir(&receipts)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+                    .join("receipt.json")
+            };
+            let mut fetched = false;
+            let error = run_with(settings, Some(&configuration), |_| {
+                let receipt: Receipt = read_record(&receipt_path()).unwrap();
+                if receipt.outcome == "failed" {
+                    assert!(!fetched, "unexpected request after log retrieval");
+                    fetched = true;
+                    let noisy = &receipt.jobs[1];
+                    assert_eq!(noisy.terminal.as_ref().unwrap()["exit_code"], 23);
+                    let diagnosis = noisy.diagnosis.as_ref().unwrap();
+                    assert!(diagnosis
+                        .outcome
+                        .contains("did not show the expected live activity"));
+                    assert!(diagnosis.stderr.is_none());
+                    if disconnect {
+                        let mut command = Command::new("/bin/sh");
+                        command.args(["-c", "printf 'synthetic log disconnect\\n' >&2; exit 255"]);
+                        return piped(command);
+                    }
+                }
+                piped(worker_command(&binary, &worker))
+            })
+            .unwrap_err();
+            assert!(fetched, "{error}");
+            let receipt: Receipt = read_record(&receipt_path()).unwrap();
+            let noisy = &receipt.jobs[1];
+            let diagnosis = noisy.diagnosis.as_ref().unwrap();
+            assert!(receipt.jobs[0].diagnosis.is_none());
+            assert!(error.contains(&noisy.id), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "Expected stdout {} bytes and stderr {} bytes",
+                    NOISY_STDOUT.len(),
+                    NOISY_STDERR.len()
+                )),
+                "{error}"
+            );
+            assert!(
+                error.contains("observed stdout 0 bytes and stderr 31 bytes"),
+                "{error}"
+            );
+            assert_eq!(receipt.outcome, "failed");
+            assert!(receipt
+                .error
+                .as_deref()
+                .unwrap()
+                .contains(&diagnosis.outcome));
+            assert_eq!(
+                diagnosis.retry,
+                format!(
+                    "voff logs {} --host synthetic --config '{}/operator'\\''s config.json'",
+                    noisy.id,
+                    temp.0.display()
+                )
+            );
+            assert!(error.contains(&diagnosis.retry), "{error}");
+            if disconnect {
+                assert!(error.contains("Could not retrieve stderr"), "{error}");
+                assert!(error.contains("synthetic log disconnect"), "{error}");
+                assert!(diagnosis.stderr.is_none());
+                assert!(diagnosis
+                    .log_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("synthetic log disconnect"));
+            } else {
+                assert!(
+                    error.contains("launcher refused watch fixture\n"),
+                    "{error}"
+                );
+                assert_eq!(
+                    diagnosis.stderr.as_ref().unwrap()["text"],
+                    "launcher refused watch fixture\n"
+                );
+                assert!(diagnosis.log_error.is_none());
+            }
+        }
     }
 }
