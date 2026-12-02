@@ -464,9 +464,7 @@ fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
 }
 
 fn ssh_reply(command: &mut Command, request: &Value) -> Result<Value, status::TransportError> {
-    let mut child = command
-        .spawn()
-        .map_err(|e| io_error("start SSH", e))?;
+    let mut child = command.spawn().map_err(|e| io_error("start SSH", e))?;
     let request = format!("{request}\n");
     let written = child
         .stdin
