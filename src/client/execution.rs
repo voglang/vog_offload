@@ -1,6 +1,6 @@
 use super::{
-    check_identity, io_error, private_dir, public_job, random_id, require_private, resolve_config,
-    result, rpc,
+    check_identity, io_error, job_command, private_dir, public_job, random_id, require_private,
+    resolve_config, result, rpc,
     snapshot::{authenticated_route, authenticated_submitter, control_request, validate_id},
     ssh_command, storage_root, Configured, Route,
 };
@@ -732,14 +732,29 @@ pub(crate) fn collect(
 ) -> Result<(), String> {
     validate_id(id)?;
     let destination = Destination::open(destination)?;
-    let (route, submitter) = authenticated_route(config, host)?;
+    let Configured { route, host, .. } = resolve_config(config, host)?;
+    let submitter = authenticated_submitter(&route, &mut ssh_command)?;
     let view = collect_on(
         &route,
         &submitter,
         id,
         &destination,
         &mut super::ssh_command,
-    )?;
+    )
+    .map_err(|error| {
+        // This refusal occurs before the worker seals the declared outputs.
+        if !error.starts_with("worker rejected request: \"cannot open declared output ") {
+            return error;
+        }
+        let status = job_command("status", id, &host, config, &route);
+        let logs = job_command("logs", id, &host, config, &route);
+        let discard = job_command("discard", id, &host, config, &route);
+        format!(
+            "{error}\nCheck status with {status} and read retained logs with {logs}.\n\
+             Retry collection if you can resolve the error. If status confirms a failed job and you accept \
+             permanent loss of its uncollected outputs, run {discard} --failed."
+        )
+    })?;
     println!("{view}");
     Ok(())
 }

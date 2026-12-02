@@ -1,10 +1,10 @@
 use super::{
-    effective_uid, err, field, hex, millis, owned_receipt, private_dir, registry, remove_workspace,
-    result, snapshot, stage_lock, sync_dir, Config,
+    collected, effective_uid, err, field, hex, millis, owned_receipt, private_dir, registry,
+    remove_workspace, result, snapshot, stage_lock, sync_dir, Config,
 };
 use crate::snapshot::{
-    add_size, executable, open_regular, open_root, read_file, validate_manifest, validate_paths,
-    Entry, Manifest, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
+    add_size, executable, known_failed_outcome, open_regular, open_root, read_file,
+    validate_manifest, validate_paths, Entry, Manifest, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -17,6 +17,7 @@ const SEALED: &str = "snapshot-outputs";
 const INCOMING: &str = "snapshot-outputs.new";
 const MANIFEST: &str = "manifest.json";
 const CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const DISCARDED_FAILED: &str = "discarded_failed";
 
 fn declared_paths(receipt: &Value) -> Result<Vec<String>, String> {
     let mut paths = receipt["outputs"]
@@ -311,6 +312,54 @@ fn clean(
     Ok(result(receipt))
 }
 
+fn discard_failed(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    receipt: &mut Value,
+) -> Result<Value, String> {
+    let required = "failed discard requires a completed snapshot with a known failed outcome";
+    let control = config.control(id);
+    if collected(receipt) {
+        return Err("collected snapshot outputs require voff clean --digest".into());
+    }
+    // Collection can commit the seal before recording its digest in the receipt.
+    if snapshot::exists(&control.join(SEALED))? {
+        return Err(
+            "sealed snapshot outputs require voff collect to recover the digest, then voff clean --digest"
+                .into(),
+        );
+    }
+    if !receipt["collected_ms"].is_null() {
+        return Err("snapshot receipt records collection without an output digest".into());
+    }
+    if !known_failed_outcome(receipt) {
+        return Err(required.into());
+    }
+    if snapshot::discard_pending(config, submitter, id)? {
+        return Err("resume ordinary snapshot discard with voff discard JOB_ID".into());
+    }
+    match receipt["state"].as_str() {
+        Some("completed") if receipt[DISCARDED_FAILED].is_null() => {
+            snapshot::verify_workspace(config, submitter, id, None)?;
+            receipt["state"] = json!("cleaning");
+            receipt[DISCARDED_FAILED] = json!(true);
+            registry(config)?.publish(id, receipt)?;
+        }
+        Some("cleaning") if receipt[DISCARDED_FAILED] == true => {}
+        Some("cleaned") if receipt[DISCARDED_FAILED] == true => return Ok(result(receipt)),
+        _ => return Err(required.into()),
+    }
+    remove_workspace(&control.join(INCOMING))?;
+    snapshot::remove_owned_workspace(config, submitter, id)?;
+    // An interrupted deletion can leave the workspace absent before the parent is synced.
+    sync_dir(&config.root.join("workspaces"))?;
+    receipt["state"] = json!("cleaned");
+    receipt["cleaned_ms"] = json!(millis());
+    registry(config)?.publish(id, receipt)?;
+    Ok(result(receipt))
+}
+
 pub(super) fn request(
     config: &Config,
     submitter: &str,
@@ -329,8 +378,10 @@ pub(super) fn request(
         return Err("operation requires a snapshot job".into());
     }
     let operation = field(request, "op")?;
-    if operation == "clean-snapshot" {
-        return clean(config, submitter, id, &mut receipt, request);
+    match operation {
+        "clean-snapshot" => return clean(config, submitter, id, &mut receipt, request),
+        "discard-failed-snapshot" => return discard_failed(config, submitter, id, &mut receipt),
+        _ => {}
     }
     match receipt["state"].as_str() {
         Some("completed") => {}
@@ -348,7 +399,7 @@ pub(super) fn request(
 
 #[cfg(test)]
 mod tests {
-    use super::super::write_receipt;
+    use super::super::{dispatch, logs, write_receipt};
     use super::*;
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
@@ -412,6 +463,213 @@ mod tests {
 
     fn clean_request(manifest: &Value) -> Value {
         json!({"v":1,"op":"clean-snapshot","id":ID,"manifest_sha256":manifest["manifest_sha256"]})
+    }
+
+    fn failed_discard_request() -> Value {
+        json!({"v":1,"op":"discard-failed-snapshot","id":ID})
+    }
+
+    #[test]
+    fn failed_discard_removes_partial_outputs_and_retains_logs_and_watch_history() {
+        let (_fixture, config) = Fixture::completed(&["partial", "z-missing"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        receipt["exit_code"] = json!(17);
+        receipt["signal"] = Value::Null;
+        receipt["finished_ms"] = json!(123);
+        receipt["stdout_bytes"] = json!(logs::Capture::init(&control, logs::STDOUT)
+            .unwrap()
+            .run(b"partial progress".as_slice())
+            .unwrap());
+        receipt["stderr_bytes"] = json!(logs::Capture::init(&control, logs::STDERR)
+            .unwrap()
+            .run(b"command failed".as_slice())
+            .unwrap());
+        write_receipt(&control, &receipt).unwrap();
+        fs::write(workspace.join("partial"), b"incomplete output").unwrap();
+        assert!(dispatch(&config, &collect_request()).is_err());
+        let incoming = control.join(INCOMING);
+        private_dir(&incoming, true).unwrap();
+        fs::write(incoming.join(payload(0)), b"interrupted output seal").unwrap();
+
+        let watch = json!({"v":1,"op":"watch"});
+        let before = dispatch(&config, &watch).unwrap();
+        let discard = failed_discard_request();
+        let held = stage_lock(&control, false).unwrap();
+        assert!(request(&config, "other-owner", ID, &discard)
+            .unwrap_err()
+            .contains("unavailable"));
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("conflict"));
+        drop(held);
+
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+        assert_eq!(cleaned["exit_code"], 17);
+        assert_eq!(cleaned["finished_ms"], 123);
+        assert!(cleaned["output_manifest_sha256"].is_null());
+        assert!(cleaned["cleaned_ms"].is_u64());
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+        let status = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        assert_eq!(status[DISCARDED_FAILED], true);
+        assert_eq!(status["exit_code"], 17);
+        assert!(!workspace.exists());
+        assert!(!incoming.exists());
+        assert!(!control.join(SEALED).exists());
+        let logs = dispatch(&config, &json!({"v":1,"op":"logs","id":ID})).unwrap();
+        assert_eq!(logs["stdout"]["text"], "partial progress");
+        assert_eq!(logs["stderr"]["text"], "command failed");
+
+        let after = dispatch(&config, &watch).unwrap();
+        let before = before["events"].as_array().unwrap();
+        let after = after["events"].as_array().unwrap();
+        assert_eq!(&after[..before.len()], before);
+        let cleanup = &after[before.len()..];
+        assert_eq!(cleanup.len(), 2);
+        assert_eq!(cleanup[0]["state"], "cleaning");
+        assert_eq!(cleanup[1]["state"], "cleaned");
+        for event in cleanup {
+            assert_eq!(event["exit_code"], 17);
+            assert_eq!(event["collected"], false);
+        }
+    }
+
+    #[test]
+    fn failed_discard_resumes_after_interruption_and_ordinary_discard_cannot_resume_it() {
+        let (fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let incoming = control.join(INCOMING);
+        symlink(&fixture.0, &incoming).unwrap();
+
+        let discard = failed_discard_request();
+        assert!(dispatch(&config, &discard).is_err());
+        let status = json!({"v":1,"op":"status","id":ID});
+        let cleaning = dispatch(&config, &status).unwrap();
+        assert_eq!(cleaning["state"], "cleaning");
+        assert_eq!(cleaning[DISCARDED_FAILED], true);
+        assert_eq!(cleaning["signal"], 6);
+        assert!(workspace.is_dir());
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("--failed"));
+        let fake_manifest = json!({"manifest_sha256":"0".repeat(64)});
+        assert!(request(&config, OWNER, ID, &clean_request(&fake_manifest))
+            .unwrap_err()
+            .contains("sealed output manifest"));
+
+        fs::remove_file(&incoming).unwrap();
+        // The next retry can also start after the workspace has already been removed.
+        snapshot::remove_owned_workspace(&config, OWNER, ID).unwrap();
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+        assert_eq!(cleaned["signal"], 6);
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("--failed"));
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+    }
+
+    #[test]
+    fn failed_discard_cannot_resume_ordinary_discard() {
+        let (fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        receipt["state"] = json!("cancelled");
+        write_receipt(&control, &receipt).unwrap();
+        let incoming = control.join("snapshot-incoming");
+        symlink(&fixture.0, &incoming).unwrap();
+        assert!(snapshot::discard(&config, OWNER, ID).is_err());
+        assert_eq!(
+            owned_receipt(&config, OWNER, ID).unwrap()["state"],
+            "cleaning"
+        );
+        let discard = failed_discard_request();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("ordinary snapshot discard"));
+
+        fs::remove_file(incoming).unwrap();
+        let cleaned = snapshot::discard(&config, OWNER, ID).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert!(cleaned[DISCARDED_FAILED].is_null());
+        assert!(dispatch(&config, &discard).is_err());
+    }
+
+    #[test]
+    fn failed_discard_requires_a_completed_snapshot_with_one_known_failed_outcome() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let original = owned_receipt(&config, OWNER, ID).unwrap();
+        let discard = failed_discard_request();
+        for state in [
+            "staged",
+            "running",
+            "cancelling",
+            "cancelled",
+            "uncertain",
+            "cleaning",
+            "cleaned",
+        ] {
+            let mut receipt = original.clone();
+            receipt["state"] = json!(state);
+            write_receipt(&control, &receipt).unwrap();
+            assert!(dispatch(&config, &discard).is_err(), "{state}");
+            assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+            assert!(workspace.is_dir());
+        }
+        for (exit_code, signal) in [
+            (json!(0), Value::Null),
+            (Value::Null, Value::Null),
+            (json!(7), json!(6)),
+            (json!(-1), Value::Null),
+            (json!(256), Value::Null),
+            (json!("7"), Value::Null),
+            (Value::Null, json!(0)),
+            (Value::Null, json!(128)),
+        ] {
+            let mut receipt = original.clone();
+            receipt["exit_code"] = exit_code;
+            receipt["signal"] = signal;
+            write_receipt(&control, &receipt).unwrap();
+            assert!(dispatch(&config, &discard).is_err(), "{receipt}");
+            assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+            assert!(workspace.is_dir());
+        }
+        let mut receipt = original;
+        receipt["collected_ms"] = json!(123);
+        write_receipt(&control, &receipt).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("records collection without an output digest"));
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+        assert!(workspace.is_dir());
+    }
+
+    #[test]
+    fn failed_discard_requires_the_owned_workspace_before_publishing_cleanup() {
+        let (fixture, config) = Fixture::completed(&["output"]);
+        let workspace = config.workspace(ID);
+        let moved = fixture.0.join("original-workspace");
+        fs::rename(&workspace, &moved).unwrap();
+        let discard = failed_discard_request();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("workspace is missing"));
+        private_dir(&workspace, true).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("snapshot promotion"));
+        let receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        assert_eq!(receipt["state"], "completed");
+        assert!(receipt[DISCARDED_FAILED].is_null());
+        assert!(workspace.is_dir());
+        assert!(moved.is_dir());
     }
 
     #[test]
@@ -569,10 +827,14 @@ mod tests {
         fs::write(workspace.join("output"), b"verified output").unwrap();
         let collected = request(&config, OWNER, ID, &collect_request()).unwrap();
         let control = config.control(ID);
+        let discard = failed_discard_request();
         let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
         receipt["state"] = json!("cleaning");
         registry(&config).unwrap().publish(ID, &receipt).unwrap();
 
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("voff clean --digest"));
         assert!(snapshot::discard(&config, OWNER, ID)
             .unwrap_err()
             .contains("clean --digest"));
@@ -616,6 +878,7 @@ mod tests {
         fs::write(workspace.join("output"), b"verified output").unwrap();
         let collected = request(&config, OWNER, ID, &collect_request()).unwrap();
         let control = config.control(ID);
+        let discard = failed_discard_request();
         let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
         receipt
             .as_object_mut()
@@ -624,6 +887,12 @@ mod tests {
         receipt.as_object_mut().unwrap().remove("collected_ms");
         write_receipt(&control, &receipt).unwrap();
         fs::write(workspace.join("output"), b"edited after seal").unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("voff collect to recover the digest"));
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+        assert!(workspace.is_dir());
+        assert!(control.join(SEALED).is_dir());
         assert_eq!(
             request(&config, OWNER, ID, &collect_request()).unwrap(),
             collected

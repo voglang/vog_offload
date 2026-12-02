@@ -36,7 +36,7 @@ On the submitter
   voff logs JOB_ID [--host NAME] [--config CLIENT.json]
   voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
-  voff discard JOB_ID [--host NAME] [--config CLIENT.json]
+  voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm|codex] [--output RELPATH]... -- PROGRAM [ARG...]
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
@@ -56,6 +56,7 @@ Status prints activity as JSON for one JOB_ID or all your jobs. Jobs also lists 
 Logs shows retained stdout and stderr for one job.
 Watch prints one page of your job events as JSON.
 Stage saves a directory snapshot. Discard removes a staged or cancelled snapshot and keeps its receipt.
+Discard --failed permanently removes uncollected files from a failed snapshot and keeps its receipt and logs.
 Exec starts a staged snapshot. Cancel requests cancellation and keeps job evidence.
 Collect verifies declared outputs. Clean retires the
 worker's workspace after verified collection.
@@ -123,10 +124,13 @@ the same ID, directory contents and metadata.
   voff stage ./input --id 0123456789abcdef0123456789abcdef --topic build --reason 'Stage release inputs' --requested-by release-team";
 
 const DISCARD_USAGE: &str = "\
-Usage: voff discard JOB_ID [--host NAME] [--config CLIENT.json]
+Usage: voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
 
 Remove snapshot files for one of your staged or cancelled jobs and print its
-retained receipt as JSON. Use a new job ID to stage another snapshot.
+retained receipt as JSON. Pass --failed to confirm permanent loss of uncollected
+outputs from a completed job with a nonzero exit or signal. The worker keeps its
+receipt and retained logs. Sealed outputs require voff clean --digest.
+Use a new job ID to stage another snapshot.
 
   voff discard 0123456789abcdef0123456789abcdef --host lab";
 
@@ -366,6 +370,31 @@ fn stage_directory(directory: &str, args: &[String]) -> Result<(), String> {
     )
 }
 
+fn discard_job(id: &str, args: &[String]) -> Result<(), String> {
+    let (mut config, mut host, mut failed) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let slot = match flag.as_str() {
+            "--config" => &mut config,
+            "--host" => &mut host,
+            "--failed" => {
+                if failed {
+                    return Err("repeated --failed".into());
+                }
+                failed = true;
+                continue;
+            }
+            _ => return Err(format!("unknown option {flag}\n{DISCARD_USAGE}")),
+        };
+        let value = args
+            .next()
+            .filter(|value| !value.starts_with("--"))
+            .ok_or_else(|| format!("{flag} needs a value\n{DISCARD_USAGE}"))?;
+        once(slot, value, flag)?;
+    }
+    client::snapshot::discard(config.map(Path::new), host, id, failed)
+}
+
 fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     let separator = args
         .iter()
@@ -480,6 +509,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-job-activity"
                     | "__check-claude-profile"
                     | "__check-job-lifecycle-recovery"
+                    | "__check-discard-failed-snapshot"
             ) =>
         {
             return Ok(())
@@ -626,12 +656,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 println!("{usage}");
             } else {
                 let id = id.ok_or_else(|| format!("missing JOB_ID\n{usage}"))?;
+                if cmd == "discard" {
+                    return discard_job(id, opts);
+                }
                 let args = options(opts, false)?;
-                return if cmd == "discard" {
-                    client::snapshot::discard(args.config, args.host, id)
-                } else {
-                    client::execution::cancel(args.config, args.host, id)
-                };
+                return client::execution::cancel(args.config, args.host, id);
             }
         }
         [cmd, args @ ..] if matches!(cmd.as_str(), "exec" | "collect" | "clean") => {
@@ -716,6 +745,13 @@ mod tests {
     }
 
     #[test]
+    fn discard_failed_snapshot_capability_probe_takes_no_arguments() {
+        let args = ["__check-discard-failed-snapshot".into()];
+        assert!(run(&args).is_ok());
+        assert!(run(&[args[0].clone(), "extra".into()]).is_err());
+    }
+
+    #[test]
     fn snapshot_commands_require_a_caller_generated_id() {
         let run_args = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
@@ -753,6 +789,54 @@ mod tests {
             .unwrap_err()
             .contains("32 lowercase"));
         assert!(run_args(&["__check-snapshot-stage", "extra"]).is_err());
+    }
+
+    #[test]
+    fn failed_discard_accepts_one_standalone_confirmation_only() {
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args)
+        };
+        for options in [
+            ["--failed", "--host", "lab", "--config", "client.json"],
+            ["--host", "lab", "--failed", "--config", "client.json"],
+            ["--host", "lab", "--config", "client.json", "--failed"],
+        ] {
+            let mut args = vec!["discard", "invalid"];
+            args.extend(options);
+            assert!(run_args(&args).unwrap_err().contains("32 lowercase"));
+        }
+        let id = "0123456789abcdef0123456789abcdef";
+        for (args, diagnostic) in [
+            (vec!["discard", "--failed"], "missing JOB_ID"),
+            (
+                vec!["discard", id, "--failed", "--failed"],
+                "repeated --failed",
+            ),
+            (
+                vec!["discard", id, "--failed", "true"],
+                "unknown option true",
+            ),
+            (
+                vec!["discard", id, "--failed=true"],
+                "unknown option --failed=true",
+            ),
+            (
+                vec!["discard", id, "--host", "--failed"],
+                "--host needs a value",
+            ),
+            (
+                vec!["discard", id, "--config", "--failed"],
+                "--config needs a value",
+            ),
+            (
+                vec!["cancel", id, "--failed", "true"],
+                "unknown option --failed",
+            ),
+        ] {
+            let error = run_args(&args).unwrap_err();
+            assert!(error.contains(diagnostic), "{args:?}: {error}");
+        }
     }
 
     #[test]

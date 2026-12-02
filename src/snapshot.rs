@@ -1,5 +1,6 @@
 //! Canonical manifests and descriptor-relative reads of sealed source trees.
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{hash_map::Entry as MapEntry, HashMap};
 use std::ffi::{CStr, CString, OsStr};
@@ -19,6 +20,19 @@ pub(crate) const MAX_OUTPUT_CHUNK: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_COMPONENTS: usize = 128;
 const MAX_DIRECTORIES: usize = 32_768;
+
+pub(crate) fn known_failed_outcome(receipt: &Value) -> bool {
+    if !receipt[crate::uncertainty::FIELD].is_null() {
+        return false;
+    }
+    let code = &receipt["exit_code"];
+    let signal = &receipt["signal"];
+    (signal.is_null() && code.as_u64().is_some_and(|code| (1..=255).contains(&code)))
+        || (code.is_null()
+            && signal
+                .as_u64()
+                .is_some_and(|signal| (1..=127).contains(&signal)))
+}
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]

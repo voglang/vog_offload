@@ -283,9 +283,13 @@ fn request_fields(request: &Value) -> Result<&str, String> {
     let fields: &[&str] = match op {
         "relay-info" | "check" | "list" => &[],
         "watch" => &["after"],
-        "status" | "logs" | "cancel" | "discard-snapshot" | "collect-snapshot" | "collect" => {
-            &["id"]
-        }
+        "status"
+        | "logs"
+        | "cancel"
+        | "discard-snapshot"
+        | "discard-failed-snapshot"
+        | "collect-snapshot"
+        | "collect" => &["id"],
         "stage" => &["id", "topic", "reason", "requested_by", "input"],
         "stage-snapshot" => &[
             "id",
@@ -850,6 +854,10 @@ mod tests {
             request_fields(&json!({"v":1,"op":"cancel","id":job})).unwrap(),
             "cancel"
         );
+        assert_eq!(
+            request_fields(&json!({"v":1,"op":"discard-failed-snapshot","id":job})).unwrap(),
+            "discard-failed-snapshot"
+        );
         for (host, request, diagnostic) in [
             ("other", json!({"v":1,"op":"check"}), "host mismatch"),
             (HOST, json!({"v":2,"op":"check"}), "version"),
@@ -865,6 +873,11 @@ mod tests {
                 "command",
             ),
             (HOST, json!({"v":1,"op":"cancel","id":job,"pid":123}), "pid"),
+            (
+                HOST,
+                json!({"v":1,"op":"discard-snapshot","id":job,"failed":true}),
+                "failed",
+            ),
         ] {
             assert!(exchange(host, &request, None::<SendBody>, &route, command)
                 .unwrap_err()

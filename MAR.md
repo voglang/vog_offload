@@ -187,3 +187,12 @@ process isolation, the shared worker UID, uncertainty recovery and live
 verification after provisioning. Other residual observations include
 the shared conflict code and absence of a nono binary digest in job
 receipts. These are limits on the assurances the review provides.
+
+## Follow-up on failed jobs with missing outputs
+
+0.1.38 addresses Codex finding 5 for completed snapshots with a known
+nonzero exit or signal. The owner can use `voff discard JOB_ID --failed`
+to retire the workspace and forgo uncollected outputs. This records the
+disposition and retains execution and diagnostic evidence. A completed
+seal still requires collection and digest-authorized cleanup. Pre-launch
+rejection and uncertain execution remain separate recovery decisions.

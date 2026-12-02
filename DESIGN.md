@@ -350,6 +350,13 @@ jobs before using this approach in a paid run.
   process group. Status and cursor-based watch expose the resulting
   terminal state. A retry returns the recorded outcome. Cancellation
   preserves diagnostic evidence and the workspace until explicit cleanup.
+- The owner can explicitly discard a completed, failed snapshot's
+  uncollected workspace with `voff discard JOB_ID --failed`. This
+  requires a known nonzero exit or signal. A sealed output set belongs
+  to the collect-and-clean path, including when its receipt publication
+  was interrupted. A discard of a failed job records its intent before
+  removing files. Retrying that intent preserves the original outcome,
+  receipt, logs and watch history.
 - Give each request a durable identity before network transmission.
   Repeating a request after a lost reply must return the existing
   operation. Keep worker exit, transfer failure and unknown execution

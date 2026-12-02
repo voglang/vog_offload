@@ -45,6 +45,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
 | Submitter | `voff cancel JOB_ID` | Stop your staged or running job and print the current receipt. |
 | Submitter | `voff discard JOB_ID` | Remove a staged or cancelled snapshot and retain its receipt. |
+| Submitter | `voff discard JOB_ID --failed` | Permanently remove a failed snapshot’s workspace and uncollected outputs. Keep its receipt and logs. |
 | Submitter | `voff watch [--after CURSOR]` | Read one page of job events for the paired submitter. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
@@ -145,6 +146,26 @@ Collection reads only the declared regular files. After verifying the
 local results, use the **output** manifest digest from collection with
 `voff clean "$JOB_ID" --host FGX --digest "$OUTPUT_SHA256"`. The job
 receipt remains available.
+
+### Release a failed job’s workspace
+
+A job may exit before writing every declared output. Check its outcome
+and logs first. If you want to keep the outputs and the worker has
+already sealed them, retry collection and use the returned digest with
+`voff clean`.
+
+If you are done investigating and accept losing **all uncollected files**
+in the workspace, run:
+
+```sh
+voff discard "$JOB_ID" --failed --host FGX
+```
+
+This requires a completed snapshot you own with a recorded nonzero exit
+code or terminating signal. The receipt, exit code or signal, watch
+history, and retained logs stay available. You can repeat the command
+with the same ID after a lost reply. Upgrade the submitter to 0.1.38 and
+run `sudo voff worker provision` with 0.1.38 on the worker to enable it.
 
 ### Provision the pinned Vog build tools on macOS
 
@@ -666,11 +687,11 @@ copy on your path.
 
 Repeat steps 3–5 for each new submitter–worker pair, including self-offload.
 
-### Upgrade a worker to 0.1.37
+### Upgrade a worker to 0.1.38
 
-Use the 0.1.37 release binary to preview and apply the upgrade on the worker.
-The provisioning plan includes **Replace controller** for a 0.1.36
-installation.
+Use the 0.1.38 release binary to preview and apply the upgrade on the worker.
+The provisioning plan includes **Replace controller** for a 0.1.36 or
+0.1.37 installation.
 
 ```sh
 ./target/release/voff worker provision --preview
@@ -679,9 +700,8 @@ sudo ./target/release/voff worker provision
 
 New executions use bounded broker checks that leave other jobs responsive and
 wait for same-group descendants before recording completion. The upgraded
-controller can resume interrupted verified cleanup. Already-running jobs finish
-with their original controllers. Run `voff smoke codex` from a 0.1.37 submitter
-for the updated Codex failure diagnostics.
+controller can resume interrupted cleanup and accept explicit disposal of
+failed snapshots. Already-running jobs finish with their original controllers.
 
 ### Uninstall a worker
 

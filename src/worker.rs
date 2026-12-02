@@ -1000,7 +1000,10 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     if op == "cancel" {
         return cancel::request(config, submitter, job_id(request)?);
     }
-    if matches!(op, "collect-snapshot" | "read-output" | "clean-snapshot") {
+    if matches!(
+        op,
+        "collect-snapshot" | "read-output" | "clean-snapshot" | "discard-failed-snapshot"
+    ) {
         return outputs::request(config, submitter, job_id(request)?, request);
     }
     let registry = registry(config)?;

@@ -430,7 +430,7 @@ fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
 }
 
 #[test]
-fn unpaired_client_stages_runs_collects_and_cancels_through_the_socket() {
+fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
     let fixture = Fixture::new();
     let socket = fixture.0.join("relay.sock");
     let Some(listener) = bind_or_skip(&socket) else {
@@ -574,6 +574,98 @@ fn unpaired_client_stages_runs_collects_and_cancels_through_the_socket() {
         parse_output(invoke("status", Path::new(unlaunched)).output().unwrap())["state"],
         "cancelled"
     );
+
+    let failed_id = "cccccccccccccccccccccccccccccccc";
+    let failed_job = Path::new(failed_id);
+    assert_eq!(stage(failed_id)["state"], "staged");
+    parse_output(
+        invoke("exec", failed_job)
+            .args([
+                "--output",
+                "first.bin",
+                "--output",
+                "second.bin",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf partial >first.bin; printf 'synthetic failure\\n' >&2; exit 42",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = parse_output(invoke("status", failed_job).output().unwrap());
+        if status["state"] == "completed" {
+            assert_eq!(status["exit_code"], 42, "{status}");
+            assert_eq!(status["invocations"], 1, "{status}");
+            break;
+        }
+        assert_eq!(status["state"], "running", "{status}");
+        assert!(Instant::now() < deadline, "synthetic job did not complete");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let failed_destination = fixture.0.join("failed collection");
+    let failed_collection = invoke("collect", failed_job)
+        .arg("--dest")
+        .arg(&failed_destination)
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&failed_collection.stderr);
+    assert!(!failed_collection.status.success(), "{failed_collection:?}");
+    assert!(
+        diagnostic.contains("cannot open declared output \"second.bin\""),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic
+            .contains("If the job failed and you accept permanent loss of its uncollected outputs")
+            && diagnostic.contains(&format!("voff discard {failed_id} --host {HOST} --failed")),
+        "{diagnostic}"
+    );
+    assert!(!failed_destination.exists());
+    reject(
+        invoke("discard", failed_job).output().unwrap(),
+        "discard requires an unlaunched snapshot or a cancelled snapshot",
+    );
+    let workspace = fixture.0.join("worker-state/workspaces").join(failed_id);
+    assert_eq!(fs::read(workspace.join("first.bin")).unwrap(), b"partial");
+    let logs = || {
+        let output = invoke("logs", failed_job).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = logs();
+    assert!(before.contains("synthetic failure\n"), "{before:?}");
+
+    let discard = || {
+        parse_output(
+            invoke("discard", failed_job)
+                .arg("--failed")
+                .output()
+                .unwrap(),
+        )
+    };
+    let discarded = discard();
+    assert_eq!(discarded["state"], "cleaned", "{discarded}");
+    assert_eq!(discarded["discarded_failed"], true, "{discarded}");
+    assert_eq!(discarded["exit_code"], 42, "{discarded}");
+    assert!(discarded["output_manifest_sha256"].is_null(), "{discarded}");
+    assert!(!workspace.exists());
+    assert_eq!(discard(), discarded);
+    assert_eq!(logs(), before);
+    let status = parse_output(invoke("status", failed_job).output().unwrap());
+    for field in [
+        "state",
+        "discarded_failed",
+        "exit_code",
+        "invocations",
+        "cleaned_ms",
+    ] {
+        assert_eq!(status[field], discarded[field], "{field}: {status}");
+    }
+
     assert!(!fixture.0.join("empty-client-config").exists());
     done.store(true, Ordering::Relaxed);
     relay.join().unwrap();

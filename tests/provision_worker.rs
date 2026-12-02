@@ -2650,6 +2650,14 @@ fn worker_upgrades_a_controller_without_the_job_lifecycle_repairs() {
     );
 }
 
+#[test]
+fn worker_upgrades_a_0_1_37_controller_without_failed_snapshot_discard() {
+    assert_controller_upgrade(
+        "__check-discard-failed-snapshot",
+        "discarding failed snapshots",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     digest,
-    snapshot::{prepare, write_files, Manifest, MAX_FILES, MAX_TOTAL_BYTES},
+    snapshot::{known_failed_outcome, prepare, write_files, Manifest, MAX_FILES, MAX_TOTAL_BYTES},
 };
 use serde_json::{json, Value};
 use std::{
@@ -345,6 +345,7 @@ fn discarded_view(
     route: &Route,
     submitter: &str,
     id: &str,
+    failed: bool,
 ) -> Result<Value, String> {
     let view = public_job(value, route, submitter, Some(id))?;
     let valid_sha256 = |text: &str| {
@@ -381,18 +382,43 @@ fn discarded_view(
     {
         return Err("worker acknowledgment does not describe a discarded snapshot".into());
     }
+    if failed {
+        if view["discarded_failed"] != true
+            || !known_failed_outcome(value)
+            || !view["output_manifest_sha256"].is_null()
+            || !view["digest"].is_null()
+            || !view["collected_ms"].is_null()
+        {
+            return Err(
+                "worker acknowledgment does not describe an uncollected failed snapshot discard"
+                    .into(),
+            );
+        }
+    } else if !value["discarded_failed"].is_null() {
+        return Err("worker acknowledged a failed snapshot discard without --failed".into());
+    }
     Ok(view)
 }
 
-pub(crate) fn discard(config: Option<&Path>, host: Option<&str>, id: &str) -> Result<(), String> {
+pub(crate) fn discard(
+    config: Option<&Path>,
+    host: Option<&str>,
+    id: &str,
+    failed: bool,
+) -> Result<(), String> {
     validate_id(id)?;
     let (route, submitter) = authenticated_route(config, host)?;
+    let operation = if failed {
+        "discard-failed-snapshot"
+    } else {
+        "discard-snapshot"
+    };
     let value = result(rpc(
         &mut request,
         &route,
-        json!({"v":1, "op":"discard-snapshot", "id":id}),
+        json!({"v":1, "op":operation, "id":id}),
     )?)?;
-    let view = discarded_view(&value, &route, &submitter, id)?;
+    let view = discarded_view(&value, &route, &submitter, id, failed)?;
     println!("{view}");
     Ok(())
 }
@@ -411,6 +437,60 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+    }
+
+    #[test]
+    fn failed_discard_acknowledgment_requires_explicit_uncollected_failure() {
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker-fixture".into(),
+            account: "worker-account".into(),
+            relay: None,
+            nono: None,
+        };
+        let receipt = json!({
+            "worker":route.worker,"account":route.account,"submitter":SUBMITTER,
+            "id":ID,"kind":"snapshot","state":"cleaned","manifest_sha256":"a".repeat(64),
+            "file_count":1,"snapshot_bytes":8,"cleaned_ms":1,"topic":"fixture",
+            "reason":"exit failure","exit_code":7,"signal":null,"discarded_failed":true,
+            "diagnostic":"private failure detail"
+        });
+        let view = |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, true);
+        let accepted = view(&receipt).unwrap();
+        assert_eq!(accepted["discarded_failed"], true);
+        assert_eq!(accepted["exit_code"], 7);
+        assert!(accepted.get("diagnostic").is_none());
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+
+        for (field, replacement) in [
+            ("discarded_failed", json!(false)),
+            ("discarded_failed", json!("true")),
+            ("discarded_failed", Value::Null),
+            ("state", json!("cleaning")),
+            ("exit_code", json!(0)),
+            ("exit_code", json!(-1)),
+            ("exit_code", json!(256)),
+            ("exit_code", json!("7")),
+            ("exit_code", json!(7.0)),
+            ("exit_code", Value::Null),
+            ("signal", json!(9)),
+            ("uncertainty_reason", json!("controller_lease_lost")),
+            ("uncertainty_reason", json!(false)),
+            ("output_manifest_sha256", json!("b".repeat(64))),
+            ("digest", json!("b".repeat(64))),
+            ("collected_ms", json!(1)),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = replacement;
+            assert!(view(&invalid).is_err(), "{field}: {}", invalid[field]);
+        }
+        let mut signalled = receipt;
+        signalled.as_object_mut().unwrap().remove("exit_code");
+        signalled["signal"] = json!(15);
+        assert_eq!(view(&signalled).unwrap()["signal"], 15);
+        signalled["signal"] = json!(128);
+        assert!(view(&signalled).is_err());
     }
 
     #[test]
@@ -537,7 +617,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            discarded_view(&cleaned, &route, SUBMITTER, ID).unwrap()["manifest_sha256"],
+            discarded_view(&cleaned, &route, SUBMITTER, ID, false).unwrap()["manifest_sha256"],
             hash
         );
         assert!(result(send()).unwrap_err().contains("discarded"));

@@ -1423,6 +1423,12 @@ fn public_job(
             view.insert(field.into(), value.clone());
         }
     }
+    if value["kind"] == "snapshot"
+        && matches!(value["state"].as_str(), Some("cleaning" | "cleaned"))
+        && value["discarded_failed"] == true
+    {
+        view.insert("discarded_failed".into(), Value::Bool(true));
+    }
     view.insert("activity".into(), status::public_activity(value)?);
     let mut view = Value::Object(view);
     if let Some(reason) = crate::uncertainty::Reason::read(value) {

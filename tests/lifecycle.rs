@@ -684,6 +684,60 @@ fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
 }
 
 #[test]
+fn failed_snapshot_with_a_missing_output_can_be_discarded_after_reconnect() {
+    let fixture = Fixture::new();
+    let (state, owner, _) = cancellation_worker(&fixture);
+    stage_task(
+        &owner,
+        FIRST,
+        b"printf partial >first.bin\nprintf 'synthetic failure\\n' >&2\nexit 42\n",
+    );
+    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],
+        "outputs":["first.bin","second.bin"]});
+    rpc(&owner, execute);
+    wait_for_receipt(&state, FIRST, "completed");
+    let status = json!({"v":1,"op":"status","id":FIRST});
+    let before = rpc(&owner, status.clone());
+    assert_eq!(before["exit_code"], 42, "{before}");
+    assert_eq!(before["invocations"], 1, "{before}");
+
+    let collect = json!({"v":1,"op":"collect-snapshot","id":FIRST});
+    let reply = endpoint(&owner, &collect, false).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot open declared output \"second.bin\""),
+        "{reply}"
+    );
+    let ordinary_discard = json!({"v":1,"op":"discard-snapshot","id":FIRST});
+    let reply = endpoint(&owner, &ordinary_discard, false).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    let workspace = state.join("workspaces").join(FIRST);
+    assert_eq!(fs::read(workspace.join("first.bin")).unwrap(), b"partial");
+
+    let logs = json!({"v":1,"op":"logs","id":FIRST});
+    let before_logs = rpc(&owner, logs.clone());
+    assert_eq!(before_logs["stderr"]["text"], "synthetic failure\n");
+    let discard = json!({"v":1,"op":"discard-failed-snapshot","id":FIRST});
+    let discarded = rpc(&owner, discard.clone());
+    assert_eq!(discarded["state"], "cleaned", "{discarded}");
+    assert_eq!(discarded["discarded_failed"], true, "{discarded}");
+    assert!(discarded["output_manifest_sha256"].is_null(), "{discarded}");
+    assert!(!workspace.exists());
+    assert_eq!(rpc(&owner, discard), discarded);
+    assert_eq!(rpc(&owner, logs), before_logs);
+    let after = rpc(&owner, status);
+    assert_eq!(after["state"], "cleaned", "{after}");
+    assert_eq!(after["discarded_failed"], true, "{after}");
+    for field in ["exit_code", "invocations", "manifest_sha256"] {
+        assert_eq!(after[field], before[field], "{field}: {after}");
+    }
+}
+
+#[test]
 fn watch_recovers_job_outcomes_after_all_endpoints_disconnect() {
     let fixture = Fixture::new();
     let launcher = fixture.write(
