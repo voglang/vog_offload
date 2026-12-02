@@ -39,6 +39,11 @@ const CLAUDE_PROFILE: DispatchProfile<'static> = DispatchProfile {
     suffix: "-llm-claude",
     contents: include_str!("../../scripts/claude-profile.json"),
 };
+const GLM_PROFILE: DispatchProfile<'static> = DispatchProfile {
+    name: "GLM LLM",
+    suffix: "-llm-glm",
+    contents: include_str!("../../scripts/glm-profile.json"),
+};
 pub(super) const VIEW_LIMIT: usize = 16 * 1024;
 
 struct DispatchProfile<'a> {
@@ -95,10 +100,10 @@ pub(super) fn exec_request(
 ) -> Result<Value, String> {
     validate_id(id)?;
     match (mode, provider) {
-        ("standard", None) | ("llm", Some("claude")) => {}
+        ("standard", None) | ("llm", Some("claude" | "glm")) => {}
         ("standard", Some(_)) => return Err("--provider requires --mode llm".into()),
-        ("llm", None) => return Err("--mode llm requires --provider claude".into()),
-        ("llm", Some(_)) => return Err("--provider must be claude".into()),
+        ("llm", None) => return Err("--mode llm requires --provider claude or glm".into()),
+        ("llm", Some(_)) => return Err("--provider must be claude or glm".into()),
         _ => return Err("--mode must be standard or llm".into()),
     }
     if argv.first().is_none_or(|program| program.trim().is_empty())
@@ -245,6 +250,7 @@ fn dispatch_profile(request: &Value) -> Result<DispatchProfile<'static>, String>
     match (request["mode"].as_str(), request["provider"].as_str()) {
         (Some("standard"), None) => Ok(STANDARD_PROFILE),
         (Some("llm"), Some("claude")) => Ok(CLAUDE_PROFILE),
+        (Some("llm"), Some("glm")) => Ok(GLM_PROFILE),
         _ => Err("invalid mode or provider in exec request".into()),
     }
 }
@@ -857,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_retry_keeps_its_exact_profile_across_default_changes_and_standard_attempts() {
+    fn claude_retry_keeps_its_exact_profile_across_default_changes_and_other_modes() {
         let temp = Temp::new();
         let route = fixture_route();
         let argv = ["/bin/true".into()];
@@ -879,6 +885,10 @@ mod tests {
         let mut first = submit_claude(ID);
         bind_profile(&route, "submitter", &temp.0, &mut first, &previous).unwrap();
         assert_eq!(first["profile"], previous.contents);
+        let mut glm = exec_request(ID, "llm", Some("glm"), &[], &argv).unwrap();
+        let glm_profile = dispatch_profile(&glm).unwrap();
+        bind_profile(&route, "submitter", &temp.0, &mut glm, &glm_profile).unwrap();
+        assert_eq!(glm["profile"], GLM_PROFILE.contents);
 
         let mut retry = submit_claude(ID);
         bind_profile(&route, "submitter", &temp.0, &mut retry, &CLAUDE_PROFILE).unwrap();
@@ -898,6 +908,9 @@ mod tests {
         let mut next = submit_claude("123456789abcdef0123456789abcdef0");
         bind_profile(&route, "submitter", &temp.0, &mut next, &CLAUDE_PROFILE).unwrap();
         assert_eq!(next["profile"], CLAUDE_PROFILE.contents);
+        let mut glm_retry = exec_request(ID, "llm", Some("glm"), &[], &argv).unwrap();
+        bind_profile(&route, "submitter", &temp.0, &mut glm_retry, &GLM_PROFILE).unwrap();
+        assert_eq!(glm_retry, glm);
     }
 
     #[test]

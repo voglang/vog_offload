@@ -3,12 +3,25 @@ use warnings;
 use Fcntl qw(:DEFAULT :mode);
 use POSIX qw(ECHO ECHONL TCSAFLUSH);
 
-my ($action, $path, $expected) = @ARGV;
-sub fail { die "Claude token source: $_[0]\n"; }
+my ($provider, $action, $path, $expected) = @ARGV;
+my ($source_name, $credential_name, $pattern);
+if ($provider eq 'claude') {
+    ($source_name, $credential_name, $pattern) = (
+        'Claude token source', 'Claude OAuth setup token',
+        qr/\A(sk-ant-oat01-[A-Za-z0-9._~-]+)\n?\z/,
+    );
+} elsif ($provider eq 'glm') {
+    ($source_name, $credential_name, $pattern) = (
+        'Z.ai key source', 'Z.ai API key', qr/\A([A-Za-z0-9._~-]+)\n?\z/,
+    );
+} else {
+    die "unknown worker credential provider\n";
+}
+sub fail { die "$source_name: $_[0]\n"; }
 
-sub setup_token {
+sub credential {
     my ($content) = @_;
-    return $1 if length($content) <= 8192 && $content =~ /\A(sk-ant-oat01-[A-Za-z0-9._~-]+)\n?\z/;
+    return $1 if length($content) <= 8192 && $content =~ $pattern;
     return undef;
 }
 
@@ -17,14 +30,14 @@ END {
     if (defined($saved_flags)) {
         $terminal->setlflag($saved_flags);
         unless ($terminal->setattr(fileno(STDIN), TCSAFLUSH)) {
-            warn "Claude token source: cannot restore terminal echo\n";
+            warn "$source_name: cannot restore terminal echo\n";
             $? ||= 1;
         }
     }
 }
 
 if ($action eq 'paste') {
-    -t STDIN or fail('first-time Claude setup requires an interactive terminal');
+    -t STDIN or fail('first-time setup requires an interactive terminal');
     my $fd = fileno(STDIN);
     $terminal = POSIX::Termios->new();
     $terminal->getattr($fd) or fail('cannot read terminal settings');
@@ -32,6 +45,21 @@ if ($action eq 'paste') {
     $saved_flags = $terminal->getlflag();
     $terminal->setlflag($saved_flags & ~(ECHO | ECHONL));
     $terminal->setattr($fd, TCSAFLUSH) or fail('cannot disable terminal echo');
+
+    if ($provider eq 'glm') {
+        while (1) {
+            print STDERR "Paste the Z.ai API key (input hidden), then press Return:\n";
+            my $count = sysread(STDIN, my $line, 8193);
+            defined($count) && $count && $line =~ /\n\z/
+                or fail('setup cancelled while reading the key');
+            my $key = credential($line);
+            if (defined($key)) {
+                print "$key\n" or fail('cannot stage the key');
+                exit 0;
+            }
+            print STDERR "Expected one Z.ai API key. Try again or press Ctrl-C to cancel.\n";
+        }
+    }
 
     while (1) {
         print STDERR "Paste the Claude setup token (input hidden). Finish with Return on an empty line:\n";
@@ -48,7 +76,7 @@ if ($action eq 'paste') {
             $content =~ s/\A[ \t]+|[ \t]+\z//g;
             $content =~ s/\A(?:export[ \t]+)?CLAUDE_CODE_OAUTH_TOKEN=//;
             $content =~ s/\A(['"])(.*)\1\z/$2/;
-            $token = setup_token($content);
+            $token = credential($content);
         }
         if (defined($token) && index($token, 'sk-ant-oat01-', 1) == -1) {
             print "$token\n" or fail('cannot stage the token');
@@ -120,5 +148,5 @@ while (length($content) <= 8192) {
 }
 identity(stat($source)) eq $identity && identity(lstat($file)) eq $identity
     or fail('source file changed while being read');
-my $token = setup_token($content) // fail('expected one Claude OAuth setup token');
-print "$token\n" or fail('cannot stage the token');
+my $value = credential($content) // fail("expected one $credential_name");
+print "$value\n" or fail('cannot stage the credential');

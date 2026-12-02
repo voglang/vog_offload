@@ -131,8 +131,10 @@ an explicit LLM grant and a configured route. Claude stages select
 two FGX jobs. The first job receives a random value and exports its
 Claude transcript. The second restores that transcript under its own
 project directory and must recall the value with the same session ID
-and resolved model. This uses two live model turns. Codex and Pi/GLM
-routes remain outstanding.
+and resolved model. This uses two live model turns. For Pi/GLM, select
+`--mode llm --provider glm` and qualify the deployed route with
+`voff smoke glm --host NAME` before moving an eval stage onto it.
+Codex remains outstanding.
 
 On 2026-11-29 the operator ran the two-turn probe on `FGXV7L97N5-kai`.
 Seed job `980d0399555948ae8d13f3c10d92ac68` and resume job

@@ -14,11 +14,11 @@ use std::{
 };
 
 mod cancel_smoke;
-mod claude_smoke;
 pub(super) mod execution;
 mod isolation;
 pub(super) mod logs;
 mod nono;
+mod provider_smoke;
 mod relay;
 pub(super) mod snapshot;
 mod status;
@@ -1249,7 +1249,8 @@ pub fn smoke(
         Some("isolation") => isolation::smoke(settings, config),
         Some("watch") => watch_smoke::smoke(settings, config),
         Some("cancel") => cancel_smoke::smoke(settings, config),
-        Some("claude") => claude_smoke::smoke(settings, config, true),
+        Some("claude") => provider_smoke::smoke(provider_smoke::CLAUDE, settings, config, true),
+        Some("glm") => provider_smoke::smoke(provider_smoke::GLM, settings, config, true),
         Some("lifecycle") => smoke_lifecycle(settings, config, resume),
         None if resume.is_some() => smoke_lifecycle(settings, config, resume),
         None => {
@@ -1257,13 +1258,16 @@ pub fn smoke(
             let isolation = isolation::smoke(settings.clone(), config);
             let watch = watch_smoke::smoke(settings.clone(), config);
             let cancel = cancel_smoke::smoke(settings.clone(), config);
-            let claude = claude_smoke::smoke(settings, config, false);
+            let claude =
+                provider_smoke::smoke(provider_smoke::CLAUDE, settings.clone(), config, false);
+            let glm = provider_smoke::smoke(provider_smoke::GLM, settings, config, false);
             let errors: Vec<_> = [
                 ("Lifecycle", lifecycle),
                 ("Isolation", isolation),
                 ("Watch", watch),
                 ("Cancel", cancel),
                 ("Claude", claude),
+                ("GLM", glm),
             ]
             .into_iter()
             .filter_map(|(check, result)| {

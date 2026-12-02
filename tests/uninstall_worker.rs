@@ -196,12 +196,13 @@ impl Worker {
 case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
-            "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|"$FIXTURE/db/data/claude-supervisor"|\
+            "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|"$FIXTURE/db/data/claude-supervisor"|"$FIXTURE/db/data/glm-supervisor"|\
             "$FIXTURE/db/data/home/Library"|"$FIXTURE/db/data/home/.config"|\
             "$FIXTURE/db/voff-archive/"*/data/home/Library|"$FIXTURE/db/voff-archive/"*/data/home/.config|\
             "$FIXTURE/db/voff-archive/"*/data/state|"$FIXTURE/db/voff-archive/"*/data/state/*|\
             "$FIXTURE/library/Application Support/org.voglang.voff/enrollment"|"$FIXTURE/db/voff-archive/"*/install/enrollment) ids='601 601' ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/claude-token"|\
+            "$FIXTURE/library/Application Support/org.voglang.voff/glm-token"|\
             "$FIXTURE/library/Application Support/org.voglang.voff/isolation-credential") ids='0 601' ;;
             *) ids='0 0' ;;
         esac
@@ -1110,6 +1111,56 @@ fn claude_token_and_supervisor_state_are_deleted_when_jobs_are_archived() {
         .unwrap();
     assert!(listing.status.success(), "{listing:?}");
     assert!(!String::from_utf8_lossy(&listing.stdout).contains("claude"));
+}
+
+#[test]
+fn glm_key_and_supervisor_state_are_excluded_from_the_job_archive() {
+    let worker = Worker::new("voffworker", None);
+    let key = "INERT_fixture.retirement_key\n";
+    let supervisor = worker.root.join("db/data/glm-supervisor");
+    DirBuilder::new().mode(0o700).create(&supervisor).unwrap();
+    worker.file(supervisor.join("state"), b"private GLM broker state", 0o600);
+    worker.file(worker.install().join("glm-token"), key, 0o640);
+    worker.file(
+        worker.install().join("launch-glm"),
+        b"#!/bin/sh\nexit 0\n",
+        0o755,
+    );
+
+    let preview = worker.run(&["--preview"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Permanently delete the dedicated Z.ai API key"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Delete private GLM supervisor state"),
+        "{plan}"
+    );
+    assert!(!plan.contains(key.trim()), "{plan}");
+    assert!(worker.install().join("glm-token").exists());
+    assert!(supervisor.exists());
+
+    let destination = worker.archive_dir();
+    let applied = worker.run(
+        &["--archive-dir", destination.to_str().unwrap()],
+        b"yes\n",
+        None,
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(!String::from_utf8_lossy(&applied.stdout).contains(key.trim()));
+    assert!(!String::from_utf8_lossy(&applied.stderr).contains(key.trim()));
+    assert!(!worker.install().exists());
+    assert!(!supervisor.exists());
+    let archive = assert_default_archive(&worker);
+    let listing = Command::new("/usr/bin/tar")
+        .arg("-tzf")
+        .arg(archive)
+        .output()
+        .unwrap();
+    assert!(listing.status.success(), "{listing:?}");
+    assert!(!String::from_utf8_lossy(&listing.stdout).contains("glm"));
 }
 
 #[test]

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Embedded by the CLI. The first five arguments are supplied by the CLI.
+# Embedded by the CLI. The first six arguments are supplied by the CLI.
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 umask 077
@@ -9,17 +9,18 @@ fail() {
     exit 1
 }
 
-[ "$#" -ge 5 ] || fail 'missing embedded installer inputs'
+[ "$#" -ge 6 ] || fail 'missing embedded installer inputs'
 binary=$1
 recipe=$2
 profile=$3
 claude_launcher=$4
-claude_token_reader=$5
-shift 5
+credential_reader=$5
+glm_launcher=$6
+shift 6
 
 if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
     cat <<'HELP'
-Usage: voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--preview]
+Usage: voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--glm | --glm-key-file FILE] [--preview]
 
 Provision this Mac as a worker for standard jobs and the lifecycle smoke. Provisioning
 installs the bundled nono policy. Use --nono PATH to select an executable.
@@ -39,21 +40,26 @@ the plan shows the changes before confirmation.
 Run sudo voff worker provision --claude to set up a dedicated Claude OAuth token
 in your terminal. It uses the installed token if one exists. Use
 --claude-token-file FILE to install or rotate a token from a private file owned
-by the invoking user. Build-only workers need neither option.
+by the invoking user.
+Run sudo voff worker provision --glm to enroll a dedicated Z.ai API key
+at a hidden terminal prompt. It uses the installed key if one exists.
+Use --glm-key-file FILE to import or rotate the key from a private file
+owned by the invoking user. Build-only workers can omit provider enrollment.
 Authorize submitters on this worker with voff worker authorize submitter.
 Run voff submitter pair worker from each submitter to configure its connection.
 HELP
     exit 0
 fi
 
-worker= nono= claude_token_source= claude=no preview=no
+worker= nono= claude_token_source= glm_key_source= claude=no glm=no preview=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --name|--nono|--claude-token-file)
+        --name|--nono|--claude-token-file|--glm-key-file)
             case "$1" in
                 --name) option=worker ;;
                 --nono) option=nono ;;
                 --claude-token-file) option=claude_token_source ;;
+                --glm-key-file) option=glm_key_source ;;
             esac
             [[ -z "${!option}" && -n "${2-}" && "$2" != --* ]] ||
                 fail "missing or repeated $1"
@@ -63,6 +69,11 @@ while [ "$#" -gt 0 ]; do
         --claude)
             [ "$claude" = no ] || fail 'repeated --claude'
             claude=yes
+            shift
+            ;;
+        --glm)
+            [ "$glm" = no ] || fail 'repeated --glm'
+            glm=yes
             shift
             ;;
         --worker) fail 'use --name NAME for the worker name' ;;
@@ -77,6 +88,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$claude" = no ] || [ -z "$claude_token_source" ] ||
     fail '--claude and --claude-token-file cannot be used together'
+[ "$glm" = no ] || [ -z "$glm_key_source" ] ||
+    fail '--glm and --glm-key-file cannot be used together'
 
 if [ "$preview" = no ]; then
     confirmation='You will review the plan and confirm before any changes are made.'
@@ -97,6 +110,7 @@ data_dir=/private/var/db/voff
 home=$data_dir/home
 state=$data_dir/state
 claude_supervisor=$data_dir/claude-supervisor
+glm_supervisor=$data_dir/glm-supervisor
 sshd_main=/private/etc/ssh/sshd_config
 sshd_dir=/private/etc/ssh/sshd_config.d
 sshd_rule=$sshd_dir/000-voff.conf
@@ -111,6 +125,8 @@ installed_standard_launcher=$install_dir/launch-standard
 installed_claude_launcher=$install_dir/launch-claude
 installed_claude_profile=$install_dir/claude-profile.json
 installed_claude_token=$install_dir/claude-token
+installed_glm_launcher=$install_dir/launch-glm
+installed_glm_token=$install_dir/glm-token
 isolation_marker=$install_dir/isolation-credential
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
@@ -140,9 +156,8 @@ read_source() {
     as_invoking_user /bin/cat "$1"
 }
 
-claude_source() {
-    printf '%s' "$claude_token_reader" |
-        as_invoking_user /usr/bin/perl - "$1" "$claude_token_source" "${2-}"
+read_credential_source() {
+    printf '%s' "$credential_reader" | as_invoking_user /usr/bin/perl - "$@"
 }
 
 setup_claude_token() {
@@ -166,7 +181,7 @@ setup_claude_token() {
             DISABLE_AUTOUPDATER=1 "$1" setup-token
     ' voff-claude-setup "$claude_cli" "$cli_path" <&9 >&9 2>&9 9>&- ||
         fail 'Claude setup-token did not complete'
-    /usr/bin/perl -e "$claude_token_reader" paste <&9 2>&9 9>&-
+    /usr/bin/perl -e "$credential_reader" claude paste <&9 2>&9 9>&-
 }
 
 isolation_marker_status() {
@@ -181,15 +196,14 @@ isolation_marker_status() {
     fi
 }
 
-claude_token_status() {
-    claude_token_metadata=
-    if exists "$installed_claude_token"; then
-        root_path "$installed_claude_token" file
-        [ -n "$uid" ] && [ -n "$group_record" ] && [ -s "$installed_claude_token" ] &&
-            [ "$(stat -f '%u %g %Lp' "$installed_claude_token")" = "0 $uid 640" ] ||
-            fail "unexpected Claude token ownership or permissions at $installed_claude_token"
-        claude_token_metadata=$(stat -f '%d %i %m %c' "$installed_claude_token") ||
-            fail 'cannot inspect the installed Claude token metadata'
+credential_status() {
+    local path=$1 name=$2
+    if exists "$path"; then
+        root_path "$path" file
+        [ -n "$uid" ] && [ -n "$group_record" ] && [ -s "$path" ] &&
+            [ "$(stat -f '%u %g %Lp' "$path")" = "0 $uid 640" ] ||
+            fail "unexpected $name ownership or permissions at $path"
+        stat -f '%d %i %m %c' "$path" || fail "cannot inspect the installed $name metadata"
     fi
 }
 
@@ -208,16 +222,23 @@ check_inputs() {
     [ -x "$nono" ] || fail "nono is not executable at $nono"
     [ -n "$recipe" ] || fail 'missing embedded lifecycle recipe'
     [ -n "$profile" ] || fail 'missing embedded lifecycle policy'
-    [ -n "$claude_launcher" ] && [ -n "$claude_token_reader" ] ||
+    [ -n "$claude_launcher" ] && [ -n "$credential_reader" ] ||
         fail 'missing embedded Claude broker inputs'
+    [ -n "$glm_launcher" ] || fail 'missing embedded GLM launcher'
     if [ -n "$claude_token_source" ]; then
-        claude_source_metadata=$(claude_source inspect) || fail 'cannot inspect Claude token source'
+        claude_source_metadata=$(read_credential_source claude inspect "$claude_token_source") ||
+            fail 'cannot inspect Claude token source'
+    fi
+    if [ -n "$glm_key_source" ]; then
+        glm_source_metadata=$(read_credential_source glm inspect "$glm_key_source") ||
+            fail 'cannot inspect Z.ai key source'
     fi
 
     nono_hash=$(read_source "$nono" | digest) || fail "cannot read $nono"
     profile_hash=$(printf '%s' "$profile" | digest) || fail 'cannot hash bundled lifecycle policy'
     recipe_hash=$(printf '%s' "$recipe" | digest) || fail 'cannot hash bundled lifecycle recipe'
     claude_launcher_hash=$(render_claude_launcher | digest) || fail 'cannot hash bundled Claude launcher'
+    glm_launcher_hash=$(render_glm_launcher | digest) || fail 'cannot hash bundled GLM launcher'
     standard_launcher_hash=$(render_standard_launcher | digest) ||
         fail 'cannot hash bundled standard launcher'
     standard_launcher_0_1_23_hash=$(render_previous_standard_launcher /usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin | digest) ||
@@ -354,6 +375,7 @@ verify_managed_directory_permissions() {
     require_directory_permissions "$home" 0 755
     require_directory_permissions "$state" "$uid" 700
     require_directory_permissions "$claude_supervisor" "$uid" 700
+    require_directory_permissions "$glm_supervisor" "$uid" 700
     require_directory_permissions "$enrollment_dir" "$uid" 700
 }
 
@@ -445,6 +467,12 @@ render_claude_launcher() {
     printf '#!/bin/bash -p\ninstall_dir=%q\nhome=%q\nstate=%q\nsupervisor=%q\n' \
         "$install_dir" "$home" "$state" "$claude_supervisor"
     printf '%s' "$claude_launcher"
+}
+
+render_glm_launcher() {
+    printf '#!/bin/bash -p\ninstall_dir=%q\nhome=%q\nstate=%q\nsupervisor=%q\n' \
+        "$install_dir" "$home" "$state" "$glm_supervisor"
+    printf '%s' "$glm_launcher"
 }
 
 render_enrollment_plist() {
@@ -851,6 +879,7 @@ controller_status() {
                 "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-profile >/dev/null 2>&1 &&
+                "$installed_binary" __check-glm-broker >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-activity >/dev/null 2>&1 &&
                 "$installed_binary" __check-isolation-markers >/dev/null 2>&1 &&
                 "$installed_binary" __check-standard-native-toolchain >/dev/null 2>&1; then
@@ -972,6 +1001,8 @@ preflight() {
     state_status
     managed_directory_status "$claude_supervisor" "$uid" 700
     claude_supervisor_metadata=$observed_metadata claude_supervisor_repair=$directory_repair
+    managed_directory_status "$glm_supervisor" "$uid" 700
+    glm_supervisor_metadata=$observed_metadata glm_supervisor_repair=$directory_repair
     enrollment_status
     if legacy_installation; then fail_legacy_installation; fi
     access_status
@@ -983,9 +1014,11 @@ preflight() {
     file_status "$install_dir/launch-lifecycle" 755 "$(render_launcher | digest)"
     standard_launcher_status
     claude_launcher_status
+    file_status "$installed_glm_launcher" 755 "$glm_launcher_hash"
     historical_claude_profile_status
     isolation_marker_status
-    claude_token_status
+    claude_token_metadata=$(credential_status "$installed_claude_token" 'Claude token') || exit 1
+    glm_token_metadata=$(credential_status "$installed_glm_token" 'Z.ai API key') || exit 1
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
 }
@@ -1049,6 +1082,7 @@ print_plan_summary() {
         if [ -z "$home_metadata" ]; then create+=(home); fi
         if [ -z "$state_metadata" ]; then create+=('job state'); fi
         if [ -z "$claude_supervisor_metadata" ]; then create+=('Claude broker state'); fi
+        if [ -z "$glm_supervisor_metadata" ]; then create+=('GLM broker state'); fi
         if [ -z "$enrollment_metadata" ]; then create+=(enrollment); fi
         print_plan_action "${create[@]}"
     fi
@@ -1060,6 +1094,9 @@ print_plan_summary() {
     fi
     if [ "$claude_supervisor_repair" = yes ] || directory_ownership_pending "$claude_supervisor_metadata"; then
         repair+=('Claude broker state')
+    fi
+    if [ "$glm_supervisor_repair" = yes ] || directory_ownership_pending "$glm_supervisor_metadata"; then
+        repair+=('GLM broker state')
     fi
     if [ "$enrollment_repair" = yes ] || directory_ownership_pending "$enrollment_metadata"; then
         repair+=(enrollment)
@@ -1083,6 +1120,7 @@ print_plan_summary() {
             install) install+=('Claude launcher') ;;
             upgrade) replace+=('Claude launcher') ;;
         esac
+        if ! exists "$installed_glm_launcher"; then install+=('GLM launcher'); fi
         print_plan_action "${install[@]}"
         print_plan_action "${replace[@]}"
         if [ "$binary_action" != upgrade ]; then
@@ -1109,6 +1147,17 @@ print_plan_summary() {
         keep+=('Claude token')
     elif [ "$claude_setup" = yes ]; then
         printf '  Set up Claude token\n'
+    fi
+    if [ -n "$glm_key_source" ]; then
+        if [ -n "$planned_glm_token_metadata" ]; then
+            printf '  Rotate Z.ai API key if it differs\n'
+        else
+            printf '  Import Z.ai API key\n'
+        fi
+    elif [ -n "$planned_glm_token_metadata" ]; then
+        keep+=('Z.ai API key')
+    elif [ "$glm_setup" = yes ]; then
+        printf '  Set up Z.ai API key\n'
     fi
     case "$planned_membership" in
         member) keep+=('Remote Login access') ;;
@@ -1144,6 +1193,7 @@ planned_install_metadata=$install_metadata
 planned_home_metadata=$home_metadata
 planned_state_metadata=$state_metadata
 planned_claude_supervisor_metadata=$claude_supervisor_metadata
+planned_glm_supervisor_metadata=$glm_supervisor_metadata
 planned_enrollment_metadata=$enrollment_metadata
 planned_identity="$uid $user_guid $group_guid"
 planned_recipe_action=$recipe_action
@@ -1154,9 +1204,16 @@ planned_claude_launcher_action=$claude_launcher_action
 planned_claude_launcher_hash=$installed_claude_launcher_hash
 planned_historical_claude_profile_hash=$historical_claude_profile_hash
 planned_claude_token_metadata=$claude_token_metadata
+planned_glm_token_metadata=$glm_token_metadata
+planned_glm_launcher=missing
+if exists "$installed_glm_launcher"; then planned_glm_launcher=present; fi
 claude_setup=no
 if [ "$claude" = yes ] && [ -z "$planned_claude_token_metadata" ]; then
     claude_setup=yes
+fi
+glm_setup=no
+if [ "$glm" = yes ] && [ -z "$planned_glm_token_metadata" ]; then
+    glm_setup=yes
 fi
 planned_group=$(remote_login_group) || exit 1
 planned_membership=unrestricted
@@ -1178,11 +1235,19 @@ Account and paths
   Worker controller at $installed_binary
   Claude broker launcher at $installed_claude_launcher
   Account-private Claude broker state at $claude_supervisor
+  GLM broker launcher at $installed_glm_launcher
+  Account-private GLM broker state at $glm_supervisor
 PLAN
 if [ -n "$planned_claude_token_metadata$claude_token_source" ] || [ "$claude_setup" = yes ]; then
     printf '  Dedicated Claude token at %s\n' "$installed_claude_token"
 else
     printf '  Claude broker credentials are unconfigured\n'
+fi
+if [ -n "$planned_glm_token_metadata$glm_key_source" ] || [ "$glm_setup" = yes ]; then
+    printf '  Dedicated Z.ai API key at %s (root:%s, mode 0640)\n' "$installed_glm_token" "$account"
+    printf '  GLM requires Pi and Node.js on the system or Homebrew PATH\n'
+else
+    printf '  GLM broker credentials are unconfigured\n'
 fi
 if [ "$install_repair" = yes ]; then
     print_directory_repair installation "$install_dir" "$install_metadata" root:wheel 0 755
@@ -1195,6 +1260,9 @@ if [ "$state_repair" = yes ] || directory_ownership_pending "$state_metadata"; t
 fi
 if [ "$claude_supervisor_repair" = yes ] || directory_ownership_pending "$claude_supervisor_metadata"; then
     print_directory_repair 'Claude broker state' "$claude_supervisor" "$claude_supervisor_metadata" "$account:$account" "$uid" 700
+fi
+if [ "$glm_supervisor_repair" = yes ] || directory_ownership_pending "$glm_supervisor_metadata"; then
+    print_directory_repair 'GLM broker state' "$glm_supervisor" "$glm_supervisor_metadata" "$account:$account" "$uid" 700
 fi
 if [ "$enrollment_repair" = yes ] || directory_ownership_pending "$enrollment_metadata"; then
     print_directory_repair enrollment "$enrollment_dir" "$enrollment_metadata" "$account:$account" "$uid" 700
@@ -1261,15 +1329,18 @@ if [ "$preview" = yes ]; then
 fi
 
 if [ "$claude_setup" = yes ]; then
-    if ! [[ -t 0 ]] || ! { exec 9<>/dev/tty; } 2>/dev/null; then
+    [[ -t 0 ]] && { exec 9<>/dev/tty; } 2>/dev/null ||
         fail 'first-time --claude setup requires an interactive terminal. For file import use --claude-token-file FILE'
-    fi
     [[ "${SUDO_UID-}" =~ ^[1-9][0-9]*$ ]] ||
         fail 'run sudo voff worker provision --claude from the account that will sign in to Claude'
+elif [ "$glm_setup" = yes ]; then
+    [[ -t 0 ]] && { exec 9<>/dev/tty; } 2>/dev/null ||
+        fail 'first-time --glm setup requires an interactive terminal. For file import use --glm-key-file FILE'
 fi
 printf 'Apply this plan? [y/N] '
 if ! IFS= read -r answer; then
     [ "$claude_setup" = no ] || fail 'Claude setup cancelled while reading provisioning confirmation'
+    [ "$glm_setup" = no ] || fail 'GLM setup cancelled while reading provisioning confirmation'
     answer=
 fi
 if [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
@@ -1278,6 +1349,11 @@ if [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
 fi
 if [ "$claude_setup" = yes ]; then
     claude_setup_token=$(setup_claude_token) || exit 1
+fi
+if [ "$glm_setup" = yes ]; then
+    glm_setup_key=$(/usr/bin/perl -e "$credential_reader" glm paste <&9 2>&9 9>&-) || exit 1
+fi
+if [ "$claude_setup" = yes ] || [ "$glm_setup" = yes ]; then
     exec 9>&-
 fi
 changed=0
@@ -1304,14 +1380,26 @@ check_claude_launcher_plan
     fail 'the historical Claude policy changed after preview. Review a new plan'
 [ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
     fail 'the installed Claude token changed after preview. Review a new plan'
+[ "$glm_token_metadata" = "$planned_glm_token_metadata" ] ||
+    fail 'the installed Z.ai API key changed after preview. Review a new plan'
+if { [ "$planned_glm_launcher" = present ] && ! exists "$installed_glm_launcher"; } ||
+    { [ "$planned_glm_launcher" = missing ] && exists "$installed_glm_launcher"; }; then
+    fail 'the installed GLM launcher changed after preview. Review a new plan'
+fi
 [ "$install_metadata" = "$planned_install_metadata" ] &&
     [ "$home_metadata" = "$planned_home_metadata" ] &&
     [ "$state_metadata" = "$planned_state_metadata" ] &&
     [ "$claude_supervisor_metadata" = "$planned_claude_supervisor_metadata" ] &&
+    [ "$glm_supervisor_metadata" = "$planned_glm_supervisor_metadata" ] &&
     [ "$enrollment_metadata" = "$planned_enrollment_metadata" ] &&
     [ "$uid $user_guid $group_guid" = "$planned_identity" ] ||
     fail 'managed worker directory metadata changed after preview. Review a new plan'
 check_remote_login_plan
+
+if [ -n "$glm_key_source" ]; then
+    glm_setup_key=$(read_credential_source glm read "$glm_key_source" "$glm_source_metadata") ||
+        fail 'cannot read the Z.ai API key'
+fi
 
 if [ -z "$install_metadata" ]; then
     mkdir -m 755 "$install_dir" || fail "cannot create $install_dir"
@@ -1340,11 +1428,12 @@ cleanup() {
     rm -f "$lock"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 stage=$(mktemp -d "$install_dir/.provision.XXXXXXXX")
 if [ -n "$claude_token_source" ]; then
-    claude_source read "$claude_source_metadata" >"$stage/claude-token" ||
+    read_credential_source claude read "$claude_token_source" "$claude_source_metadata" >"$stage/claude-token" ||
         fail 'cannot stage the Claude token'
 elif [ "$claude_setup" = yes ]; then
     printf '%s\n' "$claude_setup_token" >"$stage/claude-token" ||
@@ -1392,6 +1481,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support the Claude broker'
     "$stage/voff" __check-claude-profile >/dev/null 2>&1 ||
         fail 'the supplied controller does not support submitted Claude profiles'
+    "$stage/voff" __check-glm-broker >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support the GLM broker'
     "$stage/voff" __check-job-activity >/dev/null 2>&1 ||
         fail 'the supplied controller does not support live job observations'
     "$stage/voff" __check-isolation-markers >/dev/null 2>&1 ||
@@ -1406,6 +1497,7 @@ render_config "$worker" >"$stage/worker.json"
 render_launcher >"$stage/launch-lifecycle"
 render_standard_launcher >"$stage/launch-standard"
 render_claude_launcher >"$stage/launch-claude"
+render_glm_launcher >"$stage/launch-glm"
 render_entry >"$stage/ssh-entry"
 render_ssh_rule >"$stage/sshd.conf"
 : >"$stage/authorized_keys"
@@ -1421,6 +1513,10 @@ if [ "$state_repair" = yes ]; then
 fi
 if [ "$claude_supervisor_repair" = yes ]; then
     repair_directory "$claude_supervisor" "$planned_claude_supervisor_metadata" "$uid" 700
+    changed=1
+fi
+if [ "$glm_supervisor_repair" = yes ]; then
+    repair_directory "$glm_supervisor" "$planned_glm_supervisor_metadata" "$uid" 700
     changed=1
 fi
 if [ "$enrollment_repair" = yes ]; then
@@ -1532,6 +1628,16 @@ if [ "$(stat -f %u "$claude_supervisor")" = 0 ]; then
     changed=1
 fi
 
+if ! exists "$glm_supervisor"; then
+    mkdir -m 700 "$glm_supervisor"
+    changed=1
+fi
+managed_directory_status "$glm_supervisor" "$uid" 700
+if [ "$(stat -f %u "$glm_supervisor")" = 0 ]; then
+    chown "$uid:$uid" "$glm_supervisor"
+    changed=1
+fi
+
 if ! exists "$enrollment_dir"; then
     mkdir -m 700 "$enrollment_dir"
     changed=1
@@ -1599,12 +1705,14 @@ if [ "$claude_launcher_action" = upgrade ]; then
 else
     publish "$installed_claude_launcher" 755 "$stage/launch-claude"
 fi
+publish "$installed_glm_launcher" 755 "$stage/launch-glm"
 publish "$entry" 755 "$stage/ssh-entry"
 
 preflight
 [ "$recipe_action" = retain ] || fail 'cannot verify the installed lifecycle recipe'
 [ "$standard_launcher_action" = retain ] || fail 'cannot verify the installed standard launcher'
 [ "$claude_launcher_action" = retain ] || fail 'cannot verify the installed Claude launcher'
+[ -f "$installed_glm_launcher" ] || fail 'cannot verify the installed GLM launcher'
 [ "$historical_claude_profile_hash" = "$planned_historical_claude_profile_hash" ] ||
     fail 'the historical Claude policy changed after preview. Review a new plan'
 verify_managed_directory_permissions
@@ -1648,14 +1756,32 @@ fi
 verify_managed_directory_permissions
 
 if [ -n "$claude_token_source" ] || [ "$claude_setup" = yes ]; then
-    claude_token_status
+    claude_token_metadata=$(credential_status "$installed_claude_token" 'Claude token') || exit 1
     [ "$claude_token_metadata" = "$planned_claude_token_metadata" ] ||
         fail 'the installed Claude token changed after preview. Review a new plan'
     chown "0:$uid" "$stage/claude-token"
     chmod 640 "$stage/claude-token"
     mv -f "$stage/claude-token" "$installed_claude_token" || fail 'cannot publish the Claude token'
-    claude_token_status
+    credential_status "$installed_claude_token" 'Claude token' >/dev/null
     changed=1
+fi
+
+if [ -n "$planned_glm_token_metadata${glm_setup_key-}" ]; then
+    /usr/bin/sudo -n -u "#$uid" -- "$installed_glm_launcher" --check >/dev/null ||
+        fail 'GLM broker prerequisites are unavailable to voffworker. Install Pi and Node.js on the system or Homebrew PATH and rerun provisioning'
+    glm_token_metadata=$(credential_status "$installed_glm_token" 'Z.ai API key') || exit 1
+    [ "$glm_token_metadata" = "$planned_glm_token_metadata" ] ||
+        fail 'the installed Z.ai API key changed after preview. Review a new plan'
+    if [ -n "${glm_setup_key-}" ] &&
+        { [ -z "$glm_token_metadata" ] || ! printf '%s\n' "$glm_setup_key" | cmp -s - "$installed_glm_token"; }; then
+        printf '%s\n' "$glm_setup_key" >"$stage/glm-token" || fail 'cannot stage the Z.ai API key'
+        chown "0:$uid" "$stage/glm-token"
+        chmod 640 "$stage/glm-token"
+        mv -f "$stage/glm-token" "$installed_glm_token" || fail 'cannot publish the Z.ai API key'
+        credential_status "$installed_glm_token" 'Z.ai API key' >/dev/null
+        changed=1
+    fi
+    unset glm_setup_key
 fi
 
 if [ "$changed" -eq 0 ]; then

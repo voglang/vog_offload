@@ -42,15 +42,16 @@ fn voff_help_lists_operator_commands_and_the_worker_endpoint() {
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(
-        help.contains("voff smoke [lifecycle|isolation|watch|cancel|claude]"),
+        help.contains("voff smoke [lifecycle|isolation|watch|cancel|claude|glm]"),
         "{help}"
     );
     assert!(help.contains("voff watch [--after CURSOR]"), "{help}");
-    assert!(help.contains("--provider claude"), "{help}");
+    assert!(help.contains("--provider claude|glm"), "{help}");
     assert!(
         help.contains("[--claude | --claude-token-file FILE]"),
         "{help}"
     );
+    assert!(help.contains("[--glm | --glm-key-file FILE]"), "{help}");
     assert!(
         help.contains("On the submitter\n  voff submitter provision"),
         "{help}"
@@ -349,6 +350,8 @@ fn voff_offers_worker_provisioning_help_without_shell_startup_files() {
         "{help}"
     );
     assert!(help.contains("--claude-token-file FILE"), "{help}");
+    assert!(help.contains("sudo voff worker provision --glm"), "{help}");
+    assert!(help.contains("--glm-key-file FILE"), "{help}");
     assert!(!help.contains("--submitter"), "{help}");
     assert!(!help.contains("--worker"), "{help}");
     assert!(!help.contains("--public-key"), "{help}");

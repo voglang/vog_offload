@@ -845,12 +845,13 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
         &["smoke", "watch", "--help"],
         &["smoke", "cancel", "--help"],
         &["smoke", "claude", "--help"],
+        &["smoke", "glm", "--help"],
     ] {
         let result = Command::new(binary()).args(args).output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let help = String::from_utf8_lossy(&result.stdout);
         for phrase in [
-            "Usage: voff smoke [lifecycle|isolation|watch|cancel|claude]",
+            "Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm]",
             "full suite",
             "Cancel checks cancellation of a running job",
             "--host NAME",
@@ -869,11 +870,11 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
     let error = String::from_utf8_lossy(&result.stderr);
     assert!(error.contains("unknown smoke group providers"), "{error}");
     assert!(
-        error.contains("Usage: voff smoke [lifecycle|isolation|watch|cancel|claude]"),
+        error.contains("Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm]"),
         "{error}"
     );
 
-    for group in ["isolation", "watch", "cancel", "claude"] {
+    for group in ["isolation", "watch", "cancel", "claude", "glm"] {
         let result = Command::new(binary())
             .args(["smoke", group, "--resume", "/unused-receipt"])
             .output()
@@ -961,6 +962,8 @@ fn smoke_selects_paired_workers_and_an_explicit_client_config_like_status() {
     );
     assert!(full_stderr.contains("Watch smoke failed"), "{full_stderr}");
     assert!(full_stderr.contains("Cancel smoke failed"), "{full_stderr}");
+    assert!(full_stderr.contains("Claude smoke failed"), "{full_stderr}");
+    assert!(full_stderr.contains("GLM smoke failed"), "{full_stderr}");
     let receipt = failed_attempt(command().arg("lifecycle"), "sole");
     assert_eq!(
         failed_attempt(

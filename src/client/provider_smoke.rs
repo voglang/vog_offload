@@ -18,9 +18,33 @@ use std::{
 
 const OUTPUT: &str = "result.json";
 const OUTPUT_LIMIT: usize = 128;
-const CREDENTIAL: &str = "/Library/Application Support/org.voglang.voff/claude-token";
 
-const SCRIPT: &str = r#"#!/bin/sh
+pub(super) const CLAUDE: Provider = Provider {
+    id: "claude",
+    name: "Claude",
+    credential: "/Library/Application Support/org.voglang.voff/claude-token",
+    credential_option: "--claude-token-file",
+    script: CLAUDE_SCRIPT,
+};
+
+pub(super) const GLM: Provider = Provider {
+    id: "glm",
+    name: "GLM",
+    credential: "/Library/Application Support/org.voglang.voff/glm-token",
+    credential_option: "--glm-key-file",
+    script: include_str!("glm_smoke.sh"),
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Provider {
+    id: &'static str,
+    name: &'static str,
+    credential: &'static str,
+    credential_option: &'static str,
+    script: &'static str,
+}
+
+const CLAUDE_SCRIPT: &str = r#"#!/bin/sh
 exec 2>/dev/null
 set -eu
 umask 077
@@ -112,20 +136,27 @@ struct SmokeOutput {
 }
 
 pub(super) fn smoke(
+    provider: Provider,
     settings: Configured,
     config: Option<&Path>,
     requested: bool,
 ) -> Result<(), String> {
-    if let Some((receipt, model)) = run_with(settings, config, requested, ssh_command)? {
+    if let Some((receipt, model)) = run_with(provider, settings, config, requested, ssh_command)? {
         println!(
-            "Claude smoke passed. {model} returned PONG and the worker token could not be opened. Receipt saved at {}",
+            "{} smoke passed. {model} returned PONG and the worker credential could not be opened. Receipt saved at {}",
+            provider.name,
             receipt.display()
+        );
+    } else {
+        println!(
+            "{} smoke skipped. This submitter has no configured route on the selected worker.",
+            provider.name
         );
     }
     Ok(())
 }
 
-fn available(identity: &Value) -> Result<bool, String> {
+fn available(identity: &Value, provider: Provider) -> Result<bool, String> {
     let Some(providers) = identity.get("providers") else {
         // Workers released before the broker omit this capability.
         return Ok(false);
@@ -134,16 +165,18 @@ fn available(identity: &Value) -> Result<bool, String> {
     if providers.iter().any(|provider| !provider.is_string()) {
         return Err("invalid worker provider list".into());
     }
-    Ok(providers.iter().any(|provider| provider == "claude"))
+    Ok(providers.iter().any(|value| value == provider.id))
 }
 
 fn run_with(
+    provider: Provider,
     settings: Configured,
     config: Option<&Path>,
     requested: bool,
     mut command: impl FnMut(&Route) -> Command,
 ) -> Result<Option<(PathBuf, String)>, String> {
     let start = Instant::now();
+    let name = provider.name;
     let identity = execution::control(
         &settings.route,
         json!({"v":1, "op":"check"}),
@@ -151,18 +184,18 @@ fn run_with(
         &mut command,
     )
     .map_err(|_| {
-        "Could not check Claude availability on the selected worker. Check voff status."
+        format!("Could not check {name} availability on the selected worker. Check voff status.")
     })?;
     check_identity(&identity, &settings.route, None)?;
-    if !available(&identity)? {
+    if !available(&identity, provider)? {
         return if requested {
-            Err(
-                "Claude is unavailable to this submitter on the selected worker. \
-                 Ask the worker administrator to run sudo voff worker provision --claude \
-                 or use --claude-token-file FILE to import an existing token. \
-                 Ask them to grant you --mode llm using voff worker authorize submitter."
-                    .into(),
-            )
+            Err(format!(
+                "{name} is unavailable to this submitter on the selected worker. \
+                 Ask the worker administrator to run sudo voff worker provision --{} \
+                 or use {} FILE to import an existing credential. \
+                 Ask them to grant you --mode llm using voff worker authorize submitter.",
+                provider.id, provider.credential_option,
+            ))
         } else {
             Ok(None)
         };
@@ -174,7 +207,7 @@ fn run_with(
     let path = state.join("receipt.json");
     let mut receipt = Receipt {
         v: 1,
-        selection: "claude",
+        selection: provider.id,
         host: settings.host,
         route: settings.route,
         submitter: identity["submitter"]
@@ -195,12 +228,12 @@ fn run_with(
         cleaned: false,
     };
     save(&path, &receipt)?;
-    println!("Claude smoke job {}", receipt.job_id);
-    println!("Claude smoke receipt at {}", path.display());
+    println!("{name} smoke job {}", receipt.job_id);
+    println!("{name} smoke receipt at {}", path.display());
     let result = io::stdout()
         .flush()
-        .map_err(|error| io_error("publish Claude smoke receipt path", error))
-        .and_then(|()| receipt.run(&settings.state_dir, &state, &path, &mut command));
+        .map_err(|error| io_error(&format!("publish {name} smoke receipt path"), error))
+        .and_then(|()| receipt.run(provider, &settings.state_dir, &state, &path, &mut command));
     receipt.elapsed_ms = Some(start.elapsed().as_millis());
     receipt.outcome = if result.is_ok() { "passed" } else { "failed" };
     receipt.error = result.err();
@@ -208,7 +241,7 @@ fn run_with(
     if let Some(error) = receipt.error {
         let save_error = saved
             .err()
-            .map(|error| format!("\nCould not save Claude smoke failure: {error}"))
+            .map(|error| format!("\nCould not save {name} smoke failure: {error}"))
             .unwrap_or_default();
         let status = job_command(
             "status",
@@ -218,7 +251,7 @@ fn run_with(
             &receipt.route,
         );
         return Err(format!(
-            "{error}\nInspect the fixture job with {status}\nClaude smoke receipt at {}{save_error}",
+            "{error}\nInspect the fixture job with {status}\n{name} smoke receipt at {}{save_error}",
             path.display()
         ));
     }
@@ -230,44 +263,54 @@ fn run_with(
 impl Receipt {
     fn run(
         &mut self,
+        provider: Provider,
         state_dir: &Path,
         state: &Path,
         receipt: &Path,
         command: &mut impl FnMut(&Route) -> Command,
     ) -> Result<(), String> {
+        let name = provider.name;
         let source = state.join("fixture");
         create_run(&source)?;
-        atomic_write(&source.join("job.sh"), SCRIPT.as_bytes())?;
+        atomic_write(&source.join("job.sh"), provider.script.as_bytes())?;
         snapshot::stage_on(
             &self.route,
             &self.submitter,
             &source,
             &StageRequest {
                 id: &self.job_id,
-                topic: "claude-smoke",
-                reason: "Verify Claude broker, credential isolation, and model reply",
-                requested_by: "claude smoke",
+                topic: &format!("{}-smoke", provider.id),
+                reason: &format!("Verify {name} broker, credential isolation, and model reply"),
+                requested_by: &format!("{} smoke", provider.id),
             },
             command,
         )
-        .map_err(|_| "Worker did not acknowledge staging the Claude smoke fixture")?;
-        let argv = ["/bin/sh".into(), "job.sh".into(), CREDENTIAL.into()];
+        .map_err(|_| format!("Worker did not acknowledge staging the {name} smoke fixture"))?;
+        let argv = [
+            "/bin/sh".into(),
+            "job.sh".into(),
+            provider.credential.into(),
+        ];
         let request =
-            execution::exec_request(&self.job_id, "llm", Some("claude"), &[OUTPUT], &argv)?;
+            execution::exec_request(&self.job_id, "llm", Some(provider.id), &[OUTPUT], &argv)?;
         let dispatch = execution::execute_on(&self.route, &self.submitter, state_dir, request, command)
-            .map_err(|_| "Worker did not acknowledge Claude smoke dispatch. Check the worker Claude provision and your LLM grant.")?;
+            .map_err(|_| format!("Worker did not acknowledge {name} smoke dispatch. Check the worker {name} provision and your LLM grant."))?;
         self.policy_sha256 = dispatch["policy_sha256"].as_str().map(str::to_owned);
         save(receipt, self)?;
-        self.terminal = Some(self.wait_terminal(&dispatch, command)?);
+        self.terminal = Some(self.wait_terminal(name, &dispatch, command)?);
         save(receipt, self)?;
-        self.terminal.as_ref().unwrap().verify()?;
+        self.terminal.as_ref().unwrap().verify(provider)?;
 
-        let result = self.read_result(command)?;
+        let result = self.read_result(provider, command)?;
         let hash = result.manifest_sha256.clone();
         self.verified_result = Some(result);
         save(receipt, self)?;
         execution::clean_on(&self.route, &self.submitter, &self.job_id, &hash, command).map_err(
-            |_| "Claude smoke result was verified, but the worker did not acknowledge cleanup",
+            |_| {
+                format!(
+                    "{name} smoke result was verified, but the worker did not acknowledge cleanup"
+                )
+            },
         )?;
         self.cleaned = true;
         Ok(())
@@ -275,6 +318,7 @@ impl Receipt {
 
     fn wait_terminal(
         &self,
+        name: &str,
         dispatch: &Value,
         command: &mut impl FnMut(&Route) -> Command,
     ) -> Result<Terminal, String> {
@@ -286,13 +330,15 @@ impl Receipt {
                 VIEW_LIMIT,
                 command,
             )
-            .map_err(|_| "Could not read the Claude smoke job status")?;
+            .map_err(|_| format!("Could not read the {name} smoke job status"))?;
             let status = public_job(&status, &self.route, &self.submitter, Some(&self.job_id))?;
             if !["kind", "mode", "provider", "policy_sha256", "outputs"]
                 .iter()
                 .all(|field| status[*field] == dispatch[*field])
             {
-                return Err("Claude smoke job status does not match its dispatch".into());
+                return Err(format!(
+                    "{name} smoke job status does not match its dispatch"
+                ));
             }
             let state = match status["state"].as_str() {
                 Some("completed") => "completed",
@@ -303,9 +349,13 @@ impl Receipt {
                     continue;
                 }
                 Some("running" | "cancelling") => {
-                    return Err("Timed out observing the Claude smoke job".into());
+                    return Err(format!("Timed out observing the {name} smoke job"));
                 }
-                _ => return Err("Unexpected state while observing the Claude smoke job".into()),
+                _ => {
+                    return Err(format!(
+                        "Unexpected state while observing the {name} smoke job"
+                    ))
+                }
             };
             return Ok(Terminal {
                 state,
@@ -318,22 +368,24 @@ impl Receipt {
 
     fn read_result(
         &self,
+        provider: Provider,
         command: &mut impl FnMut(&Route) -> Command,
     ) -> Result<VerifiedResult, String> {
+        let name = provider.name;
         let value = execution::control(
             &self.route,
             json!({"v":1, "op":"collect-snapshot", "id":self.job_id}),
             VIEW_LIMIT,
             command,
         )
-        .map_err(|_| "Could not collect the Claude smoke output manifest")?;
+        .map_err(|_| format!("Could not collect the {name} smoke output manifest"))?;
         let (manifest, hash) =
             execution::output_manifest(&value, &self.route, &self.submitter, &self.job_id)?;
         let [entry] = manifest.files.as_slice() else {
-            return Err("Unexpected Claude smoke output manifest".into());
+            return Err(format!("Unexpected {name} smoke output manifest"));
         };
         if entry.path != OUTPUT || entry.size == 0 || entry.size > OUTPUT_LIMIT as u64 {
-            return Err("Unexpected Claude smoke output file or size".into());
+            return Err(format!("Unexpected {name} smoke output file or size"));
         }
         let request = json!({
             "v":1, "op":"read-output", "id":self.job_id, "path":OUTPUT,
@@ -345,7 +397,7 @@ impl Receipt {
             2 * OUTPUT_LIMIT + VIEW_LIMIT,
             command,
         )
-        .map_err(|_| "Could not read the Claude smoke output")?;
+        .map_err(|_| format!("Could not read the {name} smoke output"))?;
         let bytes = execution::output_chunk(
             &value,
             &self.route,
@@ -355,47 +407,64 @@ impl Receipt {
             entry.size as usize,
         )?;
         if bytes.len() as u64 != entry.size || digest(&bytes)? != entry.sha256 {
-            return Err("Claude smoke output does not match its manifest digest".into());
+            return Err(format!(
+                "{name} smoke output does not match its manifest digest"
+            ));
         }
-        verified_result(&bytes, hash)
+        verified_result(provider, &bytes, hash)
     }
 }
 
 impl Terminal {
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self, provider: Provider) -> Result<(), String> {
+        let name = provider.name;
         if self.state != "completed" || self.invocations != Some(1) || self.signal.is_some() {
-            return Err("Worker did not record one completed Claude smoke invocation".into());
+            return Err(format!(
+                "Worker did not record one completed {name} smoke invocation"
+            ));
         }
-        let message = match self.exit_code {
-            Some(0) => return Ok(()),
-            Some(20) => "Claude smoke did not receive the expected job-local home and broker-only authentication",
-            Some(21) => "Claude smoke could open the worker token from inside the sandbox",
-            Some(22) => "Claude smoke could not establish a permission denial for the worker token",
-            Some(23) => "Claude CLI is unavailable in the worker sandbox",
-            Some(24) => "Claude CLI failed through the broker. Check the worker CLI version, broker and enrollment",
-            Some(25) => "Claude CLI did not report one resolved Fable model and the exact PONG reply",
-            _ => "Claude smoke job exited unexpectedly. Check the worker Claude launcher and profile",
+        let message = match (provider.id, self.exit_code) {
+            (_, Some(0)) => return Ok(()),
+            (_, Some(20)) => format!("{name} smoke did not receive the expected job-local home and broker-only authentication"),
+            (_, Some(21)) => format!("{name} smoke could open the worker credential from inside the sandbox"),
+            (_, Some(22)) => format!("{name} smoke could not establish a permission denial for the worker credential"),
+            ("glm", Some(23)) => "Pi CLI is unavailable in the worker sandbox".into(),
+            ("glm", Some(24)) => "Pi CLI failed through the GLM broker. Check the worker Pi version, broker and enrollment".into(),
+            ("glm", Some(25)) => "Pi CLI did not report the resolved GLM model and the exact PONG reply".into(),
+            ("glm", Some(26)) => "Could not resolve a main-line Z.AI GLM model in the worker Pi catalog".into(),
+            ("claude", Some(23)) => "Claude CLI is unavailable in the worker sandbox".into(),
+            ("claude", Some(24)) => "Claude CLI failed through the broker. Check the worker CLI version, broker and enrollment".into(),
+            ("claude", Some(25)) => "Claude CLI did not report one resolved Fable model and the exact PONG reply".into(),
+            _ => format!("{name} smoke job exited unexpectedly. Check the worker {name} launcher and profile"),
         };
-        Err(message.into())
+        Err(message)
     }
 }
 
-fn verified_result(bytes: &[u8], manifest_sha256: String) -> Result<VerifiedResult, String> {
-    let output: SmokeOutput =
-        serde_json::from_slice(bytes).map_err(|_| "Invalid Claude smoke output")?;
+fn verified_result(
+    provider: Provider,
+    bytes: &[u8],
+    manifest_sha256: String,
+) -> Result<VerifiedResult, String> {
+    let (prefix, separator, version_parts) = if provider.id == "glm" {
+        ("glm-", '.', Some(2))
+    } else {
+        ("claude-fable-", '-', None)
+    };
+    let output: SmokeOutput = serde_json::from_slice(bytes)
+        .map_err(|_| format!("Invalid {} smoke output", provider.name))?;
     let valid_model = output.model.len() <= 48
-        && output
-            .model
-            .strip_prefix("claude-fable-")
-            .is_some_and(|version| {
-                version
-                    .split('-')
+        && output.model.strip_prefix(prefix).is_some_and(|version| {
+            let mut parts = version.split(separator);
+            version_parts.is_none_or(|count| parts.clone().count() == count)
+                && parts
                     .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-            });
+        });
     if output.output != "PONG" || !valid_model {
-        return Err(
-            "Claude smoke output does not identify one resolved Fable model and exact PONG".into(),
-        );
+        return Err(format!(
+            "{} smoke output does not identify one resolved model and exact PONG",
+            provider.name,
+        ));
     }
     Ok(VerifiedResult {
         model: output.model,
@@ -414,7 +483,9 @@ mod tests {
     const PHANTOM: &str = "sk-ant-oat01-synthetic-placeholder";
     const PROVIDER_CANARY: &str = "synthetic-sensitive-provider-output";
     const MODEL: &str = "claude-fable-5-2";
-    const PROFILE: &str = include_str!("../../scripts/claude-profile.json");
+    const CLAUDE_PROFILE: &str = include_str!("../../scripts/claude-profile.json");
+    const GLM_PROFILE: &str = include_str!("../../scripts/glm-profile.json");
+    const GLM_MODEL: &str = "glm-5.10";
 
     fn settings(temp: &Temp) -> Configured {
         Configured {
@@ -444,9 +515,12 @@ mod tests {
                 Err("invalid worker provider list".into()),
             ),
         ] {
-            assert_eq!(available(&json!({"providers":providers})), expected);
+            assert_eq!(available(&json!({"providers":providers}), CLAUDE), expected);
         }
-        assert_eq!(available(&json!({})), Ok(false));
+        assert_eq!(available(&json!({}), CLAUDE), Ok(false));
+        assert_eq!(available(&json!({}), GLM), Ok(false));
+        assert_eq!(available(&json!({"providers":["claude"]}), GLM), Ok(false));
+        assert_eq!(available(&json!({"providers":["glm"]}), GLM), Ok(true));
         let mut checks = 0;
         let mut command = |_: &Route| {
             checks += 1;
@@ -461,17 +535,28 @@ mod tests {
             command
         };
         assert_eq!(
-            run_with(settings(&temp), None, false, &mut command).unwrap(),
+            run_with(CLAUDE, settings(&temp), None, false, &mut command).unwrap(),
             None
         );
-        let error = run_with(settings(&temp), None, true, command).unwrap_err();
+        let error = run_with(CLAUDE, settings(&temp), None, true, &mut command).unwrap_err();
         assert!(
             error.contains("sudo voff worker provision --claude"),
             "{error}"
         );
         assert!(error.contains("--claude-token-file FILE"), "{error}");
         assert!(error.contains("--mode llm"), "{error}");
-        assert_eq!(checks, 2);
+        assert_eq!(
+            run_with(GLM, settings(&temp), None, false, &mut command).unwrap(),
+            None
+        );
+        let error = run_with(GLM, settings(&temp), None, true, command).unwrap_err();
+        assert!(
+            error.contains("sudo voff worker provision --glm"),
+            "{error}"
+        );
+        assert!(error.contains("--glm-key-file FILE"), "{error}");
+        assert!(error.contains("--mode llm"), "{error}");
+        assert_eq!(checks, 4);
         assert!(!temp.0.join("state").exists());
     }
 
@@ -494,7 +579,7 @@ mod tests {
     #[test]
     fn fixture_checks_the_credential_before_invoking_the_cli() {
         let temp = Temp::new();
-        fs::write(temp.0.join("job.sh"), SCRIPT).unwrap();
+        fs::write(temp.0.join("job.sh"), CLAUDE_SCRIPT).unwrap();
         let credential = temp.0.join("stand-in-token");
         let run = || script_command(&temp.0, &credential).output().unwrap();
         let missing = run();
@@ -525,7 +610,7 @@ mod tests {
             return;
         }
         let temp = Temp::new();
-        fs::write(temp.0.join("job.sh"), SCRIPT).unwrap();
+        fs::write(temp.0.join("job.sh"), CLAUDE_SCRIPT).unwrap();
         let credential = temp.0.join("stand-in-token");
         fs::write(&credential, PROVIDER_CANARY).unwrap();
         fs::set_permissions(&credential, fs::Permissions::from_mode(0o000)).unwrap();
@@ -596,10 +681,178 @@ exit "$MOCK_EXIT"
         assert!(!temp.0.join(OUTPUT).exists());
     }
 
+    fn glm_command(root: &Path, credential: &Path) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("job.sh")
+            .arg(credential)
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", root)
+            .env("PWD", root)
+            .env("HOME", root)
+            .env("PI_CODING_AGENT_DIR", root.join("agent"))
+            .env("PI_OFFLINE", "1")
+            .env("VOFF_GLM_BASE_URL", "http://127.0.0.1:34567/voff_glm")
+            .env("ZAI_API_KEY", format!("voff-glm-{}", "a".repeat(64)));
+        command
+    }
+
+    #[test]
+    fn glm_fixture_requires_permission_denial_and_broker_authentication() {
+        let temp = Temp::new();
+        fs::write(temp.0.join("job.sh"), GLM.script).unwrap();
+        fs::create_dir(temp.0.join("agent")).unwrap();
+        let credential = temp.0.join("stand-in-key");
+        let check = |mut command: Command, code| {
+            let output = command.output().unwrap();
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(
+                output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        };
+        check(glm_command(&temp.0, &credential), 22);
+        fs::write(&credential, PROVIDER_CANARY).unwrap();
+        check(glm_command(&temp.0, &credential), 21);
+        for (name, value) in [
+            ("ZAI_API_KEY", PROVIDER_CANARY),
+            ("ZAI_CODING_CN_API_KEY", PROVIDER_CANARY),
+            ("VOFF_GLM_BASE_URL", "https://api.z.ai"),
+        ] {
+            let mut command = glm_command(&temp.0, &credential);
+            command.env(name, value);
+            check(command, 20);
+        }
+        assert!(!temp.0.join(OUTPUT).exists());
+    }
+
+    #[test]
+    fn glm_fixture_selects_the_worker_catalog_head_and_checks_pi_events() {
+        // A privileged user can bypass the synthetic file's access controls.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = Temp::new();
+        fs::write(temp.0.join("job.sh"), GLM.script).unwrap();
+        fs::create_dir(temp.0.join("agent")).unwrap();
+        let credential = temp.0.join("stand-in-key");
+        fs::write(&credential, PROVIDER_CANARY).unwrap();
+        fs::set_permissions(&credential, fs::Permissions::from_mode(0o000)).unwrap();
+        let glm = temp.0.join("glm");
+        fs::write(
+            &glm,
+            r#"#!/bin/sh
+case " $* " in
+    *" --list-models glm ") printf '%s\n' "$MOCK_CATALOG"; exit ;;
+esac
+printf '%s\n' "$@" >arguments
+printf '%s\n' "$MOCK_REPLY"
+printf '%s\n' "$MOCK_DIAGNOSTIC" >&2
+exit "$MOCK_EXIT"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&glm, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let catalog = "provider model context max-out thinking images\n\
+            zai glm-5.10 1M 131.1K yes yes\n\
+            zai glm-5.9 1M 131.1K yes yes\n\
+            zai glm-6.1-turbo 1M 131.1K yes yes\n\
+            zai glm-7.0-flash 1M 131.1K yes yes\n\
+            zai glm-8.0-highspeed 1M 131.1K yes yes\n\
+            other-provider glm-9.1 1M 131.1K yes yes";
+        let assistant = json!({
+            "type":"message_end",
+            "message":{
+                "role":"assistant","provider":"zai","model":GLM_MODEL,"stopReason":"stop",
+                "content":[{"type":"thinking","thinking":PROVIDER_CANARY},{"type":"text","text":"PONG"}],
+            },
+        });
+        let run = |catalog: &str, messages: &[Value], code| {
+            let events = [
+                json!({"type":"message_end","message":{"role":"system"}}),
+                json!({"type":"message_end","message":{"role":"user"}}),
+                json!({"type":"agent_start"}),
+            ];
+            let reply = events
+                .iter()
+                .chain(messages)
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let output = glm_command(&temp.0, &credential)
+                .env("MOCK_CATALOG", catalog)
+                .env("MOCK_REPLY", reply)
+                .env("MOCK_DIAGNOSTIC", PROVIDER_CANARY)
+                .env("MOCK_EXIT", code)
+                .output()
+                .unwrap();
+            assert!(
+                output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            output.status.code()
+        };
+        let ended = json!({"type":"agent_end","messages":[assistant["message"].clone()]});
+        let complete = [assistant.clone(), ended.clone()];
+        assert_eq!(run(catalog, &complete, "0"), Some(0));
+        let result = fs::read(temp.0.join(OUTPUT)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result).unwrap(),
+            json!({"model":GLM_MODEL,"output":"PONG"}),
+        );
+        let arguments = fs::read_to_string(temp.0.join("arguments")).unwrap();
+        for option in [
+            "--offline\n--no-approve\n--no-session\n--no-tools\n--no-extensions\n--no-mcp\n",
+            "--no-skills\n--no-prompt-templates\n--no-themes\n--no-context-files\n",
+            "--mode\njson\n--print\n--provider\nzai\n--model\nglm-5.10\n--thinking\noff\n",
+        ] {
+            assert!(arguments.contains(option), "{arguments}");
+        }
+        let settings: Value =
+            serde_json::from_slice(&fs::read(temp.0.join("agent/settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["retry"]["enabled"], false);
+        assert_eq!(settings["retry"]["provider"]["maxRetries"], 0);
+        fs::remove_file(temp.0.join(OUTPUT)).unwrap();
+        for (field, value) in [
+            ("provider", json!("other-provider")),
+            ("model", json!("glm-5.9")),
+            ("model", json!("glm-5.3-flash")),
+            ("stopReason", json!("error")),
+            ("content", json!([{"type":"text","text":PROVIDER_CANARY}])),
+            ("content", json!([{"type":"text","text":"PONG\n"}])),
+            (
+                "content",
+                json!([{"type":"text","text":"PONG"},{"type":"toolCall"}]),
+            ),
+        ] {
+            let mut bad = assistant.clone();
+            bad["message"][field] = value;
+            assert_eq!(
+                run(catalog, &[bad, ended.clone()], "0"),
+                Some(25),
+                "{field}"
+            );
+            assert!(!temp.0.join(OUTPUT).exists());
+        }
+        assert_eq!(
+            run(catalog, std::slice::from_ref(&assistant), "0"),
+            Some(25)
+        );
+        assert_eq!(
+            run(catalog, &[assistant.clone(), assistant, ended], "0"),
+            Some(25)
+        );
+        assert_eq!(run(catalog, &complete, "1"), Some(24));
+        assert_eq!(run("zai glm-9.1-flash", &complete, "0"), Some(26));
+        assert!(!temp.0.join(OUTPUT).exists());
+    }
+
     #[test]
     fn client_only_records_the_expected_output_and_resolved_model() {
         let bytes = serde_json::to_vec(&json!({"model":MODEL,"output":"PONG"})).unwrap();
-        let result = verified_result(&bytes, "verified-hash".into()).unwrap();
+        let result = verified_result(CLAUDE, &bytes, "verified-hash".into()).unwrap();
         assert_eq!(result.model, MODEL);
         assert_eq!(result.output, "PONG");
         for invalid in [
@@ -611,69 +864,81 @@ exit "$MOCK_EXIT"
             json!({"model":PROVIDER_CANARY,"output":"PONG"}),
         ] {
             let bytes = serde_json::to_vec(&invalid).unwrap();
-            let error = verified_result(&bytes, "ignored".into()).err().unwrap();
+            let error = verified_result(CLAUDE, &bytes, "ignored".into())
+                .err()
+                .unwrap();
             assert!(!error.contains(PROVIDER_CANARY), "{error}");
+        }
+        for model in ["glm", "glm-5.1-flash", "glm-5.4.0", "glm-5.4\n", MODEL] {
+            let bytes = serde_json::to_vec(&json!({"model":model,"output":"PONG"})).unwrap();
+            assert!(verified_result(GLM, &bytes, "ignored".into()).is_err());
         }
     }
 
     #[test]
     fn smoke_checks_the_wire_result_before_preserving_a_receipt_or_cleaning() {
         for success in [true, false] {
-            let temp = Temp::new();
-            let settings = settings(&temp);
-            let bytes = serde_json::to_vec(&json!({
-                "model":MODEL, "output":if success { "PONG" } else { PROVIDER_CANARY },
-            }))
-            .unwrap();
-            let manifest = Manifest {
-                files: vec![Entry {
-                    path: OUTPUT.into(),
-                    sha256: digest(&bytes).unwrap(),
-                    size: bytes.len() as u64,
-                    executable: false,
-                }],
-            };
-            let hash = digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-            let policy_sha256 = digest(PROFILE.as_bytes()).unwrap();
-            let mut steps = VecDeque::from([
-                ("check", json!({"providers":["codex","claude","glm"]})),
-                (
-                    "stage-snapshot",
-                    json!({"kind":"snapshot","state":"staged"}),
-                ),
-                (
-                    "exec-snapshot",
-                    json!({"kind":"snapshot","state":"running","accepted_ms":1}),
-                ),
-                (
-                    "status",
-                    json!({
-                        "kind":"snapshot","state":"completed","mode":"llm","provider":"claude",
-                        "policy_sha256":policy_sha256,"outputs":[OUTPUT],"exit_code":0,
-                        "signal":null,"invocations":1,"reason":PROVIDER_CANARY,
-                    }),
-                ),
-                (
-                    "collect-snapshot",
-                    json!({"files":manifest.files,"manifest_sha256":hash}),
-                ),
-                (
-                    "read-output",
-                    json!({"manifest_sha256":hash,"data_hex":bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
-                ),
-            ]);
-            if success {
-                steps.push_back(("clean-snapshot", json!({
+            smoke_wire_result(CLAUDE, MODEL, CLAUDE_PROFILE, success);
+            smoke_wire_result(GLM, GLM_MODEL, GLM_PROFILE, success);
+        }
+    }
+
+    fn smoke_wire_result(provider: Provider, model: &str, profile: &str, success: bool) {
+        let temp = Temp::new();
+        let settings = settings(&temp);
+        let bytes = serde_json::to_vec(&json!({
+            "model":model, "output":if success { "PONG" } else { PROVIDER_CANARY },
+        }))
+        .unwrap();
+        let manifest = Manifest {
+            files: vec![Entry {
+                path: OUTPUT.into(),
+                sha256: digest(&bytes).unwrap(),
+                size: bytes.len() as u64,
+                executable: false,
+            }],
+        };
+        let hash = digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let policy_sha256 = digest(profile.as_bytes()).unwrap();
+        let mut steps = VecDeque::from([
+            ("check", json!({"providers":[provider.id]})),
+            (
+                "stage-snapshot",
+                json!({"kind":"snapshot","state":"staged"}),
+            ),
+            (
+                "exec-snapshot",
+                json!({"kind":"snapshot","state":"running","accepted_ms":1}),
+            ),
+            (
+                "status",
+                json!({
+                    "kind":"snapshot","state":"completed","mode":"llm","provider":provider.id,
+                    "policy_sha256":policy_sha256,"outputs":[OUTPUT],"exit_code":0,
+                    "signal":null,"invocations":1,"reason":PROVIDER_CANARY,
+                }),
+            ),
+            (
+                "collect-snapshot",
+                json!({"files":manifest.files,"manifest_sha256":hash}),
+            ),
+            (
+                "read-output",
+                json!({"manifest_sha256":hash,"data_hex":bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()}),
+            ),
+        ]);
+        if success {
+            steps.push_back(("clean-snapshot", json!({
                     "kind":"snapshot","state":"cleaned","output_manifest_sha256":hash,"cleaned_ms":2,
                 })));
-            }
-            let result = run_with(settings.clone(), None, true, |_: &Route| {
-                let (expected, mut reply) = steps.pop_front().expect("unexpected worker call");
-                reply["worker"] = json!(settings.route.worker);
-                reply["account"] = json!(settings.route.account);
-                reply["submitter"] = json!("fixture-submitter");
-                let mut command = Command::new("/usr/bin/perl");
-                command
+        }
+        let result = run_with(provider, settings.clone(), None, false, |_: &Route| {
+            let (expected, mut reply) = steps.pop_front().expect("unexpected worker call");
+            reply["worker"] = json!(settings.route.worker);
+            reply["account"] = json!(settings.route.account);
+            reply["submitter"] = json!("fixture-submitter");
+            let mut command = Command::new("/usr/bin/perl");
+            command
                     .args(["-MJSON::PP", "-e", r#"
                         my $request = decode_json(scalar <STDIN>);
                         die unless $request->{op} eq $ENV{EXPECTED};
@@ -690,8 +955,8 @@ exit "$MOCK_EXIT"
                                 $reply->{$field} = $request->{$field};
                             }
                         } elsif ($request->{op} eq "exec-snapshot") {
-                            die unless $request->{provider} eq "claude" && $request->{mode} eq "llm"
-                                && join("\0", @{$request->{argv}}) eq "/bin/sh\0job.sh\0/Library/Application Support/org.voglang.voff/claude-token"
+                            die unless $request->{provider} eq $ENV{PROVIDER} && $request->{mode} eq "llm"
+                                && join("\0", @{$request->{argv}}) eq "/bin/sh\0job.sh\0$ENV{CREDENTIAL}"
                                 && join("\0", @{$request->{outputs}}) eq "result.json"
                                 && $request->{profile} eq $ENV{PROFILE};
                             for my $field (qw(argv provider mode outputs)) {
@@ -710,42 +975,44 @@ exit "$MOCK_EXIT"
                     "#])
                     .env("EXPECTED", expected)
                     .env("REPLY", reply.to_string())
-                    .env("PROFILE", PROFILE)
+                    .env("PROFILE", profile)
+                    .env("PROVIDER", provider.id)
+                    .env("CREDENTIAL", provider.credential)
                     .env("POLICY_SHA256", &policy_sha256)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                command
-            });
-            let dir = fs::read_dir(settings.state_dir.join("smoke"))
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path();
-            let path = dir.join("receipt.json");
-            let contents = fs::read_to_string(&path).unwrap();
-            let receipt: Value = serde_json::from_str(&contents).unwrap();
-            assert_eq!(receipt["policy_sha256"], policy_sha256);
-            assert_eq!(receipt["terminal"]["exit_code"], 0);
-            assert!(!contents.contains(PROVIDER_CANARY), "{contents}");
-            assert!(steps.is_empty(), "{steps:?}");
-            assert!(!settings.artifact_dir.exists());
-            if success {
-                assert_eq!(result.unwrap(), Some((path, MODEL.into())));
-                assert_eq!(receipt["outcome"], "passed");
-                assert_eq!(receipt["verified_result"]["model"], MODEL);
-                assert_eq!(receipt["verified_result"]["output"], "PONG");
-                assert_eq!(receipt["verified_result"]["manifest_sha256"], hash);
-                assert_eq!(receipt["cleaned"], true);
-            } else {
-                let error = result.unwrap_err();
-                assert!(error.contains("exact PONG"), "{error}");
-                assert!(!error.contains(PROVIDER_CANARY), "{error}");
-                assert_eq!(receipt["outcome"], "failed");
-                assert_eq!(receipt["verified_result"], Value::Null);
-                assert_eq!(receipt["cleaned"], false);
-            }
+            command
+        });
+        let dir = fs::read_dir(settings.state_dir.join("smoke"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let path = dir.join("receipt.json");
+        let contents = fs::read_to_string(&path).unwrap();
+        let receipt: Value = serde_json::from_str(&contents).unwrap();
+        assert_eq!(receipt["selection"], provider.id);
+        assert_eq!(receipt["policy_sha256"], policy_sha256);
+        assert_eq!(receipt["terminal"]["exit_code"], 0);
+        assert!(!contents.contains(PROVIDER_CANARY), "{contents}");
+        assert!(steps.is_empty(), "{steps:?}");
+        assert!(!settings.artifact_dir.exists());
+        if success {
+            assert_eq!(result.unwrap(), Some((path, model.into())));
+            assert_eq!(receipt["outcome"], "passed");
+            assert_eq!(receipt["verified_result"]["model"], model);
+            assert_eq!(receipt["verified_result"]["output"], "PONG");
+            assert_eq!(receipt["verified_result"]["manifest_sha256"], hash);
+            assert_eq!(receipt["cleaned"], true);
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("exact PONG"), "{error}");
+            assert!(!error.contains(PROVIDER_CANARY), "{error}");
+            assert_eq!(receipt["outcome"], "failed");
+            assert_eq!(receipt["verified_result"], Value::Null);
+            assert_eq!(receipt["cleaned"], false);
         }
     }
 }

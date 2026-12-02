@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod broker_profile;
 mod cancel;
 mod claude_profile;
 mod events;
 mod execution;
+mod glm_profile;
 pub(crate) mod isolation;
 mod logs;
 mod outputs;
@@ -356,6 +358,7 @@ fn result(receipt: &Value) -> Value {
         "launcher_sha256",
         standard_profile::PINNED.receipt_field,
         claude_profile::PINNED.receipt_field,
+        glm_profile::PINNED.receipt_field,
         cancel::CONTROLLER_CAPABILITY,
         events::HISTORY,
     ] {
@@ -1347,7 +1350,7 @@ exec "$@"
         assert!(execution::launch(&config, &granted, ID, &execute)
             .unwrap_err()
             .contains("launch-claude"));
-        for other in ["codex", "glm", "fable"] {
+        for other in ["codex", "fable"] {
             let mut unsupported = execute.clone();
             unsupported["provider"] = json!(other);
             assert_eq!(
@@ -1365,7 +1368,7 @@ exec "$@"
         implicit.as_object_mut().unwrap().remove("provider");
         assert_eq!(
             execution::launch(&config, &granted, ID, &implicit).unwrap_err(),
-            "llm execution requires provider claude"
+            "llm execution requires provider claude or glm"
         );
         let launcher = fixture.directory.join("launch-claude");
         fs::write(
@@ -1502,6 +1505,118 @@ exec "$@"
         assert_eq!(
             fs::read_to_string(config.workspace(ID).join(".launches")).unwrap(),
             "claude launched\n"
+        );
+    }
+
+    #[test]
+    fn glm_dispatch_uses_only_its_own_grant_policy_and_launcher() {
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        let basic = access::Submitter {
+            name: "fixture-user".into(),
+            llm: false,
+        };
+        let granted = access::Submitter {
+            name: basic.name.clone(),
+            llm: true,
+        };
+        let default = include_str!("../scripts/glm-profile.json");
+        let execute = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "llm", "provider": "glm",
+            "argv": ["/bin/sh", "-c", "printf 'glm ran\n' > output"],
+            "outputs": ["output"],
+            "profile": default,
+        });
+
+        let claude_token = fixture.directory.join("claude-token");
+        fs::write(&claude_token, b"synthetic Claude credential\n").unwrap();
+        fs::set_permissions(&claude_token, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(execution::providers(&config, &granted), ["claude"]);
+        assert!(execution::launch(&config, &granted, ID, &execute)
+            .unwrap_err()
+            .contains("GLM credential broker is not configured"));
+        let token = fixture.directory.join("glm-token");
+        fs::write(&token, b"synthetic GLM credential\n").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(execution::providers(&config, &granted), ["claude", "glm"]);
+        assert!(execution::providers(&config, &basic).is_empty());
+        assert!(execution::launch(&config, &basic, ID, &execute)
+            .unwrap_err()
+            .contains("administrator must grant llm mode"));
+
+        let mut claude_policy = execute.clone();
+        claude_policy["profile"] = json!(include_str!("../scripts/claude-profile.json"));
+        assert!(execution::launch(&config, &granted, ID, &claude_policy)
+            .unwrap_err()
+            .contains("GLM profile"));
+        let launcher = fixture.directory.join("launch-glm");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --check ]; then
+    [ "$#" -eq 2 ] && [ "${2##*/}" = "glm-profile.json" ]
+    printf 'voff-glm-profile-v1\n'
+    exit
+fi
+[ "$PWD" = "$1" ]
+/bin/cat "$2" > received-profile
+shift 2
+printf 'glm launched\n' >> .launches
+exec "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+
+        let accepted = execution::launch(&config, &granted, ID, &execute).unwrap();
+        assert_eq!(accepted["state"], "running");
+        assert_eq!(accepted["provider"], "glm");
+        assert_eq!(
+            accepted["policy_sha256"],
+            crate::digest(default.as_bytes()).unwrap()
+        );
+        assert!(accepted.get(glm_profile::PINNED.receipt_field).is_none());
+        let pinned = config.control(ID).join("glm-profile.json");
+        let stored = read_receipt(&config, ID).unwrap();
+        assert_eq!(stored["launcher"], json!(launcher));
+        fs::write(&pinned, b"{}").unwrap();
+        assert_eq!(
+            execution::command(&config, ID, &stored).unwrap_err(),
+            "pinned glm profile failed its integrity check"
+        );
+        fs::write(&pinned, default).unwrap();
+
+        let lease = controlled_file(&config.control(ID).join("lease.lock"), false).unwrap();
+        lock(&lease, false).unwrap();
+        execute_accepted(&config, ID, lease).unwrap();
+        let completed = result(&read_receipt(&config, ID).unwrap());
+        assert_eq!(completed["exit_code"], 0);
+        assert_eq!(completed["invocations"], 1);
+        assert_eq!(
+            fs::read(config.workspace(ID).join("output")).unwrap(),
+            b"glm ran\n"
+        );
+        assert_eq!(
+            fs::read(config.workspace(ID).join("received-profile")).unwrap(),
+            default.as_bytes()
+        );
+        fs::remove_file(token).unwrap();
+        assert_eq!(
+            execution::launch(&config, &basic, ID, &execute).unwrap(),
+            completed
+        );
+        let mut changed = execute;
+        changed["provider"] = json!("claude");
+        assert!(execution::launch(&config, &granted, ID, &changed)
+            .unwrap_err()
+            .starts_with("conflict:"));
+        assert_eq!(
+            fs::read_to_string(config.workspace(ID).join(".launches")).unwrap(),
+            "glm launched\n"
         );
     }
 

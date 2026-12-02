@@ -21,7 +21,8 @@ const CLAUDE_LAUNCHER: &str = include_str!("../scripts/launch-claude");
 const CLAUDE_LAUNCHER_0_1_27: &str = include_str!("fixtures/launch-claude-0.1.27.sh");
 const CLAUDE_PROFILE_0_1_27: &str = include_str!("fixtures/claude-profile-0.1.27.json");
 const CLAUDE_PROFILE_0_1_25: &str = include_str!("fixtures/claude-profile-0.1.25.json");
-const CLAUDE_TOKEN_READER: &str = include_str!("../scripts/read-claude-token.pl");
+const CREDENTIAL_READER: &str = include_str!("../scripts/read-provider-credential.pl");
+const GLM_LAUNCHER: &str = include_str!("../scripts/launch-glm");
 const INITIAL_SSH_MEMBERS: &str = "operator\nother\n";
 // Exact managed recipe shipped before the bundled recipe upgrade.
 const PREVIOUS_RECIPE: &str = r#"#!/bin/sh
@@ -139,7 +140,7 @@ impl WorkerFixture {
             (arm_homebrew, 1),
             (intel_homebrew, 1),
             (claude_paths, 1),
-            (sudo, 1),
+            (sudo, 2),
         ] {
             assert_eq!(SCRIPT.matches(literal).count(), count, "{literal}");
         }
@@ -254,8 +255,10 @@ case "$target" in
             "$FIXTURE/data/home") owner=home-owner ;;
             "$FIXTURE/data/state") owner=state-owner ;;
             "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
+            "$FIXTURE/data/glm-supervisor") owner=glm-supervisor-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/claude-token") owner=claude-token-owner ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/glm-token") owner=glm-token-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/isolation-credential") owner=isolation-marker-owner ;;
             *) owner= ;;
         esac
@@ -302,7 +305,9 @@ case "$target" in
     "$FIXTURE/data/state") owner=state-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
     "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
+    "$FIXTURE/data/glm-supervisor") owner=glm-supervisor-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/claude-token) owner=claude-token-owner ;;
+    "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/glm-token) owner=glm-token-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/isolation-credential) owner=isolation-marker-owner ;;
     *) exit 98 ;;
 esac
@@ -556,6 +561,20 @@ fi
 exec /bin/mv "$@"
 "#,
         );
+        fixture.tool(
+            "sudo",
+            r#"
+case "$1 $2 $3 $4" in
+    '-n -u #601 --')
+        [ "$5" = "$FIXTURE/library/Application Support/org.voglang.voff/launch-glm" ]
+        [ "$6" = --check ] && [ "$#" -eq 6 ]
+        [ "${FAIL_GLM_READINESS-no}" = no ]
+        ;;
+    '-n -u #501 --') shift 4; exec "$@" ;;
+    *) exit 98 ;;
+esac
+"#,
+        );
 
         fixture
     }
@@ -616,7 +635,7 @@ printf '%s\n' 'fixture Claude setup finished'
                 "provision-worker",
             ])
             .arg(binary)
-            .args([recipe, PROFILE, &launcher, CLAUDE_TOKEN_READER]);
+            .args([recipe, PROFILE, &launcher, CREDENTIAL_READER, GLM_LAUNCHER]);
         command
     }
 
@@ -1345,6 +1364,134 @@ fn claude_token_import_retention_and_rotation_are_private() {
     assert_eq!(fs::read_to_string(&installed).unwrap(), second);
 }
 
+#[test]
+fn glm_key_import_retries_readiness_failure_and_rotates_privately() {
+    let fixture = WorkerFixture::new();
+    let source = fixture.root.join("private Z.ai key");
+    let installed = fixture.install().join("glm-token");
+    let first = "INERT_fixture.initial_key\n";
+    let second = "INERT_fixture.rotated_key\n";
+    let invalid = "INERT_fixture.first_key\nINERT_fixture.extra_key\n";
+    fs::write(&source, first).unwrap();
+    let command = || {
+        let mut command = fixture.configured_command();
+        command.arg("--glm-key-file").arg(&source);
+        command
+    };
+    let assert_private = |output: &Output| {
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for secret in [first, second, invalid] {
+            for line in secret.lines() {
+                assert!(!rendered.contains(line), "{rendered}");
+            }
+            assert!(!rendered.contains(&format!("{:x}", Sha256::digest(secret))));
+        }
+    };
+
+    fs::set_permissions(&source, Permissions::from_mode(0o644)).unwrap();
+    let shared = command().arg("--preview").output().unwrap();
+    assert!(!shared.status.success(), "{shared:?}");
+    fs::set_permissions(&source, Permissions::from_mode(0o600)).unwrap();
+    let preview = command().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        summary_rows(&plan, PREVIEW_END).contains(&"Import Z.ai API key"),
+        "{plan}"
+    );
+    assert!(!fixture.install().exists());
+    assert_private(&preview);
+
+    let unavailable = WorkerFixture::confirm(command().env("FAIL_GLM_READINESS", "yes"));
+    assert!(!unavailable.status.success(), "{unavailable:?}");
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("Install Pi and Node.js"));
+    assert!(!installed.exists());
+    assert_private(&unavailable);
+
+    let applied = WorkerFixture::confirm(&mut command());
+    assert!(applied.status.success(), "{applied:?}");
+    assert_private(&applied);
+    assert_eq!(fs::read_to_string(&installed).unwrap(), first);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/glm-token-owner")).unwrap(),
+        "0 601\n"
+    );
+    let metadata = installed.metadata().unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o640);
+    assert_eq!(metadata.nlink(), 1);
+
+    let retained = WorkerFixture::confirm(fixture.configured_command().arg("--glm"));
+    let repeated = WorkerFixture::confirm(&mut command());
+    for output in [retained, repeated] {
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Worker already provisioned."));
+        assert_private(&output);
+    }
+    assert_eq!(installed.metadata().unwrap().ino(), metadata.ino());
+
+    fs::write(&source, invalid).unwrap();
+    let rejected = WorkerFixture::confirm(&mut command());
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("expected one Z.ai API key"));
+    assert_private(&rejected);
+    assert_eq!(fs::read_to_string(&installed).unwrap(), first);
+
+    fs::write(&source, second.trim_end()).unwrap();
+    let rotated = WorkerFixture::confirm(&mut command());
+    assert!(rotated.status.success(), "{rotated:?}");
+    assert_private(&rotated);
+    assert_ne!(installed.metadata().unwrap().ino(), metadata.ino());
+    assert_eq!(fs::read_to_string(&installed).unwrap(), second);
+}
+
+#[test]
+fn interactive_glm_hides_key_and_leaves_preview_and_cancellation_read_only() {
+    const KEY_PROMPT: &str = "Paste the Z.ai API key (input hidden), then press Return:";
+    let fixture = WorkerFixture::new();
+    let command = || {
+        let mut command = fixture.configured_command();
+        command.arg("--glm");
+        command
+    };
+    let preview = command().arg("--preview").output().unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        summary_rows(&plan, PREVIEW_END).contains(&"Set up Z.ai API key"),
+        "{plan}"
+    );
+    assert!(!plan.contains(KEY_PROMPT), "{plan}");
+
+    let missing_terminal = command().output().unwrap();
+    assert!(!missing_terminal.status.success(), "{missing_terminal:?}");
+    assert!(String::from_utf8_lossy(&missing_terminal.stderr).contains("--glm-key-file FILE"));
+
+    let declined = provision_in_terminal(&mut command(), &[(APPLY_PLAN_PROMPT, b"n\n")]);
+    assert!(declined.status.success(), "{declined:?}");
+    let cancelled = provision_in_terminal(
+        &mut command(),
+        &[(APPLY_PLAN_PROMPT, b"yes\n"), (KEY_PROMPT, b"\x04")],
+    );
+    assert!(!cancelled.status.success(), "{cancelled:?}");
+    assert!(!fixture.install().exists());
+
+    let key = "INERT_fixture.interactive_key\n";
+    let applied = provision_in_terminal(
+        &mut command(),
+        &[(APPLY_PLAN_PROMPT, b"yes\n"), (KEY_PROMPT, key.as_bytes())],
+    );
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(!String::from_utf8_lossy(&applied.stdout).contains(key.trim()));
+    assert_eq!(
+        fs::read_to_string(fixture.install().join("glm-token")).unwrap(),
+        key
+    );
+}
+
 const APPLY_PLAN_PROMPT: &str = "Apply this plan?";
 const PREVIEW_END: &str = "Preview only. No changes applied.";
 const CLAUDE_TOKEN_PROMPT: &str =
@@ -1680,6 +1827,86 @@ exec "$@"
     assert!(!refused.status.success(), "{refused:?}");
     assert!(refused.stdout.is_empty());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("expected a loopback messages route"));
+}
+
+#[test]
+#[ignore = "requires Pi and Node in a standard Homebrew location"]
+fn provisioned_glm_launcher_builds_pi_request_with_substitute_bearer() {
+    let fixture = WorkerFixture::new();
+    let provisioned = fixture.run(None);
+    assert!(provisioned.status.success(), "{provisioned:?}");
+    let install = fixture.install();
+    let state = fixture.root.join("data/state");
+    let id = "00000000000000000000000000000001";
+    let workspace = state.join("workspaces").join(id);
+    let control = state.join("control").join(id);
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&control).unwrap();
+    let profile = control.join("glm-profile.json");
+    fs::write(&profile, include_str!("../scripts/glm-profile.json")).unwrap();
+
+    // Stand in for only nono's broker handoff. Use a synthetic token and
+    // hide the supervisor directory before starting the launcher child.
+    fs::write(
+        install.join("nono"),
+        r#"#!/bin/bash
+set -eu
+[ "$1" = run ]
+while [ "$1" != -- ]; do shift; done
+shift
+/bin/mv "$HOME" "$HOME.hidden"
+export NONO_PROXY_TOKEN=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+export ZAI_API_KEY=voff-glm-$NONO_PROXY_TOKEN
+export VOFF_GLM_BASE_URL=http://127.0.0.1:41703/voff_glm
+exec "$@"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("request.cjs"),
+        r#"
+// Inspect Pi's real HTTP request before it opens a socket.
+require("node:net").Socket.prototype.connect = () => process.exit(2);
+setTimeout(() => process.exit(3), 20_000).unref();
+require("node:diagnostics_channel").subscribe("undici:request:create", ({request}) => {
+    const headers = new Headers();
+    for (let i = 0; i < request.headers.length; i += 2)
+        headers.append(request.headers[i], request.headers[i + 1]);
+    const nonce = "0123456789abcdef".repeat(4);
+    const ok = request.origin === "http://127.0.0.1:41703" &&
+        request.method === "POST" &&
+        request.path === "/voff_glm/api/coding/paas/v4/chat/completions" &&
+        headers.get("authorization") === "Bearer voff-glm-" + nonce;
+    if (!ok) process.exit(1);
+    require("node:fs").writeFileSync("request-ok", "broker request verified\n");
+    process.exit(0);
+});
+"#,
+    )
+    .unwrap();
+    let launched = Command::new(install.join("launch-glm"))
+        .env_clear()
+        .arg(&workspace)
+        .arg(&profile)
+        .args([
+            "/bin/sh",
+            "-ec",
+            r#"
+                export NODE_OPTIONS=--require=./request.cjs
+                model=$(glm --list-models glm | /usr/bin/awk '$1 == "zai" && $2 ~ /^glm-[0-9]+\.[0-9]+$/ { print $2; exit }')
+                [ -n "$model" ]
+                exec glm --no-approve --no-session --no-tools --no-extensions --no-mcp \
+                    --no-context-files --model "zai/$model" --print "Reply with exactly PONG"
+            "#,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(launched.status.success(), "{launched:?}");
+    assert_eq!(
+        fs::read(workspace.join("request-ok")).unwrap(),
+        b"broker request verified\n"
+    );
 }
 
 #[test]

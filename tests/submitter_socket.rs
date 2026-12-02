@@ -322,15 +322,23 @@ fn parse_output(output: Output) -> Value {
 }
 
 #[test]
-fn claude_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
-    const PROFILE: &str = include_str!("../scripts/claude-profile.json");
+fn llm_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
+    for (provider, profile) in [
+        ("claude", include_str!("../scripts/claude-profile.json")),
+        ("glm", include_str!("../scripts/glm-profile.json")),
+    ] {
+        replay_llm_dispatch(provider, profile);
+    }
+}
+
+fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
     let fixture = Fixture::new();
     let socket = fixture.0.join("relay.sock");
     let Some(listener) = bind_or_skip(&socket) else {
         return;
     };
     fs::set_permissions(&socket, Permissions::from_mode(0o600)).unwrap();
-    let policy_sha256 = format!("{:x}", Sha256::digest(PROFILE.as_bytes()));
+    let policy_sha256 = format!("{:x}", Sha256::digest(profile.as_bytes()));
     let retained = fixture
         .0
         .join("client-state/voff")
@@ -363,15 +371,15 @@ fn claude_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
                             .map(|entry| entry.unwrap().path())
                             .collect::<Vec<_>>();
                         assert_eq!(files.len(), 1);
-                        assert_eq!(fs::read(&files[0]).unwrap(), PROFILE.as_bytes());
+                        assert_eq!(fs::read(&files[0]).unwrap(), profile.as_bytes());
                         assert_eq!(
                             fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
                             0o600
                         );
-                        assert_eq!(request["profile"], PROFILE);
+                        assert_eq!(request["profile"], profile);
                         assert_eq!(request["id"], JOB);
                         assert_eq!(request["mode"], "llm");
-                        assert_eq!(request["provider"], "claude");
+                        assert_eq!(request["provider"], provider);
                         if attempt == 0 {
                             accepted = Some(request.clone());
                             continue;
@@ -405,7 +413,7 @@ fn claude_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
                 "--mode",
                 "llm",
                 "--provider",
-                "claude",
+                provider,
                 "--",
                 "/bin/true",
             ])
@@ -415,6 +423,7 @@ fn claude_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
     reject(dispatch(), "exec-snapshot reply unresolved");
     let receipt = parse_output(dispatch());
     assert_eq!(receipt["policy_sha256"], policy_sha256);
+    assert_eq!(receipt["provider"], provider);
     assert_eq!(receipt["invocations"], 1);
     relay.join().unwrap();
 }

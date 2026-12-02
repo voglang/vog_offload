@@ -78,6 +78,8 @@ home=$data/home
 state=$data/state
 claude_supervisor=$data/claude-supervisor
 claude_token=$install/claude-token
+glm_supervisor=$data/glm-supervisor
+glm_token=$install/glm-token
 isolation_credential=$install/isolation-credential
 home_entries=(Library .config)
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
@@ -318,8 +320,8 @@ check_install_contents() {
         exists "$path" || continue
         case "${path##*/}" in
             account-identity|worker.json|authorized_keys|lifecycle-profile.json|claude-profile.json) root_path "$path" file 644 ;;
-            voff|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|ssh-entry) root_path "$path" file 755 ;;
-            claude-token|isolation-credential)
+            voff|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|launch-glm|ssh-entry) root_path "$path" file 755 ;;
+            claude-token|glm-token|isolation-credential)
                 [ "$directory" = "$install" ] || fail "unexpected credential in retirement staging at $path"
                 root_path "$path" file
                 [[ "$(stat -f '%u %g %Lp' "$path")" =~ ^0\ 6[0-9]{2}\ 640$ ]] ||
@@ -413,9 +415,9 @@ check_data() {
         exists "$path" || continue
         case "${path##*/}" in
             home) check_home "$path" ;;
-            state|claude-supervisor)
-                [[ "${path##*/}" != claude-supervisor || "$directory" = "$data" ]] ||
-                    fail 'unexpected Claude supervisor state in retirement staging'
+            state|claude-supervisor|glm-supervisor)
+                [[ "${path##*/}" = state || "$directory" = "$data" ]] ||
+                    fail "unexpected supervisor state in retirement staging at $path"
                 [ ! -L "$path" ] && [ -d "$path" ] || fail "expected worker directory at $path"
                 no_acl "$path"
                 case "$(stat -f '%u %g %Lp' "$path")" in
@@ -638,7 +640,8 @@ inspect() {
                 ! exists "$path" || fail "active worker path reappeared after retirement at $path"
             done
         fi
-        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist" "$claude_supervisor" "$claude_token" "$isolation_credential"; do
+        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist" \
+            "$claude_supervisor" "$claude_token" "$glm_supervisor" "$glm_token" "$isolation_credential"; do
             ! exists "$path" || fail "active worker path reappeared after retirement at $path"
         done
         if exists "$archive"; then
@@ -659,6 +662,10 @@ inspect() {
     if exists "$claude_token"; then
         [ "$account" = voffworker ] && [ "$(stat -f '%u %g %Lp' "$claude_token")" = "0 $uid 640" ] ||
             fail "unexpected Claude token group at $claude_token"
+    fi
+    if exists "$glm_token"; then
+        [ "$account" = voffworker ] && [ "$(stat -f '%u %g %Lp' "$glm_token")" = "0 $uid 640" ] ||
+            fail "unexpected Z.ai API key group at $glm_token"
     fi
     if exists "$isolation_credential"; then
         [ "$account" = voffworker ] && [ "$(stat -f '%u %g %Lp' "$isolation_credential")" = "0 $uid 640" ] ||
@@ -980,11 +987,17 @@ print_plan() {
     if exists "$claude_token"; then
         printf '  Permanently delete the dedicated Claude token at %s\n' "$claude_token"
     fi
+    if exists "$glm_token"; then
+        printf '  Permanently delete the dedicated Z.ai API key at %s\n' "$glm_token"
+    fi
     if exists "$isolation_credential"; then
         printf '  Remove the installer isolation fixture at %s\n' "$isolation_credential"
     fi
     if exists "$claude_supervisor"; then
         printf '  Delete private Claude supervisor state at %s\n' "$claude_supervisor"
+    fi
+    if exists "$glm_supervisor"; then
+        printf '  Delete private GLM supervisor state at %s\n' "$glm_supervisor"
     fi
     if exists "$data"; then
         printf '  Retain the worker data directory %s\n' "$data"
@@ -1169,7 +1182,7 @@ plan_fingerprint() {
     worker_service_labels
     for path in "$entry" "$keys" "$data" "$state" "$archive_data" \
         "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir" \
-        "$claude_token" "$claude_supervisor" "$isolation_credential"; do
+        "$claude_token" "$claude_supervisor" "$glm_token" "$glm_supervisor" "$isolation_credential"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
     worker_home_fingerprint || return 1
@@ -1425,15 +1438,22 @@ retire_worker() {
         rm -f "$claude_token" || fail "cannot delete the dedicated Claude token at $claude_token"
         ! exists "$claude_token" || fail "the dedicated Claude token remains at $claude_token"
     fi
+    if exists "$glm_token"; then
+        rm -f "$glm_token" || fail "cannot delete the dedicated Z.ai API key at $glm_token"
+        ! exists "$glm_token" || fail "the dedicated Z.ai API key remains at $glm_token"
+    fi
     if exists "$isolation_credential"; then
         rm -f "$isolation_credential" || fail "cannot remove the isolation fixture at $isolation_credential"
         ! exists "$isolation_credential" || fail "the isolation fixture remains at $isolation_credential"
     fi
-    if exists "$claude_supervisor"; then
-        check_data "$data"
-        rm -rf -x "$claude_supervisor" || fail "cannot delete supervisor state at $claude_supervisor"
-        ! exists "$claude_supervisor" || fail "supervisor state remains at $claude_supervisor"
-    fi
+    local supervisor
+    for supervisor in "$claude_supervisor" "$glm_supervisor"; do
+        if exists "$supervisor"; then
+            check_data "$data"
+            rm -rf -x "$supervisor" || fail "cannot delete supervisor state at $supervisor"
+            ! exists "$supervisor" || fail "supervisor state remains at $supervisor"
+        fi
+    done
     if [ "$disposition" = archive ] && exists "$state"; then
         ! exists "$archive/.jobs.tar.gz" || fail 'live job data appeared after this archive was prepared'
         if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi

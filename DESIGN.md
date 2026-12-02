@@ -284,6 +284,13 @@ on the worker. The provider selection belongs to the immutable dispatch
 request and is recorded with the effective policy digest. A worker without
 a configured credential broker rejects new LLM dispatches.
 
+The GLM route adapts Surplex’s Pi launcher and Z.ai Coding Plan broker.
+The submitted profile pins the upstream to `api.z.ai` and the sole
+permitted request to `POST /api/coding/paas/v4/chat/completions`.
+The job receives a substitute key and a loopback route for its own nono
+session. A focused qualification checks the model response and denial of
+access to the worker credential.
+
 `voff worker provision --claude` enrolls the worker subscription at a
 terminal. On first use the administrator signs in as the invoking user
 and pastes the setup token into a hidden prompt. Voff chooses the storage
@@ -567,18 +574,18 @@ voff smoke isolation --host FGX
 voff smoke watch --host FGX
 voff smoke cancel --host FGX
 voff smoke claude --host FGX
+voff smoke glm --host FGX
 ```
 
 The current suite includes lifecycle, workspace isolation, watch catch-up, cancellation
-and the Claude check for configured, granted callers.
+and focused Claude and GLM checks for configured, granted callers.
 Isolation checks a job’s own workspace and a known sibling input through
 the deployed launcher. The watch check observes a quiet success and a job that emits output
 and fails. It recovers both terminal events from a saved cursor and
 verifies their identities on replay. The STANDARD isolation smoke also checks
 that a child inherits the restrictions on sibling inputs, a synthetic host
 credential, and a controller marker. Deployment checks also cover filesystem
-permissions on a host owner’s private files. Codex, GLM through Pi, and a
-provider group selection are planned.
+permissions on a host owner’s private files. Codex and provider group selection are planned.
 
 Include checks for transport and worker identity, a small real build,
 dispatch and reconnect with verified collection and cleanup, concurrent

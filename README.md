@@ -6,7 +6,7 @@ Surplex is the working proof of concept. This repository starts with the
 requirements learned from using it for builds, reviews and blind evals.
 
 Authorized submitters can stage snapshots, execute standard commands and
-collect verified outputs. Workers can also offer a brokered Claude route
+collect verified outputs. Workers can also offer brokered Claude and GLM routes
 to submitters with an explicit LLM grant. Provisioning supports submitters
 on macOS and Linux and workers on macOS. The [design and acceptance criteria](DESIGN.md)
 describe the execution modes and provider qualification.
@@ -52,6 +52,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff smoke watch` | Check live job activity and recover both a success and a failure on reconnect. |
 | Submitter | `voff smoke cancel` | Cancel a running STANDARD job and verify its child stops while a sibling finishes. |
 | Submitter | `voff smoke claude` | Send a small Claude request through the worker broker and verify its response. |
+| Submitter | `voff smoke glm` | Send one request through the Pi/Z.ai broker and verify the response and model. |
 | Submitter | `voff smoke isolation` | Check workspace access through the selected worker’s standard launcher. |
 
 With one paired worker, `voff status` and `voff smoke` find its
@@ -244,6 +245,36 @@ After a lost dispatch reply, repeat the original `voff exec` command
 with the same job ID. The receipt identifies the accepted profile by
 `policy_sha256`.
 
+## Enable GLM through Pi on a worker
+
+Install Pi and Node in a shared location on the Mac worker. Use a Z.ai
+Coding Plan key for the worker. Run the provisioning command in a terminal
+and enter the key at the hidden prompt after reviewing the plan.
+
+```sh
+sudo voff worker provision --glm
+```
+
+For a file import or rotation, use `--glm-key-file FILE` with the absolute
+path to a single-link regular file you own, mode 0600 or 0400 with no
+ACL. Put one key on one line. The existing LLM grant covers configured providers. If
+the submitter needs that grant, run
+`sudo voff worker authorize submitter --name SUBMITTER_NAME --mode llm`.
+
+From the paired submitter, qualify just this route before using it for
+a model stage.
+
+```sh
+voff smoke glm --host FGX
+voff exec "$JOB_ID" --host FGX --mode llm --provider glm \
+  --output result.json -- /bin/sh job.sh
+```
+
+Inside the job, use `glm` with Pi arguments. The broker substitutes the
+worker key only for Z.ai Coding Plan chat completions. The smoke checks
+that the job cannot open the worker key, verifies the model and the
+`PONG` response, and cleans the job after collection.
+
 ## Check whether a job is active
 
 Run `voff status JOB_ID --host FGX` to inspect one job, or omit the ID to
@@ -429,10 +460,10 @@ to itself, run:
 voff smoke
 ```
 
-The suite runs lifecycle, isolation, watch and cancellation. It also makes a live Claude
-request when this submitter has access to a configured Claude route.
+The suite runs lifecycle, isolation, watch and cancellation. It also makes one live request for each configured Claude or GLM
+route available to this submitter.
 Select one check with `voff smoke lifecycle`, `voff smoke isolation`,
-`voff smoke watch`, `voff smoke cancel`, or `voff smoke claude`.
+`voff smoke watch`, `voff smoke cancel`, `voff smoke claude`, or `voff smoke glm`.
 With multiple paired workers, add `--host NAME`.
 
 The watch check runs two STANDARD jobs together. One stays quiet and

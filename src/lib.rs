@@ -35,14 +35,14 @@ On the submitter
   voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--host NAME] [--config CLIENT.json]
-  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude] [--output RELPATH]... -- PROGRAM [ARG...]
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm] [--output RELPATH]... -- PROGRAM [ARG...]
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
-  voff smoke [lifecycle|isolation|watch|cancel|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+  voff smoke [lifecycle|isolation|watch|cancel|claude|glm] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 On the worker as administrator
-  sudo voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--preview]
+  sudo voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--glm | --glm-key-file FILE] [--preview]
   sudo voff worker status
   sudo voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
   sudo voff worker authorize submitter [--name NAME --fingerprint SHA256:FINGERPRINT] [--expires YYYYMMDDHHMMSSZ] [--preview]
@@ -66,21 +66,25 @@ and pairing prompt for omitted inputs in a terminal. Use --help after a
 command to see its options and defaults.
 Use sudo voff worker provision --claude for guided Claude setup.
 Use --claude-token-file FILE to import an existing setup token from a file.
+Use sudo voff worker provision --glm for guided GLM setup.
+Use --glm-key-file FILE to import an existing Z.AI API key from a file.
 
 Internal worker endpoint
   voff worker WORKER.json
   Invoke from an administrator-configured restricted SSH entry point.";
 
 const SMOKE_USAGE: &str = "\
-Usage: voff smoke [lifecycle|isolation|watch|cancel|claude] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
 STANDARD jobs that check workspace access and denial of protected reads by a job and its child.
 Watch checks live activity and recovers two jobs' exits from a saved cursor.
 Cancel checks cancellation of a running job, retry, watch, and discard.
-Claude sends one small request through the worker's Claude broker and verifies the
-reply. The full suite includes Claude when the worker offers you that route.
+Claude sends one small request through the worker's Claude broker. GLM uses Pi
+to send one small request through the worker's Z.AI broker. Both checks verify
+the reply and credential isolation. The full suite checks each route the worker
+offers you.
 
 With one paired worker, smoke uses it by default. Select a worker with
 --host NAME or use --config CLIENT.json for an external client configuration.
@@ -126,10 +130,11 @@ retained receipt as JSON. Use a new job ID to stage another snapshot.
 
 const EXEC_USAGE: &str = "\
 Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
-                 [--mode standard|llm] [--provider claude] [--output RELPATH]... -- PROGRAM [ARG...]
+                 [--mode standard|llm] [--provider claude|glm] [--output RELPATH]... -- PROGRAM [ARG...]
 
 Run a staged snapshot and print the worker's accepted job receipt. Standard mode
-is the default. Use --mode llm --provider claude to select the Claude broker.
+is the default. Use --mode llm --provider claude or --mode llm --provider glm
+to select the Claude broker or the Z.AI broker for Pi.
 LLM execution requires worker support and an explicit grant.
 Repeat the same job ID and request after a lost reply. The worker rejects a
 different route, command or output list for the same execution.
@@ -466,6 +471,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-homebrew-read-group"
                     | "__check-event-watch"
                     | "__check-claude-broker"
+                    | "__check-glm-broker"
                     | "__check-isolation-markers"
                     | "__check-job-activity"
                     | "__check-claude-profile"
@@ -547,7 +553,7 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(group) = group.filter(|group| {
                 !matches!(
                     *group,
-                    "lifecycle" | "isolation" | "watch" | "cancel" | "claude"
+                    "lifecycle" | "isolation" | "watch" | "cancel" | "claude" | "glm"
                 )
             }) {
                 return Err(format!("unknown smoke group {group}\n{SMOKE_USAGE}"));
@@ -765,6 +771,8 @@ mod tests {
         assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
+        assert!(run_args(&["__check-glm-broker"]).is_ok());
+        assert!(run_args(&["__check-glm-broker", "extra"]).is_err());
         assert!(run_args(&["__check-isolation-markers"]).is_ok());
         assert!(run_args(&["__check-isolation-markers", "extra"]).is_err());
         assert!(run_args(&["__check-job-activity"]).is_ok());
@@ -788,7 +796,7 @@ mod tests {
             ),
             (
                 vec!["exec", id, "--mode", "llm", "--", "/bin/true"],
-                "--mode llm requires --provider claude",
+                "--mode llm requires --provider claude or glm",
             ),
             (
                 vec!["exec", id, "--provider", "claude", "--", "/bin/true"],
@@ -801,11 +809,11 @@ mod tests {
                     "--mode",
                     "llm",
                     "--provider",
-                    "glm",
+                    "codex",
                     "--",
                     "/bin/true",
                 ],
-                "--provider must be claude",
+                "--provider must be claude or glm",
             ),
             (vec!["collect", id], "missing --dest"),
             (

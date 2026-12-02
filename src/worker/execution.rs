@@ -1,7 +1,7 @@
 use super::{
-    accept_launch, claude_profile, effective_uid, err, field, isolation, owned_receipt,
-    pinned_profile::PinnedProfile, registry, result, snapshot, stage_lock, standard_profile,
-    sync_dir, Config,
+    accept_launch, claude_profile, effective_uid, err, field, glm_profile, isolation,
+    owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot, stage_lock,
+    standard_profile, sync_dir, Config,
 };
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
@@ -14,13 +14,13 @@ use std::process::{Command, Stdio};
 const CONFIG_FILE_LIMIT: u64 = 1024 * 1024;
 const DISPATCH_LIMIT: usize = 8192;
 const CLAUDE_TOKEN: &str = "claude-token";
-const CLAUDE: &str = "claude";
-const CLAUDE_PROFILE_CHECK: &[u8] = b"voff-claude-profile-v1\n";
+const GLM_TOKEN: &str = "glm-token";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Standard,
     Claude,
+    Glm,
 }
 
 impl Route {
@@ -29,25 +29,24 @@ impl Route {
             "standard" if value.get("provider").is_none() => Ok(Self::Standard),
             "standard" => Err("standard execution does not accept a provider".into()),
             "llm" => match value.get("provider").and_then(Value::as_str) {
-                Some(CLAUDE) => Ok(Self::Claude),
+                Some("claude") => Ok(Self::Claude),
+                Some("glm") => Ok(Self::Glm),
                 Some(_) => Err("unsupported llm provider".into()),
-                None => Err("llm execution requires provider claude".into()),
+                None => Err("llm execution requires provider claude or glm".into()),
             },
             _ => Err("unsupported snapshot execution mode".into()),
         }
     }
 
     fn label(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Claude => CLAUDE,
-        }
+        self.pinned().label
     }
 
     fn pinned(self) -> PinnedProfile {
         match self {
             Self::Standard => standard_profile::PINNED,
             Self::Claude => claude_profile::PINNED,
+            Self::Glm => glm_profile::PINNED,
         }
     }
 
@@ -55,6 +54,15 @@ impl Route {
         match self {
             Self::Standard => standard_profile::admit(profile),
             Self::Claude => claude_profile::admit(profile),
+            Self::Glm => glm_profile::admit(profile),
+        }
+    }
+
+    fn broker(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Standard => None,
+            Self::Claude => Some(("Claude", CLAUDE_TOKEN)),
+            Self::Glm => Some(("GLM", GLM_TOKEN)),
         }
     }
 }
@@ -104,17 +112,19 @@ pub(super) fn providers(config: &Config, submitter: &Submitter) -> Vec<&'static 
     }
     // A provisioned token marks the expected route. Broken metadata, a
     // missing launcher and a failed login remain actionable dispatch errors.
-    let configured = managed_directory(config).is_ok_and(|directory| {
-        match fs::symlink_metadata(directory.join(CLAUDE_TOKEN)) {
-            Ok(_) => true,
-            Err(error) => error.kind() != io::ErrorKind::NotFound,
-        }
-    });
-    if configured {
-        vec![CLAUDE]
-    } else {
-        Vec::new()
-    }
+    let Ok(directory) = managed_directory(config) else {
+        return Vec::new();
+    };
+    [Route::Claude, Route::Glm]
+        .into_iter()
+        .filter_map(|route| {
+            let (_, token) = route.broker()?;
+            match fs::symlink_metadata(directory.join(token)) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                _ => Some(route.label()),
+            }
+        })
+        .collect()
 }
 
 struct Installation {
@@ -129,13 +139,13 @@ impl Installation {
         let owner = if fixture { effective_uid() } else { 0 };
         let label = route.label();
         protected_directory(directory, owner, fixture)?;
-        if route == Route::Claude {
-            let token = directory.join(CLAUDE_TOKEN);
+        if let Some((provider, token)) = route.broker() {
             credential(
-                &token,
+                &directory.join(token),
                 owner,
-                worker_group(config, "the Claude broker")?,
+                worker_group(config, &format!("the {provider} broker"))?,
                 fixture,
+                provider,
             )?;
         }
         let launcher = directory.join(format!("launch-{label}"));
@@ -148,9 +158,9 @@ impl Installation {
     }
 
     fn preflight(&self, route: Route, profile: Option<&Path>) -> Result<(), String> {
-        if route == Route::Standard {
+        let Some((provider, _)) = route.broker() else {
             return Ok(());
-        }
+        };
         let mut check = Command::new(&self.launcher);
         check.arg("--check");
         if let Some(profile) = profile {
@@ -161,12 +171,13 @@ impl Installation {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|error| format!("cannot check the managed Claude launcher: {error}"))?;
+            .map_err(|error| format!("cannot check the managed {provider} launcher: {error}"))?;
         if !output.status.success() {
-            return Err("managed Claude launcher check failed; ask the worker administrator to check its CLI and policy".into());
+            return Err(format!("managed {provider} launcher check failed; ask the worker administrator to check its CLI and policy"));
         }
-        if profile.is_some() && output.stdout != CLAUDE_PROFILE_CHECK {
-            return Err("managed Claude launcher does not support submitter profiles; ask the worker administrator to upgrade it".into());
+        let expected = format!("voff-{}-profile-v1\n", route.label());
+        if profile.is_some() && output.stdout != expected.as_bytes() {
+            return Err(format!("managed {provider} launcher does not support submitter profiles; ask the worker administrator to upgrade it"));
         }
         Ok(())
     }
@@ -176,7 +187,7 @@ fn historical_claude_digest(config: &Config) -> Result<String, String> {
     let fixture = config.configured_submitter.is_some();
     let owner = if fixture { effective_uid() } else { 0 };
     let path = managed_directory(config)?.join("claude-profile.json");
-    checksum(protected_file(&path, owner, fixture, false, CLAUDE)?)
+    checksum(protected_file(&path, owner, fixture, false, "claude")?)
 }
 
 pub(super) fn protected_directory(
@@ -254,14 +265,21 @@ pub(super) fn worker_group(config: &Config, feature: &str) -> Result<u32, String
         .ok_or_else(uninstalled)
 }
 
-fn credential(path: &Path, owner: u32, group: u32, fixture: bool) -> Result<(), String> {
+fn credential(
+    path: &Path,
+    owner: u32,
+    group: u32,
+    fixture: bool,
+    provider: &str,
+) -> Result<(), String> {
     // The controller establishes safety and readability without reading
     // credential bytes. The managed launcher owns the broker configuration.
+    let unsafe_file = || format!("the installed {provider} token file is unsafe or unreadable");
     let file = nofollow_open(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            "the Claude credential broker is not configured on this worker".to_owned()
+            format!("the {provider} credential broker is not configured on this worker")
         } else {
-            "the installed Claude token file is unsafe or unreadable".to_owned()
+            unsafe_file()
         }
     })?;
     let metadata = file.metadata().map_err(err)?;
@@ -272,7 +290,7 @@ fn credential(path: &Path, owner: u32, group: u32, fixture: bool) -> Result<(), 
         || metadata.nlink() != 1
         || metadata.len() == 0
     {
-        return Err("the installed Claude token file is unsafe or unreadable".into());
+        return Err(unsafe_file());
     }
     if !fixture {
         crate::access::no_acl(path)?;
@@ -385,8 +403,8 @@ pub(super) fn launch(
     receipt["outputs"] = json!(spec.outputs);
     receipt[pinned.receipt_field] = json!(true);
     receipt["policy_sha256"] = json!(digest);
-    if route == Route::Claude {
-        receipt["provider"] = json!(CLAUDE);
+    if route.broker().is_some() {
+        receipt["provider"] = json!(route.label());
     }
     receipt["launcher"] = json!(installation.launcher);
     receipt["launcher_sha256"] = json!(installation.launcher_sha256);
@@ -407,7 +425,12 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
         _ if route == Route::Standard => {
             return Err("legacy standard dispatch has no pinned submitter profile".into());
         }
-        _ => return Err("Claude dispatch has an invalid pinned profile record".into()),
+        _ => {
+            let (provider, _) = route.broker().expect("an LLM route");
+            return Err(format!(
+                "{provider} dispatch has an invalid pinned profile record"
+            ));
+        }
     };
     let installation = Installation::load(config, route)?;
     if receipt["launcher_sha256"] != installation.launcher_sha256
