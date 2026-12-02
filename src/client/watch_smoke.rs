@@ -246,7 +246,13 @@ impl Receipt {
         save(path, self)?;
         for index in 0..self.jobs.len() {
             let job = &mut self.jobs[index];
-            let argv = ["/bin/sh".into(), "-c".into(), job.fixture.script()];
+            let argv = [
+                "/bin/bash".into(),
+                "--noprofile".into(),
+                "--norc".into(),
+                "-c".into(),
+                job.fixture.script(),
+            ];
             let request = execution::exec_request(&job.id, "standard", None, &[OUTPUT], &argv)?;
             job.dispatch = Some(execution::execute_on(
                 &self.route,
