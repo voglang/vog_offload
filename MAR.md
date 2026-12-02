@@ -119,3 +119,26 @@ diagnosis and can already be discarded.
   exited before fixture verification failed, the worker retains the
   observed native result as private evidence. Tests cover retained watch
   history, client views and the isolation fixture failure path.
+
+## Claude independent pass
+
+Result: `route-failed` at `c87f676`. The FGX Fable-high review produced
+no report. With the review still running, a separate worker probe and a
+submitter-shell probe both timed out running `claude --version` after
+12 seconds. A local retry timed out after 60 seconds. The review job
+was cancelled and its scratch workspace discarded. A fresh FGX review
+attempt used a ten-second CLI startup check. It exited at that check
+before invoking the model. Its empty outputs were collected and cleaned.
+
+The installed Homebrew path referenced 2.1.334. The executable never
+reported a version during these checks. The service status page reported
+delays applying purchased credits. There is no evidence tying that
+incident to the CLI startup timeouts.
+
+Codex provided a same-family sanity pass and GLM an independent pass.
+Claude coverage remains outstanding. Resume with the same committed
+code once the FGX worker can report its Claude CLI version promptly.
+
+The 0.1.37 build passed the macOS suite (325 tests passed, four ignored),
+formatting and Clippy. The release binary built. Live verification of
+the repaired controller requires worker reprovisioning.
