@@ -111,6 +111,7 @@ installed_standard_launcher=$install_dir/launch-standard
 installed_claude_launcher=$install_dir/launch-claude
 installed_claude_profile=$install_dir/claude-profile.json
 installed_claude_token=$install_dir/claude-token
+isolation_marker=$install_dir/isolation-credential
 # Shipped managed recipes, including their final newlines as passed by include_str!.
 recipe_0_1_3_hash=3f699005c819eac53227a3e9e3f163fe7ed053ceeeee6b246cd9afb8de993eed
 recipe_0_1_4_hash=36f04dc60363cd1d444143603daaa70faff65e6e7de894aa7d5cc5b3c34bcad3
@@ -166,6 +167,18 @@ setup_claude_token() {
     ' voff-claude-setup "$claude_cli" "$cli_path" <&9 >&9 2>&9 9>&- ||
         fail 'Claude setup-token did not complete'
     /usr/bin/perl -e "$claude_token_reader" paste <&9 2>&9 9>&-
+}
+
+isolation_marker_status() {
+    if exists "$isolation_marker"; then
+        root_path "$isolation_marker" file
+        [ -n "$uid" ] && [ "$(stat -f '%u %g %Lp' "$isolation_marker")" = "0 $uid 640" ] ||
+            fail "unexpected isolation marker permissions at $isolation_marker"
+        if [ "$EUID" -eq 0 ] || [ -r "$isolation_marker" ]; then
+            printf '%s\n' 'voff synthetic host credential' | cmp -s - "$isolation_marker" ||
+                fail "unexpected isolation marker contents at $isolation_marker"
+        fi
+    fi
 }
 
 claude_token_status() {
@@ -838,7 +851,8 @@ controller_status() {
                 "$installed_binary" __check-event-watch >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-profile >/dev/null 2>&1 &&
-                "$installed_binary" __check-job-activity >/dev/null 2>&1; then
+                "$installed_binary" __check-job-activity >/dev/null 2>&1 &&
+                "$installed_binary" __check-isolation-markers >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -969,6 +983,7 @@ preflight() {
     standard_launcher_status
     claude_launcher_status
     historical_claude_profile_status
+    isolation_marker_status
     claude_token_status
     file_status "$entry" 755 "$(render_entry | digest)"
     file_status "$sshd_rule" 644 "$(render_ssh_rule | digest)"
@@ -1054,6 +1069,7 @@ print_plan_summary() {
         printf '  Install controller and worker files\n'
     else
         case "$binary_action" in install) install+=(controller) ;; upgrade) replace+=(controller) ;; esac
+        if ! exists "$isolation_marker"; then install+=('synthetic isolation marker'); fi
         case "$recipe_action" in
             install) install+=('lifecycle recipe') ;;
             upgrade) replace+=('lifecycle recipe') ;;
@@ -1376,6 +1392,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support submitted Claude profiles'
     "$stage/voff" __check-job-activity >/dev/null 2>&1 ||
         fail 'the supplied controller does not support live job observations'
+    "$stage/voff" __check-isolation-markers >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support isolation markers'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"
@@ -1535,6 +1553,12 @@ elif [ "$binary_action" = upgrade ]; then
     binary_action=retain
     changed=1
 fi
+if ! exists "$isolation_marker"; then
+    printf '%s\n' 'voff synthetic host credential' >"$stage/isolation-credential"
+    chown "0:$uid" "$stage/isolation-credential"
+    publish "$isolation_marker" 640 "$stage/isolation-credential"
+fi
+isolation_marker_status
 publish "$install_dir/nono" 755 "$stage/nono"
 publish "$install_dir/lifecycle-profile.json" 644 "$stage/lifecycle-profile.json"
 recipe_status

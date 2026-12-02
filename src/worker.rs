@@ -13,6 +13,7 @@ mod cancel;
 mod claude_profile;
 mod events;
 mod execution;
+pub(crate) mod isolation;
 mod logs;
 mod outputs;
 mod pinned_profile;
@@ -380,16 +381,22 @@ fn reconcile(
         value["state"] = json!("cleaning");
         return Ok(true);
     }
-    if matches!(value["state"].as_str(), Some("running" | "cancelling")) {
+    let active = matches!(value["state"].as_str(), Some("running" | "cancelling"));
+    if active || (value["state"] == "uncertain" && value[isolation::SIBLING].is_string()) {
         let lease = config.control(id).join("lease.lock");
         if snapshot::exists(&lease)?
             && lease_is_live(&controlled_file(&lease, false)?).map_err(err)?
         {
             return Ok(false);
         }
-        value["state"] = json!("uncertain");
-        value["diagnostic"] = json!("accepted execution has no live controller lease");
-        return Ok(true);
+        if value[isolation::SIBLING].is_string() {
+            isolation::clean_abandoned_marker(config, id)?;
+        }
+        if active {
+            value["state"] = json!("uncertain");
+            value["diagnostic"] = json!("accepted execution has no live controller lease");
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -596,7 +603,7 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
 fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), String> {
     let control = config.control(id);
     let workspace = config.workspace(id);
-    let (submitter, mut launcher, invocations, stdout, stderr) = {
+    let (submitter, mut launcher, invocations, stdout, stderr, fixtures) = {
         let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
         let mut receipt = read_receipt(config, id)?;
@@ -624,6 +631,10 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             let mut command = Command::new(&config.launcher);
             command.arg(&workspace);
             command
+        };
+        let fixtures = match isolation::Fixtures::start(config, id, &receipt, &mut command) {
+            Ok(fixtures) => fixtures,
+            Err(why) => return registry.uncertain(id, &mut receipt, &why),
         };
         receipt["claimed"] = json!(true);
         receipt["claimed_ms"] = json!(millis());
@@ -661,7 +672,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         let invocations = mark_invocation(&control);
         receipt["invocations"] = json!(invocations.as_ref().ok());
         registry.publish(id, &receipt)?;
-        (submitter, launcher, invocations, stdout, stderr)
+        (submitter, launcher, invocations, stdout, stderr, fixtures)
     };
     let ready = cancel::monitor(config, id, &submitter, &mut launcher, || {
         stdout.is_finished() && stderr.is_finished()
@@ -689,6 +700,23 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
     receipt["stderr_bytes"] = json!(counts[1]);
     if counts.iter().any(Option::is_none) || receipt["invocations"].is_null() {
         receipt["diagnostic"] = json!("private execution evidence is incomplete");
+    }
+    if let Some(fixtures) = fixtures {
+        match fixtures.finish(config, &submitter, id) {
+            Ok(evidence) => receipt[isolation::EVIDENCE] = evidence,
+            Err(why) => {
+                if receipt["state"] == "cancelling" {
+                    receipt["diagnostic"] =
+                        json!(format!("isolation fixture verification failed: {why}"));
+                } else {
+                    return registry.uncertain(
+                        id,
+                        &mut receipt,
+                        &format!("isolation fixture verification failed: {why}"),
+                    );
+                }
+            }
+        }
     }
     if receipt["state"] == "cancelling" {
         cancel::publish_cancelled(&registry, id, &mut receipt)
@@ -1086,6 +1114,66 @@ mod tests {
         wire.push(b'\n');
         wire.extend_from_slice(body);
         wire
+    }
+
+    #[test]
+    fn isolation_rejects_unowned_siblings_and_arbitrary_workloads() {
+        const PEER: &str = "12121212121212121212121212121212";
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        for (id, submitter) in [(ID, "fixture-user"), (PEER, "other-user")] {
+            let canary = isolation::canary(id);
+            let (mut header, body) = snapshot_payload(&[
+                ("canary.txt", canary.as_bytes(), false),
+                ("probe.sh", isolation::SCRIPT.as_bytes(), false),
+            ]);
+            header["id"] = json!(id);
+            snapshot::stage(&config, submitter, &header, body.as_slice()).unwrap();
+        }
+        let request = json!({
+            "mode": "standard", "argv": isolation::ARGV, "outputs": [isolation::OUTPUT],
+            (isolation::SIBLING): PEER,
+        });
+        assert!(isolation::admit(&config, "fixture-user", ID, &request)
+            .unwrap_err()
+            .contains("job is unavailable to this submitter"));
+        for (key, value) in [
+            (isolation::SIBLING, json!("../../relative/path")),
+            (isolation::SIBLING, json!(ID)),
+            ("argv", json!(["/bin/cat", "/some/file"])),
+            ("mode", json!("llm")),
+        ] {
+            let mut invalid = request.clone();
+            invalid[key] = value;
+            assert!(isolation::admit(&config, "fixture-user", ID, &invalid)
+                .unwrap_err()
+                .contains("fixed STANDARD smoke"));
+        }
+    }
+
+    #[test]
+    fn isolation_keeps_live_markers_and_removes_abandoned_links_without_following_them() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let control = config.control(ID);
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["state"] = json!("running");
+        receipt[isolation::SIBLING] = json!("12121212121212121212121212121212");
+        write_receipt(&control, &receipt).unwrap();
+        let synthetic = fixture.directory.join("synthetic-target");
+        fs::write(&synthetic, b"contents remain in place\n").unwrap();
+        let marker = control.join("isolation-marker");
+        std::os::unix::fs::symlink(&synthetic, &marker).unwrap();
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        lock(&lease, true).unwrap();
+        let status = json!({"v":1, "id":ID, "op":"status"});
+        assert_eq!(dispatch(&config, &status).unwrap()["state"], "running");
+        assert!(marker.is_symlink());
+        drop(lease);
+        assert_eq!(dispatch(&config, &status).unwrap()["state"], "uncertain");
+        assert!(!marker.is_symlink());
+        assert_eq!(fs::read(synthetic).unwrap(), b"contents remain in place\n");
+        assert_eq!(dispatch(&config, &status).unwrap()["state"], "uncertain");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::{
-    accept_launch, claude_profile, effective_uid, err, field, owned_receipt,
+    accept_launch, claude_profile, effective_uid, err, field, isolation, owned_receipt,
     pinned_profile::PinnedProfile, registry, result, snapshot, stage_lock, standard_profile,
     sync_dir, Config,
 };
@@ -91,7 +91,7 @@ impl Spec {
     }
 }
 
-fn managed_directory(config: &Config) -> Result<&Path, String> {
+pub(super) fn managed_directory(config: &Config) -> Result<&Path, String> {
     config
         .launcher
         .parent()
@@ -131,7 +131,12 @@ impl Installation {
         protected_directory(directory, owner, fixture)?;
         if route == Route::Claude {
             let token = directory.join(CLAUDE_TOKEN);
-            credential(&token, owner, worker_group(config)?, fixture)?;
+            credential(
+                &token,
+                owner,
+                worker_group(config, "the Claude broker")?,
+                fixture,
+            )?;
         }
         let launcher = directory.join(format!("launch-{label}"));
         let launcher_sha256 = checksum(protected_file(&launcher, owner, fixture, true, label)?)?;
@@ -174,7 +179,11 @@ fn historical_claude_digest(config: &Config) -> Result<String, String> {
     checksum(protected_file(&path, owner, fixture, false, CLAUDE)?)
 }
 
-fn protected_directory(directory: &Path, owner: u32, fixture: bool) -> Result<(), String> {
+pub(super) fn protected_directory(
+    directory: &Path,
+    owner: u32,
+    fixture: bool,
+) -> Result<(), String> {
     if fixture {
         directory_metadata(directory, owner)?;
     } else {
@@ -230,18 +239,19 @@ fn protected_file(
     Ok(file)
 }
 
-fn worker_group(config: &Config) -> Result<u32, String> {
+pub(super) fn worker_group(config: &Config, feature: &str) -> Result<u32, String> {
     #[cfg(test)]
     if config.configured_submitter.is_some() {
         return Ok(unsafe { libc::getegid() });
     }
+    let uninstalled = || format!("{feature} requires the installed voffworker account");
     if config.configured_submitter.is_some() || config.account != "voffworker" {
-        return Err("the Claude broker requires the installed voffworker account".into());
+        return Err(uninstalled());
     }
     crate::worker_account_ids()?
         .filter(|(uid, _)| *uid == effective_uid())
         .map(|(_, gid)| gid)
-        .ok_or_else(|| "the Claude broker requires the installed voffworker account".into())
+        .ok_or_else(uninstalled)
 }
 
 fn credential(path: &Path, owner: u32, group: u32, fixture: bool) -> Result<(), String> {
@@ -288,7 +298,15 @@ pub(super) fn launch(
     request: &Value,
 ) -> Result<Value, String> {
     let fields = [
-        "v", "op", "id", "mode", "provider", "argv", "outputs", "profile",
+        "v",
+        "op",
+        "id",
+        "mode",
+        "provider",
+        "argv",
+        "outputs",
+        "profile",
+        isolation::SIBLING,
     ];
     if request
         .as_object()
@@ -320,6 +338,9 @@ pub(super) fn launch(
                 "conflict: snapshot execution mode, provider, arguments, or outputs changed".into(),
             );
         }
+        if receipt.get(isolation::SIBLING) != request.get(isolation::SIBLING) {
+            return Err("conflict: snapshot isolation sibling changed".into());
+        }
         let pinned = Route::parse(&receipt)?.pinned();
         match (receipt.get(pinned.receipt_field), request.get("profile")) {
             (None, None) => {}
@@ -348,6 +369,10 @@ pub(super) fn launch(
     let digest = route.admit(profile)?;
     snapshot::verify_workspace(config, &submitter.name, id, None)?;
     let installation = Installation::load(config, route)?;
+    if let Some(sibling) = request.get(isolation::SIBLING) {
+        isolation::admit(config, &submitter.name, id, request)?;
+        receipt[isolation::SIBLING] = sibling.clone();
+    }
     let control = config.control(id);
     let profile_path = pinned.persist(&control, profile)?;
     if let Err(error) = installation.preflight(route, Some(&profile_path)) {

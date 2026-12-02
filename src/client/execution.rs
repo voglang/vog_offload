@@ -288,6 +288,8 @@ fn execution_view(
         || view["mode"] != request["mode"]
         || view["provider"] != request["provider"]
         || value["argv"] != request["argv"]
+        || value.get(crate::worker::isolation::SIBLING)
+            != request.get(crate::worker::isolation::SIBLING)
         || view["outputs"] != request["outputs"]
         || !matches!(
             view["state"].as_str(),

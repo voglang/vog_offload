@@ -76,7 +76,7 @@ Usage: voff smoke [lifecycle|isolation|watch|claude] [--host NAME] [--config CLI
 
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
-standard jobs that verify access to their own inputs and denial of sibling reads.
+STANDARD jobs that check workspace access and denial of protected reads by a job and its child.
 Watch checks live activity and recovers two jobs' exits from a saved cursor.
 Claude sends one small request through the worker's Claude broker and verifies the
 reply. The full suite includes Claude when the worker offers you that route.
@@ -464,6 +464,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-homebrew-read-group"
                     | "__check-event-watch"
                     | "__check-claude-broker"
+                    | "__check-isolation-markers"
                     | "__check-job-activity"
                     | "__check-claude-profile"
             ) =>
@@ -757,6 +758,8 @@ mod tests {
         assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
+        assert!(run_args(&["__check-isolation-markers"]).is_ok());
+        assert!(run_args(&["__check-isolation-markers", "extra"]).is_err());
         assert!(run_args(&["__check-job-activity"]).is_ok());
         assert!(run_args(&["__check-job-activity", "extra"]).is_err());
         assert!(run_args(&["__check-claude-profile"]).is_ok());

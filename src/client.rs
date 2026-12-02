@@ -1361,6 +1361,8 @@ fn public_job(
         "mode",
         "provider",
         "policy_sha256",
+        crate::worker::isolation::SIBLING,
+        crate::worker::isolation::EVIDENCE,
         "outputs",
         "collected_ms",
         "output_manifest_sha256",

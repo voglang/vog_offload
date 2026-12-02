@@ -148,7 +148,7 @@ fn directory_at(parent: RawFd, name: &OsStr) -> io::Result<File> {
 }
 
 #[cfg(target_os = "macos")]
-fn open_resolved_root(path: &Path) -> io::Result<File> {
+pub(crate) fn open_resolved_root(path: &Path) -> io::Result<File> {
     // The kernel checks every component for symlinks while opening only the
     // source directory for reading. Ancestors need only traversal permission.
     open_at(
@@ -159,7 +159,7 @@ fn open_resolved_root(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn open_resolved_root(path: &Path) -> io::Result<File> {
+pub(crate) fn open_resolved_root(path: &Path) -> io::Result<File> {
     // On Linux, O_PATH anchors each step without requiring read permission on
     // ancestors. O_DIRECTORY and O_NOFOLLOW together refuse symlinks.
     #[cfg(target_os = "linux")]

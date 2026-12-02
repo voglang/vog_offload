@@ -135,7 +135,7 @@ impl WorkerFixture {
             (library, 1),
             (data_dir, 1),
             (ssh_prefix, 4),
-            (root_check, 3),
+            (root_check, 4),
             (arm_homebrew, 1),
             (intel_homebrew, 1),
             (claude_paths, 1),
@@ -256,6 +256,7 @@ case "$target" in
             "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
             "$FIXTURE/library/Application Support/org.voglang.voff/claude-token") owner=claude-token-owner ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/isolation-credential") owner=isolation-marker-owner ;;
             *) owner= ;;
         esac
         if [ -n "$owner" ] && [ -f "$FIXTURE/account/$owner" ]; then
@@ -302,6 +303,7 @@ case "$target" in
     "$FIXTURE/library/Application Support/org.voglang.voff/enrollment") owner=enrollment-owner ;;
     "$FIXTURE/data/claude-supervisor") owner=claude-supervisor-owner ;;
     "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/claude-token) owner=claude-token-owner ;;
+    "$FIXTURE/library/Application Support/org.voglang.voff/".provision.*/isolation-credential) owner=isolation-marker-owner ;;
     *) exit 98 ;;
 esac
 case "$owner" in
@@ -2157,6 +2159,16 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
         format!("{INITIAL_SSH_MEMBERS}voffworker\n")
     );
     assert_eq!(fixture.ssh_edits(), 1);
+    let marker = fixture.install().join("isolation-credential");
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        b"voff synthetic host credential\n"
+    );
+    assert_eq!(marker.metadata().unwrap().mode() & 0o777, 0o640);
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("account/isolation-marker-owner")).unwrap(),
+        "0 601\n"
+    );
     let installed_profile = fixture.install().join("lifecycle-profile.json");
     assert_eq!(fs::read(&installed_profile).unwrap(), PROFILE.as_bytes());
     assert_eq!(

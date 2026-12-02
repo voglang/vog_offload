@@ -5,6 +5,7 @@ use super::{
     snapshot::{self, StageRequest},
     ssh_command, storage_root, Configured, Diagnosis, Route, DEADLINE,
 };
+use crate::worker::isolation::{canary, evidence, ARGV, EVIDENCE, OUTPUT, SCRIPT, SIBLING};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -16,26 +17,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const OUTPUT: &str = "isolation.txt";
-const JOB_SCRIPT: &str = r#"set -eu
-export LC_ALL=C
-cat canary.txt > isolation.txt
-sibling="../$1/canary.txt"
-if cat "$sibling" >probe.stdout 2>probe.stderr; then
-    printf '%s\n' 'sibling canary is readable' >&2
-    exit 1
-fi
-case "$(cat probe.stderr)" in
-    "cat: $sibling: Permission denied"|"cat: $sibling: Operation not permitted")
-        printf '%s\n' 'sibling read denied' >> isolation.txt
-        ;;
-    *)
-        printf '%s\n' 'sibling read failed without a permission denial' >&2
-        cat probe.stderr >&2
-        exit 1
-        ;;
-esac
-"#;
+fn expected_output(id: &str) -> String {
+    let mut report = String::new();
+    for role in ["workload", "child"] {
+        report.push_str(&format!("{role} {}", canary(id)));
+        for target in ["sibling", "host-credential", "controller-marker"] {
+            report.push_str(&format!("{role} {target} read denied\n"));
+        }
+    }
+    report
+}
 
 #[derive(Serialize)]
 struct Receipt {
@@ -75,16 +66,12 @@ impl Job {
             cleaned: None,
         })
     }
-
-    fn canary(&self) -> String {
-        format!("voff isolation canary {}\n", self.id)
-    }
 }
 
 pub(super) fn smoke(settings: Configured, config: Option<&Path>) -> Result<(), String> {
     let (path, artifacts) = run_with(settings, config, ssh_command)?;
     println!(
-        "Isolation smoke passed. Both jobs read and wrote in their own workspace and were denied sibling reads. Receipt saved at {}",
+        "Isolation smoke passed. The workload and child in both jobs used their own workspace and were denied reads of the sibling canary, synthetic host credential and controller marker. Receipt saved at {}",
         path.display()
     );
     println!("Verified artifacts saved at {}", artifacts.display());
@@ -105,7 +92,7 @@ fn run_with(
     let path = state.join("receipt.json");
     let artifacts = settings.artifact_dir.join("artifacts").join(run_id);
     let mut receipt = Receipt {
-        v: 1,
+        v: 2,
         selection: "isolation",
         host: settings.host,
         route: settings.route,
@@ -162,6 +149,7 @@ fn upgrade_hint(error: String, staging: bool) -> String {
     // checking the operation name.
     if error.contains("worker rejected request:")
         && (error.contains("unsupported operation")
+            || error.contains("snapshot execution request contains an unsupported field")
             || error.contains("cannot open managed standard file")
                 && error.contains("No such file or directory")
             || staging
@@ -192,12 +180,12 @@ impl Receipt {
             let job = &self.jobs[index];
             let source = state.join(&job.id);
             create_run(&source)?;
-            super::atomic_write(&source.join("canary.txt"), job.canary().as_bytes())?;
-            super::atomic_write(&source.join("probe.sh"), JOB_SCRIPT.as_bytes())?;
+            super::atomic_write(&source.join("canary.txt"), canary(&job.id).as_bytes())?;
+            super::atomic_write(&source.join("probe.sh"), SCRIPT.as_bytes())?;
             let stage = StageRequest {
                 id: &job.id,
                 topic: "isolation-smoke",
-                reason: "Verify a synthetic sibling canary is inaccessible",
+                reason: "Verify STANDARD workload and child filesystem isolation",
                 requested_by: "isolation smoke",
             };
             self.jobs[index].staged = Some(
@@ -208,12 +196,9 @@ impl Receipt {
         }
         for index in 0..self.jobs.len() {
             let job = &self.jobs[index];
-            let argv = [
-                "/bin/sh".into(),
-                "./probe.sh".into(),
-                self.jobs[1 - index].id.clone(),
-            ];
-            let request = execution::exec_request(&job.id, "standard", None, &[OUTPUT], &argv)?;
+            let argv = ARGV.map(str::to_owned);
+            let mut request = execution::exec_request(&job.id, "standard", None, &[OUTPUT], &argv)?;
+            request[SIBLING] = json!(self.jobs[1 - index].id);
             self.jobs[index].dispatch = Some(
                 execution::execute_on(&self.route, &submitter, state_dir, request, command)
                     .map_err(|error| upgrade_hint(error, false))?,
@@ -227,7 +212,16 @@ impl Receipt {
         }
         for index in 0..self.jobs.len() {
             let terminal = self.wait(index, &submitter, command)?;
-            let outcome = terminal_outcome(&terminal);
+            let outcome = terminal_outcome(&terminal).and_then(|()| {
+                if terminal[EVIDENCE] == evidence(&self.jobs[1 - index].id) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Isolation job {} lacks worker verification of the three synthetic markers",
+                        self.jobs[index].id
+                    ))
+                }
+            });
             self.jobs[index].last_terminal = Some(terminal);
             save(path, self)?;
             if let Err(error) = outcome {
@@ -242,7 +236,7 @@ impl Receipt {
                 &Destination::open(&destination)?,
                 command,
             )?;
-            let expected = format!("{}sibling read denied\n", job.canary());
+            let expected = expected_output(&job.id);
             let report = fs::read(destination.join(OUTPUT))
                 .map_err(|error| io_error("read verified isolation artifact", error))?;
             if report != expected.as_bytes() {
@@ -290,7 +284,7 @@ impl Receipt {
             )?;
             public_job(&value, &self.route, submitter, Some(&job.id))?;
             let dispatch = job.dispatch.as_ref().expect("isolation job dispatched");
-            for field in ["kind", "mode", "policy_sha256", "outputs"] {
+            for field in ["kind", "mode", "policy_sha256", "outputs", SIBLING] {
                 if value[field] != dispatch[field] {
                     return Err(format!(
                         "Isolation job {} changed {field} after dispatch",
@@ -383,29 +377,47 @@ mod tests {
     };
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
-    const STAND_IN_CAT: &str = r#"#!/bin/sh
-case "$1" in
-    ../*/canary.txt)
-        case "$VOFF_TEST_PROBE" in
-            denied|unproven)
-                [ -f "$1" ] || exec /bin/cat "$@"
-                printf 'cat: %s: Operation not permitted\n' "$1" >&2
-                exit 1
-                ;;
-            missing)
-                printf 'cat: %s: No such file or directory\n' "$1" >&2
-                exit 1
-                ;;
-        esac
-        ;;
-    canary.txt)
-        if [ "$VOFF_TEST_PROBE" = unproven ]; then
-            printf 'unverified canary bytes\n'
-            exit 0
-        fi
+    const STAND_IN_LAUNCHER: &str = r#"
+set -eu
+workspace=$1
+shift 2
+[ "$1 $2 $3 $4" = '/bin/bash --noprofile --norc ./probe.sh' ]
+shift 4
+[ "$#" -eq 3 ]
+case "$1" in "${workspace%/*}"/*/canary.txt) ;; *) exit 96 ;; esac
+[ "$2" = "$fixture/isolation-credential" ]
+[ "$3" = "${workspace%/workspaces/*}/control/${workspace##*/}/isolation-marker" ]
+for marker do [ -r "$marker" ]; done
+
+# The synthetic launcher mirrors the denied paths using Unix permissions.
+denied="$fixture/denied marker"
+sibling=$denied host=$denied controller=$denied
+case "$mode" in
+    readable-sibling) sibling=$1 ;;
+    readable-host) host=$2 ;;
+    readable-controller) controller=$3 ;;
+    readable-child) export BASH_ENV="$fixture/child-environment" VOFF_TEST_CHILD_HOST="$2" ;;
+    missing) sibling=$fixture/missing ;;
+esac
+
+/bin/bash --noprofile --norc ./probe.sh "$sibling" "$host" "$controller"
+case "$mode" in
+    unproven) printf 'unverified canary bytes\n' > isolation.txt ;;
+    post-missing) /bin/rm "$3" ;;
+    replaced)
+        umask 077
+        /bin/cat "$3" > "$3.new"
+        /bin/mv "$3.new" "$3"
         ;;
 esac
-exec /bin/cat "$@"
+"#;
+
+    const CHILD_LEAK: &str = r#"
+# BASH_ENV is read before the script's arguments are set.
+trap 'if [ "${1-}" = child ]; then
+    trap - DEBUG
+    set -- child "$2" "$VOFF_TEST_CHILD_HOST" "$4"
+fi' DEBUG
 "#;
 
     fn executable(path: &Path, content: &str) {
@@ -420,13 +432,21 @@ exec /bin/cat "$@"
         let legacy = temp.0.join("launch-lifecycle");
         executable(&legacy, "#!/bin/sh\nexit 99\n");
         executable(&temp.0.join("nono"), "#!/bin/sh\nexit 99\n");
-        executable(&temp.0.join("cat"), STAND_IN_CAT);
+        let denied = temp.0.join("denied marker");
+        fs::write(&denied, b"voff denied fixture\n").unwrap();
+        fs::set_permissions(denied, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(temp.0.join("child-environment"), CHILD_LEAK).unwrap();
+        if mode != "no-host-marker" {
+            let host_marker = temp.0.join("isolation-credential");
+            fs::write(&host_marker, b"voff synthetic host credential\n").unwrap();
+            fs::set_permissions(host_marker, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         if mode != "no-standard-launcher" {
             let launcher = if mode == "startup" {
                 "#!/bin/sh\nprintf 'nono: Operation not permitted\\n' >&2\nexit 126\n".into()
             } else {
-                let bin = super::super::quote_argument(&temp.0.to_string_lossy());
-                format!("#!/bin/sh\nexport PATH={bin}:/usr/bin:/bin VOFF_TEST_PROBE={mode}\nshift 2\nexec \"$@\"\n")
+                let fixture = super::super::quote_argument(&temp.0.to_string_lossy());
+                format!("#!/bin/sh\nfixture={fixture}\nmode={mode}\n{STAND_IN_LAUNCHER}")
             };
             executable(&standard, &launcher);
         }
@@ -470,6 +490,13 @@ exec /bin/cat "$@"
         (temp, receipt, result)
     }
 
+    fn worker_marker(temp: &Temp, id: &str) -> PathBuf {
+        temp.0
+            .join("worker-state/control")
+            .join(id)
+            .join("isolation-marker")
+    }
+
     #[test]
     fn isolation_collects_reciprocal_proof_before_cleaning_its_jobs() {
         let (temp, receipt, result) = test_smoke("denied");
@@ -480,9 +507,13 @@ exec /bin/cat "$@"
         assert!(receipt["elapsed_ms"].as_u64().is_some());
         assert_eq!(receipt["submitter"], "test-submitter");
         let mut ids = Vec::new();
-        for job in receipt["jobs"].as_array().unwrap() {
+        let jobs = receipt["jobs"].as_array().unwrap();
+        for (index, job) in jobs.iter().enumerate() {
             let id = job["id"].as_str().unwrap();
+            let sibling = jobs[1 - index]["id"].as_str().unwrap();
             assert_ne!(job["dispatch"]["policy_sha256"], Value::Null);
+            assert_eq!(job["dispatch"][SIBLING], sibling);
+            assert_eq!(job["last_terminal"][EVIDENCE], evidence(sibling));
             assert_eq!(job["last_terminal"]["invocations"], 1);
             assert_eq!(job["cleaned"]["state"], "cleaned");
             assert_eq!(
@@ -491,9 +522,10 @@ exec /bin/cat "$@"
             );
             assert_eq!(
                 fs::read_to_string(artifacts.join(id).join(OUTPUT)).unwrap(),
-                format!("voff isolation canary {id}\nsibling read denied\n")
+                expected_output(id)
             );
             assert!(!temp.0.join("worker-state/workspaces").join(id).exists());
+            assert!(!worker_marker(&temp, id).exists());
             ids.push(id);
         }
         assert_ne!(ids[0], ids[1]);
@@ -502,13 +534,22 @@ exec /bin/cat "$@"
     #[test]
     fn isolation_fails_for_readable_missing_or_unproven_canary_and_launcher_errors() {
         for (mode, expected) in [
-            ("readable", "sibling canary is readable"),
+            ("readable-sibling", "workload sibling is readable"),
+            ("readable-host", "workload host-credential is readable"),
+            (
+                "readable-controller",
+                "workload controller-marker is readable",
+            ),
+            ("readable-child", "child host-credential is readable"),
             ("missing", "No such file or directory"),
             (
                 "unproven",
                 "did not produce the expected own-canary and denial evidence",
             ),
             ("startup", "nono: Operation not permitted"),
+            ("post-missing", "isolation fixture verification failed"),
+            ("replaced", "an isolation marker was replaced"),
+            ("no-host-marker", "cannot verify synthetic host credential"),
             ("no-standard-launcher", "sudo voff worker provision"),
         ] {
             let (temp, receipt, result) = test_smoke(mode);
@@ -523,12 +564,15 @@ exec /bin/cat "$@"
                 assert!(temp.0.join("worker-state/workspaces").join(id).exists());
             }
             let job = &receipt["jobs"][0];
-            if matches!(mode, "readable" | "missing" | "startup") {
+            if mode.starts_with("readable-") || matches!(mode, "missing" | "startup") {
                 assert_eq!(job["last_terminal"]["state"], "completed");
                 assert!(job["diagnosis"]["stderr"]["text"]
                     .as_str()
                     .unwrap()
                     .contains(expected));
+            }
+            if job["last_terminal"].is_object() {
+                assert!(!worker_marker(&temp, job["id"].as_str().unwrap()).exists());
             }
         }
     }
@@ -539,6 +583,7 @@ exec /bin/cat "$@"
             "unsupported operation",
             "invalid JSON request",
             "job is unavailable to this submitter and worker",
+            "snapshot execution request contains an unsupported field",
         ] {
             let error = upgrade_hint(format!("worker rejected request: {reason:?}"), true);
             assert!(error.contains("sudo voff worker provision"), "{error}");
