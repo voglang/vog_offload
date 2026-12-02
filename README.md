@@ -394,12 +394,14 @@ succeeds. The other emits output and exits nonzero. The check inspects
 each job while it runs, reconnects with its saved event cursor, verifies
 both exits on replay, and collects and cleans both jobs.
 
-The isolation check stages two disposable jobs. Each job reads its own
-marker, writes a declared output, and tries to read the other job’s
-marker. A pass requires a permission denial in both directions and
-verified outputs from both jobs. The worker applies its installed nono
-policy through the normal standard launcher. The check prints a receipt
-path for the job IDs, outcomes and diagnostics.
+The isolation check stages two disposable STANDARD jobs. Each job and a
+child process read an allowed workspace marker, then attempt reads of a
+sibling marker, a synthetic host credential and a private controller
+marker. A pass requires permission denials for the protected markers and
+verified outputs from both jobs. Provision the worker with voff 0.1.31 or
+later to install the synthetic credential used by this check. Both jobs
+use the normal STANDARD launcher and its admitted nono profile. The receipt
+records the job IDs, outcomes and diagnostics.
 
 On macOS, a local `sandbox initialization failed: Operation not permitted`
 can occur when the calling process is already sandboxed. To qualify a
@@ -414,10 +416,11 @@ state directory and the verified artifacts go in the configured artifact
 directory. If a build exited with an error, fix the worker and start a
 fresh smoke. Resuming the old receipt reports the recorded build result.
 
-When a job fails, the smoke check requests its stderr, prints it with the
-recorded outcome, and saves the diagnostic in the local receipt. If the
-connection drops, you can fetch the output for that same job after
-reconnecting. For example, on the submitter, run:
+When a watch fixture fails an activity check, the error identifies the job
+and shows the expected and observed stdout and stderr byte counts. The
+smoke requests bounded stderr for the affected job and saves the diagnostic
+in the local receipt. If the connection drops, you can fetch that job’s
+output after reconnecting. For example, on the submitter, run:
 
 ```sh
 voff logs JOB_ID --host RavenBook
@@ -548,11 +551,12 @@ On the worker Mac, use the CLI for the installed layout to preview retirement.
 ```
 
 Run `sudo ./target/release/voff worker uninstall` to choose what happens to
-the jobs. Press Return to select **Archive**, choose a folder, and review
-the full destination before confirming. The default folder is
+the worker’s job data and generated home directories. Press Return to select
+**Archive**, choose a folder, and review the full destination before confirming. The default folder is
 `~/voff-archive` in the home of the person who invoked sudo. The private
 `.tar.gz` file belongs to that person and contains the worker’s job records,
-logs and workspace outputs. Each archive name identifies the worker and
+logs, workspace outputs, and retained `Library` and `.config` directories
+from the dedicated worker home. Each archive name identifies the worker and
 the time of retirement.
 
 Use `--archive-dir PATH` to choose the archive folder in advance. Its parent
@@ -571,13 +575,12 @@ rerun the same uninstaller to review the work still pending.
 
 Before retirement, check jobs with `sudo voff worker status` on a current
 worker or `voff status --host NAME` from each paired submitter of a legacy
-worker. Let active jobs finish. Uninstall requires all processes with the
-worker's real or effective UID to exit and all live execution leases to clear.
-If it reports a busy account, use the UID shown in the plan with `pgrep -U UID`
-and `pgrep -u UID`. If only the per-user daemon remains, verify that the UID
-belongs to the dedicated worker account and that no jobs are active, then run
-`sudo launchctl bootout user/UID` with that UID. This stops services for that
-account.
+worker. Let active jobs finish and investigate jobs with an uncertain outcome.
+On an idle worker, the uninstall plan identifies recognized macOS background
+services running as the dedicated worker user. After confirmation, voff
+stops enrollment and retires the verified user launchd domain before removing
+the account. An unknown process or job that might still be running blocks
+retirement.
 
 ### Clean reinstall from 0.1.12 on Mac4 and Mac2
 

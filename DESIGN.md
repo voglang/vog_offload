@@ -428,15 +428,18 @@ Worker uninstall retires the service account and its managed SSH access.
 Show the job data at stake and offer archive, permanent deletion, or
 cancellation. Default to a private archive in the invoking operator’s
 `~/voff-archive`. Let the operator choose another folder. Archive job
-records and workspace contents, and remove the worker’s installation
-and access configuration. Show the full destination before archiving
+records, workspace contents and the dedicated account's generated home
+directories. Retire recognized macOS user services after confirmation
+and a fresh check of the worker identity, leases and processes. Block on
+active or uncertain jobs and unexpected processes. Remove the worker’s
+installation and access configuration. Show the full destination before archiving
 and require explicit confirmation for permanent deletion. An interrupted
 retirement must retain the data needed to resume the confirmed operation.
 Submitter data belongs to the submitting user even on a self-offload host.
 
-The isolation smoke checks the identity
-of the running controller and verifies that it cannot read a synthetic
-owner-private file. Run the per-job isolation checks under that account.
+The worker controller reads the synthetic credential before and after the
+STANDARD isolation fixture. Verify separately at deployment that the
+dedicated account cannot read a synthetic file private to the host owner.
 
 A setup command starts with the role on the machine where the operator
 runs it, then names the action and, where needed, its object. For example,
@@ -559,8 +562,11 @@ and the Claude check for configured, granted callers.
 Isolation checks a job’s own workspace and a known sibling input through
 the deployed launcher. The watch check observes a quiet success and a job that emits output
 and fails. It recovers both terminal events from a saved cursor and
-verifies their identities on replay. Owner-home and control-directory checks are additional
-deployment acceptance criteria. Codex, GLM through Pi, and a provider group selection are planned.
+verifies their identities on replay. The STANDARD isolation smoke also checks
+that a child inherits the restrictions on sibling inputs, a synthetic host
+credential, and a controller marker. Deployment checks also cover filesystem
+permissions on a host owner’s private files. Codex, GLM through Pi, and a
+provider group selection are planned.
 
 Include checks for transport and worker identity, a small real build,
 dispatch and reconnect with verified collection and cleanup, concurrent
