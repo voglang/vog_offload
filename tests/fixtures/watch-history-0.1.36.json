@@ -1,0 +1,61 @@
+{
+  "receipt": {
+    "account": "fixture-account",
+    "diagnostic": "isolation fixture verification failed: an isolation marker was replaced during execution",
+    "event_history": {
+      "epoch": "105905cbe02f824232bfec3366cda0eaa0b1ef19a7dead27c16ee56cfd4f3726",
+      "events": [
+        {
+          "collected": false,
+          "exit_code": null,
+          "kind": "transition",
+          "observed_ms": 1796195138913,
+          "sequence": 1,
+          "signal": null,
+          "state": "staged"
+        },
+        {
+          "collected": false,
+          "exit_code": null,
+          "kind": "transition",
+          "observed_ms": 1796195138934,
+          "sequence": 2,
+          "signal": null,
+          "state": "running"
+        },
+        {
+          "collected": false,
+          "exit_code": 0,
+          "kind": "transition",
+          "observed_ms": 1796195138950,
+          "sequence": 3,
+          "signal": null,
+          "state": "uncertain"
+        }
+      ]
+    },
+    "exit_code": 0,
+    "id": "11111111111111111111111111111111",
+    "input": "alpha\n",
+    "invocations": 0,
+    "reason": "synthetic upgrade fixture",
+    "requested_by": null,
+    "staged_ms": 1796195138901,
+    "state": "uncertain",
+    "submitter": "fixture-user",
+    "topic": "legacy isolation",
+    "worker": "fixture-worker"
+  },
+  "staged_cursor": "00000000000000010c7756991da53963665c04e0f44d253a65d881cc5b12926e",
+  "stream_file": "b5137d4a54bf465748bf8497961fd96dd7d0da3a23e8d746b7acf51e610c0dd2.json",
+  "stream_state": {
+    "epoch": [
+      125, 87, 193, 42, 141, 249, 6, 112, 187, 157, 187, 248, 173, 115, 91, 25,
+      248, 21, 241, 242, 93, 255, 190, 200, 34, 135, 83, 183, 42, 24, 200, 103
+    ],
+    "head": "0000000000000003aa86ab6824720f815c22eedde9c4804d34c3ee0c4a31440d",
+    "sequence": 3
+  },
+  "terminal_cursor": "0000000000000003aa86ab6824720f815c22eedde9c4804d34c3ee0c4a31440d",
+  "uncertain_event_id": "0000000000000003aa86ab6824720f815c22eedde9c4804d34c3ee0c4a31440d"
+}

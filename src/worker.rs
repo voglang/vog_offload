@@ -2010,6 +2010,59 @@ printf 'voff-claude-profile-v1\n'
     }
 
     #[test]
+    fn watch_resumes_a_serialized_0_1_36_uncertain_event_and_appends_new_events() {
+        // Captured from f48541b with its original receipt writer and watch handler.
+        // Its uncertain transition retained the launcher's successful exit code.
+        let legacy: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/watch-history-0.1.36.json"))
+                .unwrap();
+        let fixture = Fixture::new();
+        let mut config = fixture.config();
+        config.account = legacy["receipt"]["account"].as_str().unwrap().into();
+        let streams = config.root.join("event-streams");
+        private_dir(&streams, true).unwrap();
+        publish_json(
+            &streams,
+            legacy["stream_file"].as_str().unwrap(),
+            "fixture.new",
+            &legacy["stream_state"],
+        )
+        .unwrap();
+        let control = config.control(ID);
+        private_dir(&control, true).unwrap();
+        write_receipt(&control, &legacy["receipt"]).unwrap();
+
+        let staged_cursor = &legacy["staged_cursor"];
+        let terminal_cursor = &legacy["terminal_cursor"];
+        let page = watch(&config, Some(staged_cursor));
+        assert_eq!(watch_kinds(&page), ["running", "uncertain"]);
+        let terminal = &page["events"][1];
+        assert_eq!(terminal["event_id"], legacy["uncertain_event_id"]);
+        assert_eq!(terminal.get("exit_code"), Some(&Value::Null));
+        assert_eq!(terminal.get("signal"), Some(&Value::Null));
+        assert_eq!(terminal["uncertainty_reason"], "isolation_marker_replaced");
+        assert_eq!(&page["next_cursor"], terminal_cursor);
+        assert!(watch_kinds(&watch(&config, Some(terminal_cursor))).is_empty());
+        assert_eq!(read_receipt(&config, ID).unwrap(), legacy["receipt"]);
+
+        dispatch(
+            &config,
+            &json!({
+                "v": 1, "op": "stage", "id": TOKEN, "topic": "after upgrade",
+                "reason": "synthetic job", "input": "alpha\n",
+            }),
+        )
+        .unwrap();
+        let resumed = watch(&config, Some(terminal_cursor));
+        assert_eq!(watch_kinds(&resumed), ["staged"]);
+        assert_eq!(resumed["events"][0]["job_id"], TOKEN);
+        assert_ne!(&resumed["next_cursor"], terminal_cursor);
+        let replay = watch(&config, Some(staged_cursor));
+        assert_eq!(watch_kinds(&replay), ["running", "uncertain", "staged"]);
+        assert_eq!(&replay["events"][1], terminal);
+    }
+
+    #[test]
     fn watch_keeps_transitions_when_stale_receipt_values_are_republished() {
         let fixture = Fixture::new();
         let config = fixture.stage();

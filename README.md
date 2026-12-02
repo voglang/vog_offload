@@ -128,7 +128,8 @@ saved cursor. If completion won the race, the receipt shows `completed`.
 After a disconnect you can safely repeat the cancellation.
 
 The controller stops the launcher and children in its process group.
-A workload that starts a daemon in another group can outlive that group.
+A child that starts another process group can survive cancellation. This
+can happen with a timeout wrapper as well as a daemon.
 If the controller cannot verify shutdown or the job's output pipes stay
 open after shutdown, the worker reports `uncertain`.
 

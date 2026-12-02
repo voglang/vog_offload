@@ -120,7 +120,7 @@ diagnosis and can already be discarded.
   observed native result as private evidence. Tests cover retained watch
   history, client views and the isolation fixture failure path.
 
-## Claude independent pass
+## Claude startup failure
 
 Result: `route-failed` at `c87f676`. The FGX Fable-high review produced
 no report. With the review still running, a separate worker probe and a
@@ -136,9 +136,54 @@ delays applying purchased credits. There is no evidence tying that
 incident to the CLI startup timeouts.
 
 Codex provided a same-family sanity pass and GLM an independent pass.
-Claude coverage remains outstanding. Resume with the same committed
-code once the FGX worker can report its Claude CLI version promptly.
+Claude coverage was outstanding at this point.
 
 The 0.1.37 build passed the macOS suite (325 tests passed, four ignored),
 formatting and Clippy. The release binary built. Live verification of
 the repaired controller requires worker reprovisioning.
+
+## Closing Claude independent pass
+
+Claude Code 2.1.334 recovered on FGX. Fable 5.2 at high effort reviewed
+`269f90f` through the voff Claude broker, using read-only tools on the
+committed snapshot. Job `a19dfec349524e8e8210c2bcbaf67b58` completed.
+The submitter verified the report and cleaned the worker workspace.
+The later Tailscale client diagnostic was outside that snapshot.
+
+1. **Controller qualification.** Capability-based provisioning retains
+   a compatible controller even when its bytes differ. Verified on FGX
+   that the installed controller reports 0.1.36 and rejects the new
+   lifecycle capability check. The reviewed provisioner will therefore
+   select replacement. No worker upgrade was applied during this review.
+   Rejected as a blocker for this FGX upgrade. Accepted-deferred for
+   future provisioner work: specify exact-build selection where required
+   and add reviewed migration paths when the GLM or Codex launcher
+   changes. Current provisioning refuses an unrecognized launcher.
+2. **Known pre-launch failure.** Accepted-deferred to the job recovery
+   contract. The detached controller can fail preparation before the
+   durable claim and spawn, yet the receipt records uncertainty. Split
+   an explicitly verified pre-launch rejection from the genuinely
+   unknown outcome in the protocol, then allow owner-directed disposal
+   for the former. Preserve the immutable dispatch and historical
+   receipt semantics. A missing field alone must not authorize a second
+   invocation on historical jobs.
+3. **Cancellation scope.** Accepted. README now states that ordinary
+   child process groups as well as daemons may survive cancellation.
+   Deferred broader supervision and a broker-mode cancellation smoke
+   to the cancellation work. PID alone is subject to reuse. A design
+   for post-crash diagnosis must bind the process identity to the host
+   boot, start time and controller evidence before acting on it. The
+   STANDARD smoke does not establish broker descendant placement.
+
+4. **Historical watch data.** Accepted-fixed. A literal stream, receipt
+   and cursors captured from the 0.1.36 writer now exercise a numeric
+   exit on an uncertain event. The current worker replays the same
+   ID with a null exit and signal, preserves the stored receipt, and
+   resumes from the old cursor after a new job publishes an event.
+
+Fable found no demonstrated authorization, profile-binding or credential
+defect within its inspection. Outstanding qualification includes broker
+process isolation, the shared worker UID, uncertainty recovery and live
+verification after provisioning. Other residual observations include
+the shared conflict code and absence of a nono binary digest in job
+receipts. These are limits on the assurances the review provides.
