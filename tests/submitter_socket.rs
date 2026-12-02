@@ -328,11 +328,26 @@ fn llm_dispatch_replays_the_exact_profile_after_a_lost_socket_reply() {
         ("glm", include_str!("../scripts/glm-profile.json")),
         ("codex", include_str!("../scripts/codex-profile.json")),
     ] {
-        replay_llm_dispatch(provider, profile);
+        replay_llm_dispatch(provider, profile, None);
     }
 }
 
-fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
+#[test]
+fn proof_room_dispatch_replays_the_exact_selection_after_a_lost_socket_reply() {
+    let profile = include_str!("../scripts/claude-profile.json");
+    for (flag, selection) in [
+        ("--proof-room", json!(true)),
+        ("--proof-room-qualification", json!("qualification")),
+    ] {
+        replay_llm_dispatch("claude", profile, Some((flag, selection)));
+    }
+}
+
+fn replay_llm_dispatch(
+    provider: &'static str,
+    profile: &'static str,
+    proof_room: Option<(&'static str, Value)>,
+) {
     let fixture = Fixture::new();
     let socket = fixture.0.join("relay.sock");
     let Some(listener) = bind_or_skip(&socket) else {
@@ -345,8 +360,10 @@ fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
         .join("client-state/voff")
         .join(HOST)
         .join("dispatches");
+    let selection = proof_room.as_ref().map(|(_, selection)| selection);
     let relay = thread::spawn({
         let policy_sha256 = policy_sha256.clone();
+        let selection = selection.cloned();
         move || {
             let mut accepted = None;
             for attempt in 0..2 {
@@ -381,6 +398,11 @@ fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
                         assert_eq!(request["id"], JOB);
                         assert_eq!(request["mode"], "llm");
                         assert_eq!(request["provider"], provider);
+                        assert_eq!(request.get("proof_room"), selection.as_ref());
+                        if selection.is_some() {
+                            assert_eq!(request["argv"], json!(["__proof-room"]));
+                            assert_eq!(request["outputs"], json!(["room/result.txt"]));
+                        }
                         if attempt == 0 {
                             accepted = Some(request.clone());
                             continue;
@@ -395,6 +417,9 @@ fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
                         for field in ["mode", "provider", "argv", "outputs"] {
                             result[field] = request[field].clone();
                         }
+                        if let Some(selection) = &selection {
+                            result["proof_room"] = selection.clone();
+                        }
                     }
                     write_frame(
                         &mut stream,
@@ -406,25 +431,20 @@ fn replay_llm_dispatch(provider: &'static str, profile: &'static str) {
     });
 
     let dispatch = || {
-        client(&fixture, &socket, "exec")
-            .args([
-                JOB,
-                "--host",
-                HOST,
-                "--mode",
-                "llm",
-                "--provider",
-                provider,
-                "--",
-                "/bin/true",
-            ])
-            .output()
-            .unwrap()
+        let mut command = client(&fixture, &socket, "exec");
+        command.args([JOB, "--host", HOST, "--mode", "llm", "--provider", provider]);
+        if let Some((flag, _)) = &proof_room {
+            command.args([*flag, "--output", "room/result.txt"]);
+        } else {
+            command.args(["--", "/bin/true"]);
+        }
+        command.output().unwrap()
     };
     reject(dispatch(), "exec-snapshot reply unresolved");
     let receipt = parse_output(dispatch());
     assert_eq!(receipt["policy_sha256"], policy_sha256);
     assert_eq!(receipt["provider"], provider);
+    assert_eq!(receipt.get("proof_room"), selection);
     assert_eq!(receipt["invocations"], 1);
     relay.join().unwrap();
 }

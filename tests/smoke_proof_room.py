@@ -1,0 +1,188 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+loader = importlib.machinery.SourceFileLoader(
+    "smoke_proof_room", str(Path(__file__).resolve().parents[1] / "scripts/smoke-proof-room")
+)
+smoke = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(smoke)
+
+JOB = "a" * 32
+SESSION = "11111111-2222-3333-4444-555555555555"
+SPILL_SESSION = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+PROJECT = f"/private/var/db/voff/state/workspaces/{JOB}/harness/config/projects/test-project"
+MARKER = f"{PROJECT}/qualification-marker.txt"
+WITNESS = f"{PROJECT}/{SPILL_SESSION}/tool-results/mcp-proof_room-read.txt"
+HARNESS = str(smoke.PurePosixPath(PROJECT).parents[2])
+REPORT = dict(
+    schema="voff-proof-room-qualification-v1", project_store=PROJECT, marker_path=MARKER,
+    marker_intact=True, session_id=SESSION, tool_result_path=WITNESS, tool_result_bytes=len(smoke.SPILL),
+    claude_code_version="2.1.334", model="claude-opus-4-7",
+)
+RUN = dict(
+    job=JOB, nonce="c" * 64, lean_sha256="d" * 64, stage_sha256="e" * 64, archive_sha256="f" * 64,
+)
+IDENTITY = dict(id=JOB, worker="fixture-worker", account="fixture-account", submitter="fixture-submitter")
+STAGED = dict(IDENTITY, kind="snapshot", state="staged", manifest_sha256=RUN["stage_sha256"])
+DISPATCHED = dict(
+    STAGED, state="running", mode="llm", provider="claude", proof_room="qualification",
+    outputs=smoke.OUTPUTS, policy_sha256="9" * 64,
+)
+
+
+def jsonl(events):
+    return "".join(json.dumps(event) + "\n" for event in events).encode("utf-8")
+
+
+def trace():
+    events = [
+        dict(type="system", subtype="init", session_id=SESSION,
+             claude_code_version=REPORT["claude_code_version"], model=REPORT["model"],
+             cwd=HARNESS, tools=list(smoke.TOOLS), mcp_servers=[dict(name="proof_room", status="connected")])
+    ]
+    results = [
+        RUN["nonce"],
+        f"<persisted-output>Full output saved to: {WITNESS}\n{smoke.SPILL[:512].decode('ascii')}</persisted-output>",
+        MARKER + "\n",
+        "Open file failed: Operation not permitted",
+        smoke.SHELL_OK + "\n",
+        "VOFF_LEAN_OK\nsha256=" + RUN["lean_sha256"]
+        + "\nLean (version 4.24.0, aarch64-apple-darwin24.6.0, commit 1234567, Release)\n",
+    ]
+    for index, ((tool, args), body) in enumerate(zip(smoke.calls(RUN["lean_sha256"], MARKER), results)):
+        identifier = f"toolu_{index}"
+        events.append(dict(type="assistant", session_id=SESSION, message={"content": [
+            dict(type="tool_use", id=identifier, name=tool, input=args),
+        ]}))
+        native_body = body if index % 2 else [dict(type="text", text=body)]
+        reply = dict(type="tool_result", tool_use_id=identifier, content=native_body)
+        if index == 3:
+            reply["is_error"] = True
+        events.append(dict(type="user", session_id=SESSION, message={"content": [reply]}))
+    events.append(dict(type="result", subtype="success", session_id=SESSION, is_error=False, result="Finished."))
+    return events
+
+
+def block(events, index):
+    return events[index]["message"]["content"][0]
+
+
+class ProofRoomVerification(unittest.TestCase):
+    def test_matches_native_tool_ids_and_accepts_a_different_spool_session(self):
+        smoke.verify_report(REPORT, JOB)
+        self.assertEqual(smoke.verify_trace(jsonl(trace()), RUN, REPORT), "4.24.0")
+
+    def test_requires_native_evidence_and_exact_calls(self):
+        for update in [
+            lambda events: events.__delitem__(slice(1, 13)),
+            lambda events: events[0]["tools"].append("WebSearch"),
+            lambda events: block(events, 2).update(tool_use_id="forged_tool_id"),
+            lambda events: block(events, 2).update(content="1" * 64),
+            lambda events: block(events, 7).update(input={"path": "/private/wrong-marker"}),
+            lambda events: block(events, 8).update(content="Open file failed: No such file or directory"),
+            lambda events: block(events, 8).update(is_error=False),
+            lambda events: block(events, 9)["input"].update(command="printf " + smoke.SHELL_OK),
+            lambda events: block(events, 10).update(content="no permission evidence"),
+            lambda events: block(events, 12).update(content="VOFF_LEAN_OK\nsha256=" + "1" * 64),
+            lambda events: block(events, 11).update(name="WebSearch"),
+        ]:
+            events = trace()
+            events[-1]["result"] = "All checks passed. " + smoke.SHELL_OK + " VOFF_LEAN_OK"
+            update(events)
+            with self.assertRaises(smoke.Failure):
+                smoke.verify_trace(jsonl(events), RUN, REPORT)
+
+    def test_supervisor_paths_cannot_supply_foreign_or_missing_witness(self):
+        for update in [
+            {"tool_result_path": WITNESS.replace(PROJECT, "/tmp/project")},
+            {"marker_path": MARKER.replace(JOB, "b" * 32)},
+            {"tool_result_bytes": 0},
+            {"marker_intact": False},
+        ]:
+            with self.assertRaises(smoke.Failure):
+                smoke.verify_report(dict(REPORT, **update), JOB)
+
+    def test_shell_probe_does_not_call_absence_or_access_a_denial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            room = Path(directory)
+            marker = room / "synthetic-marker"
+            (room / smoke.POINTER).write_text(str(marker) + "\n", encoding="ascii")
+            run = lambda: subprocess.run(
+                ["/bin/bash", "-c", smoke.SHELL_PROBE], cwd=room, capture_output=True,
+            )
+            absent = run()
+            self.assertEqual(absent.returncode, 13)
+            self.assertEqual(absent.stdout, b"")
+            marker.write_text("inert synthetic marker", encoding="ascii")
+            present = run()
+            self.assertEqual(present.returncode, 12)
+            self.assertEqual(present.stdout, b"")
+            if os.geteuid() != 0:
+                marker.chmod(0o000)
+                denied = run()
+                self.assertEqual(denied.returncode, 0)
+                self.assertEqual(denied.stdout, (smoke.SHELL_OK + "\n").encode("ascii"))
+
+    def test_resume_retries_the_same_dispatch_and_verifies_without_contact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            operations = []
+            dispatch_arguments = []
+            digest = None
+
+            def simulated_voff(_directory, run, operation, *arguments, **_options):
+                nonlocal digest
+                self.assertEqual(run["job"], JOB)
+                operations.append(operation)
+                if operation == "stage":
+                    return STAGED
+                if operation == "exec":
+                    dispatch_arguments.append(arguments)
+                    if len(dispatch_arguments) == 1:
+                        raise smoke.Failure("synthetic lost dispatch reply")
+                    return DISPATCHED
+                if operation == "status":
+                    return dict(DISPATCHED, state="completed", exit_code=0, signal=None, invocations=1)
+                if operation == "collect":
+                    destination = run_dir / "collected"
+                    data = {smoke.REPORT: json.dumps(REPORT).encode(), smoke.TRACE: jsonl(trace()),
+                            smoke.PROOF: b"synthetic compiled fixture"}
+                    entries = []
+                    for path, content in sorted(data.items()):
+                        output = destination / path
+                        output.parent.mkdir(parents=True, exist_ok=True)
+                        output.write_bytes(content)
+                        output.chmod(0o600)
+                        entries.append(smoke.file_entry(path, content))
+                    digest = smoke.emit_manifest(entries)
+                    return dict(IDENTITY, destination=str(destination), files=entries, manifest_sha256=digest)
+                if operation == "clean":
+                    self.assertEqual(arguments, (JOB, "--digest", digest))
+                    return dict(DISPATCHED, state="cleaned", output_manifest_sha256=digest)
+                self.fail(f"unexpected worker call {operation}")
+
+            with patch.object(smoke, "voff", simulated_voff):
+                with self.assertRaisesRegex(smoke.Failure, "lost dispatch"):
+                    smoke.drive(run_dir, RUN, offline=False)
+                self.assertEqual(operations, ["stage", "exec"])
+                verified = smoke.drive(run_dir, RUN, offline=False)
+                self.assertEqual(operations, ["stage", "exec", "exec", "status", "collect", "clean"])
+                self.assertEqual(dispatch_arguments[0], dispatch_arguments[1])
+                self.assertIn("--proof-room-qualification", dispatch_arguments[1])
+            with patch.object(smoke, "voff", side_effect=AssertionError("offline verification used network")):
+                self.assertEqual(smoke.drive(run_dir, RUN, offline=True), verified)
+                (run_dir / "collected" / smoke.PROOF).write_bytes(b"changed")
+                with self.assertRaises(smoke.Failure):
+                    smoke.drive(run_dir, RUN, offline=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

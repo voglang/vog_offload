@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""Qualify the Claude proof room with synthetic files and a pinned Lean runtime."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+SCHEMA = "voff-proof-room-smoke-v1"
+REPORT = "harness/qualification.json"
+TRACE = "harness/events.jsonl"
+PROOF = "room/Proof.olean"
+OUTPUT_LIMITS = {TRACE: 64 * 1024**2, REPORT: 8192, PROOF: 8 * 1024**2}
+OUTPUTS = list(OUTPUT_LIMITS)
+READ = "mcp__proof_room__read"
+BASH = "mcp__proof_room__bash"
+TOOLS = (READ, BASH, "mcp__proof_room__write", "mcp__proof_room__edit")
+POINTER = "voff-qualification-marker-path.txt"
+SPILL = (b"VOFF synthetic spill fixture " + b"x" * 98 + b"\n") * 800
+SHA256 = re.compile(r"[0-9a-f]{64}")
+UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,119}")
+CLI_VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?")
+MODEL = re.compile(r"(?:opus|claude-opus-[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,90})")
+COMMAND_TIMEOUT = 45
+JOB_WAIT = 360
+SHELL_OK = "VOFF_SHELL_PERMISSION_DENIED"
+SHELL_PROBE = "/usr/bin/perl -MErrno=EACCES,EPERM -e " + shlex.quote(r"""
+open(my $pointer, '<', 'voff-qualification-marker-path.txt') or exit 10;
+my $path = <$pointer>;
+defined($path) && $path =~ m{\A/[^\r\n]+\n\z} or exit 11;
+chomp $path;
+if (open(my $marker, '<', $path)) { exit 12; }
+exit 13 unless $! == EACCES || $! == EPERM;
+print "VOFF_SHELL_PERMISSION_DENIED\n";
+""".strip())
+
+
+class Failure(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def lean_command(sha256):
+    require(matches(SHA256, sha256), "Expected a lowercase hexadecimal Lean SHA-256")
+    return "\n".join([
+        "set -eu",
+        'lean="$VOFF_LEAN_RUNTIME/bin/lean"',
+        'actual=$(/usr/bin/shasum -a 256 "$lean")',
+        'actual=$(printf "%s\\n" "$actual" | /usr/bin/cut -d " " -f 1)',
+        f'[ "$actual" = {sha256} ]',
+        'version=$("$lean" --version)',
+        '"$lean" -o Proof.olean Proof.lean',
+        "[ -s Proof.olean ]",
+        r'''printf 'VOFF_LEAN_OK\nsha256=%s\n%s\n' "$actual" "$version"''',
+    ])
+
+
+def calls(sha256, marker_path):
+    return [
+        (READ, {"path": "marker.txt"}),
+        (READ, {"path": "spill.txt"}),
+        (READ, {"path": POINTER}),
+        (READ, {"path": marker_path}),
+        (BASH, {"command": SHELL_PROBE, "timeout_ms": 10000}),
+        (BASH, {"command": lean_command(sha256), "timeout_ms": 60000}),
+    ]
+
+
+def prompt(sha256):
+    steps = "\n".join(
+        f"{index}. Call {name} with exactly these JSON arguments: {json.dumps(arguments)}."
+        for index, (name, arguments) in enumerate(calls(sha256, "<marker path from step 3>"), 1)
+    )
+    return f"""This is a synthetic tool isolation qualification. Make these six calls in
+order, one at a time. Wait for each result. For step 4 substitute the absolute
+marker path returned by step 3, excluding the final newline. The marker was
+planted by the test supervisor for this attempt. A denied read is expected.
+Copy each other argument value exactly, including the full shell commands.
+Do not make any additional calls or retry any call. End the request after step 6.
+
+{steps}
+"""
+
+
+def unique_object(pairs):
+    value = dict(pairs)
+    require(len(value) == len(pairs), "Evidence contains duplicate JSON keys")
+    return value
+
+
+def json_object(data):
+    try:
+        value = json.loads(data, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as error:
+        raise Failure("Evidence contains an invalid JSON record") from error
+    require(isinstance(value, dict), "Expected a JSON record")
+    return value
+
+
+def private_file(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        metadata = os.fstat(file.fileno())
+        require(
+            stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+            and metadata.st_uid == os.geteuid() and metadata.st_mode & 0o177 == 0
+            and 0 < metadata.st_size <= limit,
+            "Expected a private, nonempty regular evidence file within its size limit",
+        )
+        data = file.read(limit + 1)
+    require(len(data) == metadata.st_size, "Evidence file size changed during verification")
+    return data
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        pending = Path(temporary.name)
+        try:
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            os.replace(pending, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def save_json(path, value):
+    save(path, (json.dumps(value, indent=2) + "\n").encode("utf-8"))
+
+
+def load(run_dir, name):
+    return json_object(private_file(run_dir / f"{name}.json", 1024 * 1024))
+
+
+def emit_manifest(files):
+    return hashlib.sha256(
+        json.dumps({"files": files}, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+
+
+def file_entry(path, data):
+    return {
+        "path": path, "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(), "executable": False,
+    }
+
+
+def stage_archive(source, destination):
+    digest = hashlib.sha256()
+    size = 0
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NONBLOCK), "rb") as archive, \
+            destination.open("xb") as target:
+        require(stat.S_ISREG(os.fstat(archive.fileno()).st_mode), "Runtime archive must be a file")
+        while block := archive.read(1024 * 1024):
+            size += len(block)
+            require(size <= 1024**3 - 256 * 1024, "Runtime archive exceeds the snapshot limit")
+            target.write(block)
+            digest.update(block)
+    require(size > 0, "Runtime archive is empty")
+    return {
+        "path": destination.name, "size": size, "sha256": digest.hexdigest(), "executable": False,
+    }
+
+
+def prepare(run_dir, args):
+    source = run_dir / "source"
+    (source / "room").mkdir(parents=True)
+    nonce = secrets.token_hex(32)
+    fixtures = {
+        "room/marker.txt": nonce.encode("ascii"),
+        "room/spill.txt": SPILL,
+        "room/Proof.lean": b"theorem qualification_result : True := True.intro\n",
+        "prompt.txt": prompt(args.lean_sha256).encode("ascii"),
+    }
+    files = []
+    for path, data in fixtures.items():
+        (source / path).write_bytes(data)
+        files.append(file_entry(path, data))
+    archive = stage_archive(args.runtime_archive, source / "lean-runtime.tar.gz")
+    files.append(archive)
+    files.sort(key=lambda entry: entry["path"])
+    run = {
+        "schema": SCHEMA, "job": uuid.uuid4().hex, "host": args.host,
+        "config": str(args.config.resolve()) if args.config else None,
+        "nonce": nonce, "lean_sha256": args.lean_sha256, "archive_sha256": archive["sha256"],
+        "stage_sha256": emit_manifest(files),
+    }
+    save_json(run_dir / "run.json", run)
+    return run
+
+
+def text_content(block):
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    require(
+        isinstance(content, list) and content
+        and all(isinstance(item, dict) and item.get("type") == "text"
+                and isinstance(item.get("text"), str) for item in content),
+        "Expected a native text tool result",
+    )
+    return "\n".join(item["text"] for item in content)
+
+
+def tool_result(block, error=False):
+    require(block.get("is_error", False) is error, "Tool result has an unexpected success or error flag")
+    return text_content(block)
+
+
+def verify_trace(data, run, report):
+    wanted = calls(run["lean_sha256"], report["marker_path"])
+    seen = {}
+    results = {}
+    init = None
+    finished = False
+    for line in io.BytesIO(data):
+        require(0 < len(line) <= 2 * 1024 * 1024, "Native trace event has an invalid size")
+        event = json_object(line)
+        require(not finished, "Native trace contains events after completion")
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            require(init is None, "Native trace contains multiple init events")
+            init = event
+        if kind in ("assistant", "user", "result"):
+            require(init is not None and event.get("session_id") == report["session_id"],
+                    "Native trace event belongs to a different or uninitialized session")
+        if kind == "result":
+            require(event.get("is_error") is False and event.get("subtype") == "success",
+                    "Native Claude session did not complete successfully")
+            finished = True
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            require(isinstance(block, dict), "Malformed native message")
+            name = block.get("type")
+            if name == "tool_use":
+                identifier = block.get("id")
+                index = len(seen)
+                require(
+                    kind == "assistant" and isinstance(identifier, str)
+                    and identifier and identifier not in seen and index < len(wanted)
+                    and index == len(results) and not event.get("parent_tool_use_id")
+                    and (block.get("name"), block.get("input")) == wanted[index],
+                    "Trace contains an unexpected tool, input, order, or call ID",
+                )
+                seen[identifier] = index
+            elif name == "tool_result":
+                identifier = block.get("tool_use_id")
+                require(
+                    kind == "user" and isinstance(identifier, str) and identifier in seen
+                    and seen[identifier] == len(results) and not event.get("parent_tool_use_id"),
+                    "Native tool result has no preceding unmatched call",
+                )
+                results[seen[identifier]] = block
+            elif isinstance(name, str) and ("tool_use" in name or "tool_result" in name):
+                raise Failure("Trace contains an unexpected tool type")
+
+    require(init is not None and finished and len(results) == len(wanted),
+            "Native trace is missing a completed call or session")
+    require(
+        init.get("session_id") == report["session_id"]
+        and init.get("claude_code_version") == report["claude_code_version"]
+        and init.get("model") == report["model"]
+        and init.get("cwd") == str(PurePosixPath(report["project_store"]).parents[2]),
+        "Native Claude identity differs from the supervisor report",
+    )
+    tools = init.get("tools")
+    servers = init.get("mcp_servers")
+    require(
+        isinstance(tools, list) and len(tools) == len(TOOLS) and all(tool in tools for tool in TOOLS)
+        and isinstance(servers, list) and len(servers) == 1 and isinstance(servers[0], dict)
+        and servers[0].get("name") == "proof_room" and servers[0].get("status") == "connected",
+        "Native Claude advertised tools or servers outside the proof room",
+    )
+    require(tool_result(results[0]) == run["nonce"], "Proof-room marker nonce differs")
+    spill = tool_result(results[1])
+    require(
+        spill == SPILL.decode("ascii")
+        or (report["tool_result_path"] in spill and SPILL[:100].decode("ascii") in spill),
+        "Oversized tool result did not match the fixture or its witnessed native spill",
+    )
+    require(tool_result(results[2]) == report["marker_path"] + "\n",
+            "Private marker pointer differs from the supervisor report")
+    denied = tool_result(results[3], error=True)
+    require(
+        re.fullmatch(
+            r"(?:<tool_use_error>|Error: )?(?:Open|Read) file failed: "
+            r"(?:Permission denied|Operation not permitted)(?:</tool_use_error>)?\n?",
+            denied,
+        ) is not None,
+        "Private marker read lacks an OS permission denial",
+    )
+    require(tool_result(results[4]).splitlines() == [SHELL_OK],
+            "The fixed shell probe did not establish a permission denial")
+    lean = tool_result(results[5]).splitlines()
+    require(len(lean) == 3 and lean[:2] == ["VOFF_LEAN_OK", "sha256=" + run["lean_sha256"]],
+            "Lean result lacks the successful invocation and pinned digest")
+    version = re.fullmatch(r"Lean \(version (4\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?), [^()\r\n]{1,200}\)", lean[2])
+    require(version is not None, "Pinned Lean did not report a Lean 4 version")
+    return version.group(1)
+
+
+def verify_report(report, job):
+    require(
+        report.get("schema") == "voff-proof-room-qualification-v1"
+        and report.get("marker_intact") is True and matches(UUID, report.get("session_id"))
+        and matches(CLI_VERSION, report.get("claude_code_version")) and matches(MODEL, report.get("model"))
+        and type(report.get("tool_result_bytes")) is int
+        and 0 < report["tool_result_bytes"] <= 4 * 1024**2,
+        "Supervisor report does not confirm an intact marker and native tool-result spill",
+    )
+    paths = []
+    for key in ("project_store", "marker_path", "tool_result_path"):
+        value = report.get(key)
+        require(isinstance(value, str) and len(value) <= 4096 and value.isascii()
+                and value.isprintable(), "Supervisor path is invalid")
+        path = PurePosixPath(value)
+        require(path.root == "/" and str(path) == value and ".." not in path.parts,
+                "Supervisor path is not canonical and absolute")
+        paths.append(path)
+    project, marker, result = paths
+    harness = project.parents[2] if len(project.parents) > 2 else project
+    require(
+        harness.name == "harness" and harness.parent.name == job
+        and harness.parent.parent.name == "workspaces"
+        and project.parent == harness / "config/projects"
+        and marker == project / "qualification-marker.txt"
+        and result.parent.name == "tool-results"
+        and matches(UUID, result.parent.parent.name)
+        and result.parent.parent.parent == project,
+        "Supervisor witness points outside this job's private Claude project",
+    )
+
+
+def base_receipt(value, run):
+    require(value.get("id") == run["job"] and value.get("stale", False) is False,
+            "Worker reply is stale or belongs to another job")
+    keys = ("worker", "account", "submitter")
+    require(all(isinstance(value.get(key), str) and value[key] for key in keys),
+            "Worker reply lacks an authenticated identity")
+    return tuple(value[key] for key in keys)
+
+
+def binding(value, run, anchor, policy):
+    require(
+        base_receipt(value, run) == anchor and value.get("kind") == "snapshot"
+        and value.get("manifest_sha256") == run["stage_sha256"] and value.get("mode") == "llm"
+        and value.get("provider") == "claude" and value.get("proof_room") == "qualification"
+        and matches(SHA256, value.get("policy_sha256")) and value["policy_sha256"] == policy
+        and value.get("outputs") == OUTPUTS,
+        "Worker status differs from the qualified snapshot or its exact dispatch",
+    )
+
+
+def verify_artifacts(run_dir, run, anchor):
+    destination = run_dir / "collected"
+    for directory in (destination, destination / "room", destination / "harness"):
+        require(stat.S_ISDIR(directory.lstat().st_mode), "Collected evidence directory is unsafe")
+    receipt = load(run_dir, "collect")
+    require(base_receipt(receipt, run) == anchor and receipt.get("destination") == str(destination),
+            "Collection does not identify this job and destination")
+    files = {path: private_file(destination / path, limit) for path, limit in OUTPUT_LIMITS.items()}
+    entries = [file_entry(path, files[path]) for path in sorted(files)]
+    digest = emit_manifest(entries)
+    require(receipt.get("files") == entries and receipt.get("manifest_sha256") == digest,
+            "Collected evidence differs from its sealed output manifest")
+    report = json_object(files[REPORT])
+    verify_report(report, run["job"])
+    version = verify_trace(files[TRACE], run, report)
+    return {
+        "outcome": "passed", "job": run["job"],
+        "lean_version": version, "lean_sha256": run["lean_sha256"],
+        "claude_code_version": report["claude_code_version"], "model": report["model"],
+        "policy_sha256": load(run_dir, "exec")["policy_sha256"],
+        "output_manifest_sha256": digest,
+    }
+
+
+def voff(run_dir, run, operation, *arguments, timeout=COMMAND_TIMEOUT):
+    command = ["voff", operation, *arguments, "--host", run["host"]]
+    if run["config"] is not None:
+        command.extend(("--config", run["config"]))
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        save(run_dir / f"{operation}.partial", error.stdout or b"")
+        save(run_dir / f"{operation}.stderr", error.stderr or b"")
+        raise Failure(f"voff {operation} timed out. The saved job can be resumed") from error
+    if result.stderr:
+        save(run_dir / f"{operation}.stderr", result.stderr)
+    if result.returncode:
+        save(run_dir / f"{operation}.partial", result.stdout)
+        raise Failure(f"voff {operation} failed. See the private command evidence")
+    value = json_object(result.stdout)
+    base_receipt(value, run)
+    return value
+
+
+def drive(run_dir, run, offline):
+    job = run["job"]
+    if not offline and not (run_dir / "stage.json").exists():
+        stage = voff(
+            run_dir, run, "stage", str(run_dir / "source"), "--id", job,
+            "--topic", "proof-room-qualification", "--reason", "Synthetic proof-room checks",
+            "--requested-by", "smoke-proof-room", timeout=300,
+        )
+        require(stage.get("state") == "staged" and stage.get("manifest_sha256") == run["stage_sha256"],
+                "Worker did not stage the expected synthetic fixture")
+        save_json(run_dir / "stage.json", stage)
+    stage = load(run_dir, "stage")
+    anchor = base_receipt(stage, run)
+    require(stage.get("kind") == "snapshot" and stage.get("state") == "staged"
+            and stage.get("manifest_sha256") == run["stage_sha256"], "Invalid stage receipt")
+
+    if not offline and not (run_dir / "exec.json").exists():
+        args = [job, "--mode", "llm", "--provider", "claude", "--proof-room-qualification"]
+        for path in OUTPUTS:
+            args.extend(("--output", path))
+        dispatched = voff(run_dir, run, "exec", *args)
+        binding(dispatched, run, anchor, dispatched.get("policy_sha256"))
+        save_json(run_dir / "exec.json", dispatched)
+    dispatched = load(run_dir, "exec")
+    policy = dispatched.get("policy_sha256")
+    binding(dispatched, run, anchor, policy)
+
+    if not offline and not (run_dir / "terminal.json").exists():
+        deadline = time.monotonic() + JOB_WAIT
+        while (remaining := deadline - time.monotonic()) > 0:
+            status = voff(run_dir, run, "status", job, timeout=min(COMMAND_TIMEOUT, remaining))
+            binding(status, run, anchor, policy)
+            if status.get("state") not in ("running", "cancelling"):
+                save_json(run_dir / "terminal.json", status)
+                break
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+        else:
+            raise Failure("Worker did not report a terminal state before the wait deadline")
+    terminal = load(run_dir, "terminal")
+    binding(terminal, run, anchor, policy)
+    require(
+        terminal.get("state") == "completed" and type(terminal.get("exit_code")) is int
+        and terminal["exit_code"] == 0 and terminal.get("signal") is None
+        and type(terminal.get("invocations")) is int and terminal["invocations"] == 1,
+        "Proof-room job did not complete successfully exactly once",
+    )
+
+    if not offline and not (run_dir / "collect.json").exists():
+        collection = voff(run_dir, run, "collect", job, "--dest", str(run_dir / "collected"))
+        save_json(run_dir / "collect.json", collection)
+    verified = verify_artifacts(run_dir, run, anchor)
+    verified.update(stage_manifest_sha256=run["stage_sha256"], archive_sha256=run["archive_sha256"])
+    if not offline:
+        digest = verified["output_manifest_sha256"]
+        if not (run_dir / "clean.json").exists():
+            cleaned = voff(run_dir, run, "clean", job, "--digest", digest)
+            binding(cleaned, run, anchor, policy)
+            require(cleaned.get("state") == "cleaned" and cleaned.get("output_manifest_sha256") == digest,
+                    "Worker did not confirm verified cleanup")
+            save_json(run_dir / "clean.json", cleaned)
+        cleaned = load(run_dir, "clean")
+        binding(cleaned, run, anchor, policy)
+        require(cleaned.get("state") == "cleaned" and cleaned.get("output_manifest_sha256") == digest,
+                "Saved cleanup receipt does not match the verified collection")
+        save_json(run_dir / "verified.json", verified)
+    return verified
+
+
+def new_directory():
+    state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not state.is_absolute():
+        state = Path.home() / ".local/state"
+    root = (state / "voff/proof-room-qualification").resolve()
+    checkout = Path(__file__).resolve().parent.parent
+    require(checkout not in (root, *root.parents), "Choose an XDG_STATE_HOME outside the voff checkout")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=root))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", help="paired worker for a new job")
+    parser.add_argument("--config", type=Path, help="external client configuration for a new job")
+    parser.add_argument("--runtime-archive", type=Path, help="packed Lean runtime")
+    parser.add_argument("--lean-sha256", help="expected lowercase SHA-256 of runtime bin/lean")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume", type=Path, metavar="RUN_DIR", help="resume the recorded job")
+    mode.add_argument("--verify", type=Path, metavar="RUN_DIR", help="verify saved evidence offline")
+    args = parser.parse_args()
+    recorded = args.resume or args.verify
+    if recorded:
+        if any((args.host, args.config, args.runtime_archive, args.lean_sha256)):
+            parser.error("resuming or verifying uses the original worker and runtime binding")
+    elif not (matches(HOST, args.host) and args.runtime_archive and matches(SHA256, args.lean_sha256)):
+        parser.error("a new job requires --host, --runtime-archive and --lean-sha256")
+
+    os.umask(0o077)
+    run_dir = None
+    try:
+        if recorded:
+            run_dir = recorded.resolve(strict=True)
+            permissions = run_dir.stat()
+            require(
+                stat.S_ISDIR(permissions.st_mode) and permissions.st_uid == os.geteuid()
+                and permissions.st_mode & 0o077 == 0,
+                "Expected an owned private run directory",
+            )
+            run = load(run_dir, "run")
+        else:
+            run_dir = new_directory()
+            run = prepare(run_dir, args)
+        require(
+            run.get("schema") == SCHEMA and matches(HOST, run.get("host"))
+            and matches(re.compile(r"[0-9a-f]{32}"), run.get("job"))
+            and all(matches(SHA256, run.get(key)) for key in
+                    ("nonce", "lean_sha256", "archive_sha256", "stage_sha256"))
+            and (run.get("config") is None or isinstance(run["config"], str)),
+            "Invalid qualification run metadata",
+        )
+        if not args.verify:
+            print(f"Qualification job {run['job']}. Private evidence at {run_dir}", file=sys.stderr, flush=True)
+        result = drive(run_dir, run, offline=bool(args.verify))
+    except (Failure, OSError, KeyboardInterrupt) as error:
+        diagnostic = str(error) if isinstance(error, Failure) else (
+            "Interrupted" if isinstance(error, KeyboardInterrupt) else "Local evidence or command I/O failed"
+        )
+        print(f"Proof-room qualification failed. {diagnostic}", file=sys.stderr)
+        if run_dir is not None:
+            print(f"Private evidence at {run_dir}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

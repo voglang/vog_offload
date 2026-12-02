@@ -921,7 +921,8 @@ controller_status() {
                 "$installed_binary" __check-isolation-markers >/dev/null 2>&1 &&
                 "$installed_binary" __check-standard-native-toolchain >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-lifecycle-recovery >/dev/null 2>&1 &&
-                "$installed_binary" __check-discard-failed-snapshot >/dev/null 2>&1; then
+                "$installed_binary" __check-discard-failed-snapshot >/dev/null 2>&1 &&
+                "$installed_binary" __check-proof-room >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -1574,6 +1575,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support the updated job lifecycle'
     "$stage/voff" __check-discard-failed-snapshot >/dev/null 2>&1 ||
         fail 'the supplied controller does not support discarding failed snapshots'
+    "$stage/voff" __check-proof-room >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support Claude proof rooms'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"

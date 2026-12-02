@@ -81,6 +81,7 @@ pub(super) fn monitor<'a>(
     id: &str,
     submitter: &str,
     launcher: &mut Child,
+    proof_room: bool,
     logs_drained: impl Fn() -> bool,
 ) -> Result<Option<ObservedExit<'a>>, String> {
     let group = libc::pid_t::try_from(launcher.id())
@@ -94,6 +95,7 @@ pub(super) fn monitor<'a>(
     let mut cancelling_since: Option<Instant> = None;
     let mut forced = false;
     let mut stopped = false;
+    let mut proof_cleanup_since: Option<Instant> = None;
     let record_uncertain = |reason, detail: Option<&str>| {
         let registry = registry(config)?;
         let mut receipt = owned_receipt(config, submitter, id)?;
@@ -155,10 +157,25 @@ pub(super) fn monitor<'a>(
                 forced = true;
             }
         }
+        if proof_room && launcher_exited && !cancelling && proof_cleanup_since.is_none() {
+            // The managed proof supervisor's exit completes the workload.
+            // Its tool descendants must stop before we publish or collect.
+            if let Err(error) = request_stop(group, libc::SIGKILL) {
+                return record_uncertain(
+                    Uncertainty::ProcessGroupStopFailed,
+                    Some(&format!("could not stop proof-room descendants: {error}")),
+                );
+            }
+            proof_cleanup_since = Some(Instant::now());
+        }
         // The launcher can exit and close every pipe while a child keeps
         // working. Keep its PID reserved until the group has stopped so a
         // concurrent cancellation can still signal the same group.
-        let ready_to_check_group = if cancelling { forced } else { drained };
+        let ready_to_check_group = if cancelling {
+            forced
+        } else {
+            drained || proof_cleanup_since.is_some()
+        };
         if launcher_exited && !stopped && ready_to_check_group {
             match group_stopped(group) {
                 Ok(confirmed) => stopped = confirmed,
@@ -179,6 +196,16 @@ pub(super) fn monitor<'a>(
                 };
                 return record_uncertain(reason, None);
             }
+        }
+
+        if !cancelling
+            && !(stopped && drained)
+            && proof_cleanup_since.is_some_and(|started| started.elapsed() >= STOP_LIMIT)
+        {
+            return record_uncertain(
+                Uncertainty::ProcessGroupStopFailed,
+                Some("proof-room descendants or logs remained open after supervisor exit"),
+            );
         }
 
         if stopped && drained {

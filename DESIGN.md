@@ -318,6 +318,23 @@ proxy. Its policy inspector allows that host on port 8443, for example.
 The endpoint check and the credential injection rule both restrict the
 authorized model request to `POST /v1/messages`.
 
+### Claude proof rooms
+
+An experiment may require a prover to work with Lean while its own Claude
+project store stays private. A proof-room dispatch selects a worker-owned
+launcher. Claude receives the prompt and broker connection in a fresh
+harness directory. Its entire tool inventory consists of four MCP tools
+for reading, writing, editing and running shell commands. Those operations
+execute in a separate offline nono process with a writable room and
+read-only Lean runtime. Shell descendants inherit the tool sandbox.
+
+The synthetic qualification pairs a successful room read and compilation
+with permission denials from both the file reader and a shell descendant
+against the same private marker. The supervisor checks the marker and
+witnesses a native oversized tool result in the job's Claude project
+store while Claude is running. The submitter checks the native tool calls,
+results, compiler pin, and collected artifacts before requesting cleanup.
+
 ### Future experiment-specific controls
 
 A later iteration can expose per-experiment overrides in the submitter

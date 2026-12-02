@@ -275,6 +275,32 @@ After a lost dispatch reply, repeat the original `voff exec` command
 with the same job ID. The receipt identifies the accepted profile by
 `policy_sha256`.
 
+## Run an isolated Claude proof room
+
+Experiments that prohibit access to Claude's own project store can select
+`--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.40
+or later and authorize the submitter for Claude. Stage the prompt as
+`prompt.txt`, proof sources under `room/`, and the pinned toolchain as
+`lean-runtime/` or `lean-runtime.tar.gz` at the snapshot root. The room
+is the working directory for model tools.
+
+```sh
+voff exec "$job" --host "$worker" --mode llm --provider claude \
+  --proof-room --output room/Proof.lean
+```
+
+Qualify the installed worker before using it for a measured run. Supply
+the SHA-256 of the pinned `bin/lean` executable and the runtime archive.
+
+```sh
+scripts/smoke-proof-room --host "$worker" --runtime-archive "$archive" \
+  --lean-sha256 "$compiler_sha256"
+```
+
+The smoke records the receipt directory. Use `scripts/smoke-proof-room
+--resume DIR` after interruption or `scripts/smoke-proof-room --verify DIR`
+to recheck collected evidence offline.
+
 ## Enable GLM through Pi on a worker
 
 Install Pi and Node in a shared location on the Mac worker. Use a Z.ai

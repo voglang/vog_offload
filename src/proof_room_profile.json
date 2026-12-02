@@ -1,0 +1,40 @@
+{
+  "meta": {
+    "name": "voff-proof-room-tools",
+    "description": "Offline proof-room tool process with a staged Lean runtime"
+  },
+  "groups": {
+    "include": ["deny_keychains_macos"],
+    "exclude": [
+      "system_read_macos",
+      "system_read_linux_core",
+      "system_write_macos",
+      "system_write_linux",
+      "user_tools",
+      "homebrew_macos",
+      "homebrew_linux"
+    ]
+  },
+  "filesystem": {
+    "read": [
+      "/bin",
+      "/usr/bin",
+      "/usr/lib",
+      "/usr/libexec",
+      "/usr/share",
+      "/System/Library",
+      "/System/Cryptexes",
+      "/private/var/db/dyld"
+    ],
+    "allow_file": ["/dev/null"],
+    "read_file": ["/dev/urandom"]
+  },
+  "security": {
+    "signal_mode": "isolated",
+    "process_info_mode": "isolated",
+    "ipc_mode": "shared_memory_only",
+    "capability_elevation": false
+  },
+  "workdir": {"access": "none"},
+  "network": {"block": true}
+}

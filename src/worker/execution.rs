@@ -3,6 +3,7 @@ use super::{
     isolation, owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot,
     stage_lock, standard_profile, sync_dir, Config,
 };
+use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::uncertainty::Reason as Uncertainty;
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
@@ -477,6 +478,7 @@ pub(super) fn launch(
         "outputs",
         "profile",
         isolation::SIBLING,
+        proof_room_dispatch::FIELD,
     ];
     if request
         .as_object()
@@ -490,6 +492,10 @@ pub(super) fn launch(
         return Err(format!(
             "snapshot execution request excluding profile exceeds {DISPATCH_LIMIT} bytes"
         ));
+    }
+    let proof_room = ProofRoom::parse(request)?;
+    if proof_room.is_some() && request.get(isolation::SIBLING).is_some() {
+        return Err("proof-room execution cannot use isolation-smoke fixtures".into());
     }
     if owned_receipt(config, &submitter.name, id)?["kind"] != "snapshot" {
         return Err("dispatch requires an owned snapshot job".into());
@@ -511,9 +517,12 @@ pub(super) fn launch(
         if receipt.get(isolation::SIBLING) != request.get(isolation::SIBLING) {
             return Err("conflict: snapshot isolation sibling changed".into());
         }
+        if receipt.get(proof_room_dispatch::FIELD) != request.get(proof_room_dispatch::FIELD) {
+            return Err("conflict: snapshot proof-room option changed".into());
+        }
         let pinned = Route::parse(&receipt)?.pinned();
         match (receipt.get(pinned.receipt_field), request.get("profile")) {
-            (None, None) => {}
+            (None, None) if proof_room.is_none() => {}
             (Some(pinned), Some(Value::String(profile)))
                 if pinned == true
                     && receipt["policy_sha256"] == crate::digest(profile.as_bytes())? => {}
@@ -538,6 +547,9 @@ pub(super) fn launch(
     })?;
     let digest = route.admit(profile)?;
     snapshot::verify_workspace(config, &submitter.name, id, None)?;
+    if proof_room.is_some() {
+        crate::proof_room::validate(&config.workspace(id))?;
+    }
     let installation = Installation::load(config, route)?;
     if request.get(isolation::SIBLING).is_some() {
         isolation::admit(config, &submitter.name, id, request)?;
@@ -564,6 +576,9 @@ pub(super) fn launch(
     if let Some(sibling) = request.get(isolation::SIBLING) {
         receipt[isolation::SIBLING] = sibling.clone();
     }
+    if let Some(selection) = proof_room {
+        receipt[proof_room_dispatch::FIELD] = selection.wire_value();
+    }
     receipt["mode"] = json!(mode);
     receipt["argv"] = json!(spec.argv);
     receipt["outputs"] = json!(spec.outputs);
@@ -580,6 +595,12 @@ pub(super) fn launch(
 pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Command, CommandError> {
     let route = Route::parse(receipt)?;
     let spec = Spec::parse(receipt)?;
+    let proof_room = ProofRoom::parse(receipt)?;
+    if proof_room.is_some() && receipt.get(isolation::SIBLING).is_some() {
+        return Err("proof-room execution cannot use isolation-smoke fixtures"
+            .to_owned()
+            .into());
+    }
     let submitter = field(receipt, "submitter")?;
     snapshot::verify_workspace(config, submitter, id, None)?;
     let pinned = route.pinned();
@@ -587,7 +608,7 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
         Some(value) if value == true => {
             Some(pinned.verify(&config.control(id), field(receipt, "policy_sha256")?)?)
         }
-        None if route == Route::Claude => None,
+        None if route == Route::Claude && proof_room.is_none() => None,
         _ if route == Route::Standard => {
             return Err("legacy standard dispatch has no pinned submitter profile"
                 .to_owned()
@@ -612,6 +633,17 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
         });
     }
     installation.preflight(route, profile.as_deref())?;
+    if let Some(selection) = proof_room {
+        let profile = profile
+            .as_deref()
+            .ok_or("missing pinned proof-room profile".to_owned())?;
+        return Ok(crate::proof_room::command(
+            &config.workspace(id),
+            &installation.launcher,
+            profile,
+            selection == ProofRoom::Qualification,
+        )?);
+    }
     let mut command = Command::new(installation.launcher);
     command.arg(config.workspace(id));
     if let Some(profile) = profile {

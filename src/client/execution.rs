@@ -4,6 +4,7 @@ use super::{
     snapshot::{authenticated_route, authenticated_submitter, control_request, validate_id},
     ssh_command, storage_root, Configured, Route,
 };
+use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
     prepare, validate_manifest, validate_paths, Entry, Manifest, MAX_MANIFEST_BYTES,
     MAX_OUTPUT_CHUNK,
@@ -80,13 +81,8 @@ pub(super) fn control(
 pub(crate) fn execute(
     config: Option<&Path>,
     host: Option<&str>,
-    id: &str,
-    mode: &str,
-    provider: Option<&str>,
-    outputs: &[&str],
-    argv: &[String],
+    request: Value,
 ) -> Result<(), String> {
-    let request = exec_request(id, mode, provider, outputs, argv)?;
     let Configured {
         route, state_dir, ..
     } = resolve_config(config, host)?;
@@ -103,6 +99,17 @@ pub(super) fn exec_request(
     outputs: &[&str],
     argv: &[String],
 ) -> Result<Value, String> {
+    exec_request_with_proof_room(id, mode, provider, outputs, argv, None)
+}
+
+pub(crate) fn exec_request_with_proof_room(
+    id: &str,
+    mode: &str,
+    provider: Option<&str>,
+    outputs: &[&str],
+    argv: &[String],
+    proof_room: Option<ProofRoom>,
+) -> Result<Value, String> {
     validate_id(id)?;
     match (mode, provider) {
         ("standard", None) | ("llm", Some("claude" | "glm" | "codex")) => {}
@@ -111,16 +118,25 @@ pub(super) fn exec_request(
         ("llm", Some(_)) => return Err("--provider must be claude, glm or codex".into()),
         _ => return Err("--mode must be standard or llm".into()),
     }
-    if argv.first().is_none_or(|program| program.trim().is_empty())
-        || argv.iter().any(|argument| argument.contains('\0'))
-    {
-        return Err("supply a program and arguments without NUL bytes after --".into());
+    let mut request = json!({"v":1,"op":"exec-snapshot","id":id,"mode":mode,"outputs":outputs});
+    if let Some(selection) = proof_room {
+        if !argv.is_empty() {
+            return Err("proof-room execution takes no program arguments".into());
+        }
+        request[proof_room_dispatch::FIELD] = selection.wire_value();
+        request["argv"] = json!([proof_room_dispatch::PROGRAM]);
+    } else {
+        if argv.first().is_none_or(|program| program.trim().is_empty())
+            || argv.iter().any(|argument| argument.contains('\0'))
+        {
+            return Err("supply a program and arguments without NUL bytes after --".into());
+        }
+        request["argv"] = json!(argv);
     }
-    let mut request =
-        json!({"v":1,"op":"exec-snapshot","id":id,"mode":mode,"argv":argv,"outputs":outputs});
     if let Some(provider) = provider {
         request["provider"] = json!(provider);
     }
+    ProofRoom::parse(&request)?;
     check_request_size(&request, EXEC_ARGUMENTS_LIMIT)?;
     validate_paths(
         &outputs
@@ -300,6 +316,7 @@ fn execution_view(
         || view["mode"] != request["mode"]
         || view["provider"] != request["provider"]
         || value["argv"] != request["argv"]
+        || view.get(proof_room_dispatch::FIELD) != request.get(proof_room_dispatch::FIELD)
         || value.get(crate::worker::isolation::SIBLING)
             != request.get(crate::worker::isolation::SIBLING)
         || view["outputs"] != request["outputs"]
@@ -1113,6 +1130,64 @@ mod tests {
         for state in ["cancelling", "cancelled"] {
             reply["state"] = json!(state);
             assert!(view(&reply).is_ok());
+        }
+    }
+
+    #[test]
+    fn proof_room_request_and_receipt_bind_the_exact_selection() {
+        let route = Route {
+            worker: "worker".into(),
+            account: "account".into(),
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            relay: None,
+            nono: None,
+        };
+        for (option, selection, other) in [
+            (ProofRoom::Run, json!(true), json!("qualification")),
+            (
+                ProofRoom::Qualification,
+                json!("qualification"),
+                json!(true),
+            ),
+        ] {
+            let mut request = exec_request_with_proof_room(
+                ID,
+                "llm",
+                Some("claude"),
+                &["room/result.json"],
+                &[],
+                Some(option),
+            )
+            .unwrap();
+            assert_eq!(
+                request,
+                json!({
+                    "v":1,"op":"exec-snapshot","id":ID,"mode":"llm","provider":"claude",
+                    "proof_room":selection,"argv":["__proof-room"],"outputs":["room/result.json"],
+                }),
+            );
+            request["profile"] = json!(CLAUDE_PROFILE.contents);
+            let mut reply = json!({
+                "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+                "kind":"snapshot","state":"running","accepted_ms":0,"mode":"llm",
+                "provider":"claude","argv":request["argv"],"outputs":request["outputs"],
+                "policy_sha256":crate::digest(CLAUDE_PROFILE.contents.as_bytes()).unwrap(),
+            });
+            let view = |reply: &Value| {
+                execution_view(reply, &route, "submitter", &request, CLAUDE_PROFILE.name)
+            };
+            assert!(view(&reply).is_err());
+            reply["proof_room"] = other;
+            assert!(view(&reply).is_err());
+            reply["proof_room"] = selection.clone();
+            let view = view(&reply).unwrap();
+            assert_eq!(view["proof_room"], selection);
+            assert!(view.get("argv").is_none());
+            assert_eq!(
+                public_job(&view, &route, "submitter", Some(ID)).unwrap()["proof_room"],
+                selection
+            );
         }
     }
 

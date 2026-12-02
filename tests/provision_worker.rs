@@ -2658,6 +2658,11 @@ fn worker_upgrades_a_0_1_37_controller_without_failed_snapshot_discard() {
     );
 }
 
+#[test]
+fn worker_upgrades_a_0_1_39_controller_without_proof_rooms() {
+    assert_controller_upgrade("__check-proof-room", "Claude proof rooms");
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

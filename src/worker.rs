@@ -735,7 +735,8 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         registry.publish(id, &receipt)?;
         (submitter, launcher, invocations, stdout, stderr, fixtures)
     };
-    let ready = cancel::monitor(config, id, &submitter, &mut launcher, || {
+    let proof_room = before.get(crate::proof_room_dispatch::FIELD).is_some();
+    let ready = cancel::monitor(config, id, &submitter, &mut launcher, proof_room, || {
         stdout.is_finished() && stderr.is_finished()
     })?;
     let Some(cancel::ObservedExit {
@@ -1367,6 +1368,102 @@ exec "$@"
                 .detail,
             "legacy standard dispatch has no pinned submitter profile"
         );
+    }
+
+    #[test]
+    fn proof_room_dispatch_pins_the_choice_and_cannot_replay_as_legacy_claude() {
+        use crate::proof_room_dispatch::{ProofRoom, FIELD, PROGRAM};
+
+        for (selection, operation, other) in [
+            (ProofRoom::Run, "run", ProofRoom::Qualification),
+            (ProofRoom::Qualification, "qualify", ProofRoom::Run),
+        ] {
+            let fixture = Fixture::new();
+            let config = fixture.config();
+            let (header, body) = snapshot_payload(&[
+                ("lean-runtime/bin/lean", b"#!/bin/sh\nexit 0\n", true),
+                ("prompt.txt", b"Fixture proof prompt.\n", false),
+                ("room/input.txt", b"Fixture proof input.\n", false),
+            ]);
+            assert_eq!(
+                request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap()
+                    ["state"],
+                "staged"
+            );
+            let granted = access::Submitter {
+                name: "fixture-user".into(),
+                llm: true,
+            };
+            let basic = access::Submitter {
+                name: granted.name.clone(),
+                llm: false,
+            };
+            let launcher = fixture.directory.join("launch-claude");
+            fs::write(
+                &launcher,
+                "#!/bin/sh\n[ \"$1\" = --check ] && printf 'voff-claude-profile-v1\\n'\n",
+            )
+            .unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+            let token = fixture.directory.join("claude-token");
+            fs::write(&token, "synthetic credential marker\n").unwrap();
+            fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+            let mut dispatch = json!({
+                "v":1,"op":"exec-snapshot","id":ID,"mode":"llm","provider":"claude",
+                "argv":[PROGRAM],"outputs":["room/result.txt"],
+                "profile":include_str!("../scripts/claude-profile.json"),
+            });
+            dispatch[FIELD] = selection.wire_value();
+            assert!(execution::launch(&config, &basic, ID, &dispatch)
+                .unwrap_err()
+                .contains("administrator must grant llm mode"));
+            let mut malformed = dispatch.clone();
+            malformed["argv"] = json!([PROGRAM, "/bin/sh"]);
+            assert!(execution::launch(&config, &granted, ID, &malformed)
+                .unwrap_err()
+                .contains("fixed internal command"));
+            malformed["argv"] = dispatch["argv"].clone();
+            malformed[FIELD] = json!(null);
+            assert!(execution::launch(&config, &granted, ID, &malformed)
+                .unwrap_err()
+                .contains("must be true"));
+            assert_eq!(read_receipt(&config, ID).unwrap()["state"], "staged");
+            let accepted = execution::launch(&config, &granted, ID, &dispatch).unwrap();
+            assert_eq!(accepted[FIELD], dispatch[FIELD]);
+            let stored = read_receipt(&config, ID).unwrap();
+            let command = execution::command(&config, ID, &stored).unwrap();
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args.first().unwrap(), &PROGRAM);
+            assert_eq!(args.last().unwrap(), &operation);
+
+            let mut legacy = stored.clone();
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove(claude_profile::PINNED.receipt_field);
+            assert!(execution::command(&config, ID, &legacy)
+                .unwrap_err()
+                .detail
+                .contains("invalid pinned profile"));
+
+            let retry = execution::launch(&config, &granted, ID, &dispatch).unwrap();
+            assert_eq!(retry[FIELD], dispatch[FIELD]);
+            assert_eq!(retry["accepted_ms"], accepted["accepted_ms"]);
+            let status = super::dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+            assert_eq!(status[FIELD], dispatch[FIELD]);
+            let mut changed = dispatch.clone();
+            changed[FIELD] = other.wire_value();
+            assert_eq!(
+                execution::launch(&config, &granted, ID, &changed).unwrap_err(),
+                "conflict: snapshot proof-room option changed"
+            );
+            changed.as_object_mut().unwrap().remove(FIELD);
+            changed["argv"] = json!(["/bin/true"]);
+            assert!(execution::launch(&config, &granted, ID, &changed)
+                .unwrap_err()
+                .starts_with("conflict:"));
+        }
     }
 
     #[test]

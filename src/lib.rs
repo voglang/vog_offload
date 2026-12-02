@@ -7,6 +7,9 @@ mod enrollment_network;
 mod enrollment_server;
 mod local_address;
 mod nono_ssh;
+mod proof_room;
+mod proof_room_dispatch;
+mod proof_runtime;
 mod provision;
 mod snapshot;
 mod submitter_grants;
@@ -38,6 +41,7 @@ On the submitter
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm|codex] [--output RELPATH]... -- PROGRAM [ARG...]
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude (--proof-room | --proof-room-qualification) --output RELPATH [--output RELPATH]...
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
@@ -137,13 +141,21 @@ Use a new job ID to stage another snapshot.
 const EXEC_USAGE: &str = "\
 Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
                  [--mode standard|llm] [--provider claude|glm|codex] [--output RELPATH]... -- PROGRAM [ARG...]
+       voff exec JOB_ID [--host NAME] [--config CLIENT.json]
+                 --mode llm --provider claude (--proof-room | --proof-room-qualification)
+                 --output RELPATH [--output RELPATH]...
 
 Run a staged snapshot and print the worker's accepted job receipt. Standard mode
 is the default. Use --mode llm with --provider claude, glm or codex to select
 that worker broker.
 LLM execution requires worker support and an explicit grant.
+--proof-room runs the worker's fixed Claude proof-room launcher. Supply at
+least one --output in room/ or harness/events.jsonl and omit program arguments
+and the -- separator.
+--proof-room-qualification selects the worker's synthetic qualification run.
+It can also collect harness/qualification.json.
 Repeat the same job ID and request after a lost reply. The worker rejects a
-different route, command or output list for the same execution.
+different route, proof-room option, command or output list for the same execution.
 
   voff exec 0123456789abcdef0123456789abcdef --output result.txt -- /bin/cp input.txt result.txt";
 
@@ -396,40 +408,61 @@ fn discard_job(id: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
-    let separator = args
-        .iter()
-        .position(|arg| arg == "--")
-        .ok_or_else(|| format!("separate the command with --\n{EXEC_USAGE}"))?;
-    let (options, argv) = args.split_at(separator);
-    let (pairs, remainder) = options.as_chunks::<2>();
-    if let [flag] = remainder {
-        return Err(format!("{flag} needs a value\n{EXEC_USAGE}"));
-    }
+    use proof_room_dispatch::ProofRoom;
+
+    let (options, separator, argv) = match args.iter().position(|arg| arg == "--") {
+        Some(at) => (&args[..at], true, &args[at + 1..]),
+        None => (args, false, &[][..]),
+    };
     let (mut config, mut host, mut mode, mut provider) = (None, None, None, None);
+    let mut proof_room = None;
     let mut outputs = Vec::new();
-    for [flag, value] in pairs {
-        let slot = match flag.as_str() {
-            "--config" => &mut config,
-            "--host" => &mut host,
-            "--mode" => &mut mode,
-            "--provider" => &mut provider,
-            "--output" => {
-                outputs.push(value.as_str());
-                continue;
+    let mut options = options.iter();
+    while let Some(flag) = options.next() {
+        if matches!(flag.as_str(), "--proof-room" | "--proof-room-qualification") {
+            let selection = if flag == "--proof-room" {
+                ProofRoom::Run
+            } else {
+                ProofRoom::Qualification
+            };
+            if proof_room.replace(selection).is_some() {
+                return Err("specify exactly one proof-room option".into());
+            }
+            continue;
+        }
+        let mut value = || {
+            options
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value\n{EXEC_USAGE}"))
+        };
+        match flag.as_str() {
+            "--config" => once(&mut config, value()?, flag)?,
+            "--host" => once(&mut host, value()?, flag)?,
+            "--mode" => once(&mut mode, value()?, flag)?,
+            "--provider" => once(&mut provider, value()?, flag)?,
+            "--output" => outputs.push(value()?.as_str()),
+            _ if !separator && !flag.starts_with("--") => {
+                return Err(format!("separate the command with --\n{EXEC_USAGE}"));
             }
             _ => return Err(format!("unknown option {flag}\n{EXEC_USAGE}")),
-        };
-        once(slot, value, flag)?;
+        }
     }
-    client::execution::execute(
-        config.map(Path::new),
-        host,
+    match (proof_room, separator) {
+        (Some(_), true) => {
+            return Err("proof-room execution takes no -- separator or program arguments".into());
+        }
+        (None, false) => return Err(format!("separate the command with --\n{EXEC_USAGE}")),
+        _ => {}
+    }
+    let request = client::execution::exec_request_with_proof_room(
         id,
         mode.unwrap_or("standard"),
         provider,
         &outputs,
-        &argv[1..],
-    )
+        argv,
+        proof_room,
+    )?;
+    client::execution::execute(config.map(Path::new), host, request)
 }
 
 fn collect_or_clean(command: &str, id: &str, args: &[String]) -> Result<(), String> {
@@ -510,6 +543,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-claude-profile"
                     | "__check-job-lifecycle-recovery"
                     | "__check-discard-failed-snapshot"
+                    | "__check-proof-room"
             ) =>
         {
             return Ok(())
@@ -557,6 +591,17 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, config] if cmd == "worker" => return worker::serve(Path::new(config)),
         [cmd, config, job] if cmd == "execute" => return worker::execute(Path::new(config), job),
+        [cmd, workspace, launcher, profile, operation]
+            if cmd == proof_room_dispatch::PROGRAM
+                && matches!(operation.as_str(), "run" | "qualify") =>
+        {
+            return proof_room::run(
+                Path::new(workspace),
+                Path::new(launcher),
+                Path::new(profile),
+                operation == "qualify",
+            );
+        }
         [cmd] if cmd == "__enrollment-serve" => return enrollment_server::serve(),
         [cmd] if cmd == "__enroll-codex" => return provision::enroll_codex(),
         [cmd] if cmd == "__check-codex-login" => return codex_supervisor::check(),
@@ -927,6 +972,52 @@ mod tests {
             let error = run_args(&args).unwrap_err();
             assert!(error.contains(message), "{args:?}: {error}");
         }
+    }
+
+    #[test]
+    fn proof_room_cli_accepts_both_fixed_options_and_rejects_user_commands() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args)
+        };
+        assert!(run_args(&["__check-proof-room"]).is_ok());
+        assert!(run_args(&["__check-proof-room", "extra"]).is_err());
+        for option in ["--proof-room", "--proof-room-qualification"] {
+            let mut args = vec!["exec", id, "--mode", "llm", "--provider", "claude", option];
+            assert!(run_args(&args)
+                .unwrap_err()
+                .contains("at least one --output"));
+            args.extend(["--output", "room/result.json", "--config", "/dev/null"]);
+            assert!(!run_args(&args)
+                .unwrap_err()
+                .contains("proof-room execution"));
+            args.extend(["--", "/bin/true"]);
+            assert!(run_args(&args)
+                .unwrap_err()
+                .contains("takes no -- separator"));
+        }
+        assert!(run_args(&[
+            "exec",
+            id,
+            "--mode",
+            "llm",
+            "--provider",
+            "codex",
+            "--proof-room",
+            "--output",
+            "room/result.json",
+        ])
+        .unwrap_err()
+        .contains("requires --mode llm --provider claude"));
+        assert!(
+            run_args(&["exec", id, "--proof-room", "--proof-room-qualification"])
+                .unwrap_err()
+                .contains("exactly one proof-room option")
+        );
+        assert!(run_args(&["exec", id, "--", "__proof-room"])
+            .unwrap_err()
+            .contains("requires a proof_room selection"));
     }
 
     #[test]

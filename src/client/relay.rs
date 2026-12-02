@@ -300,7 +300,15 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             "manifest_sha256",
         ],
         "launch" => &["id", "token", "target"],
-        "exec-snapshot" => &["id", "mode", "provider", "argv", "outputs", "profile"],
+        "exec-snapshot" => &[
+            "id",
+            "mode",
+            "provider",
+            "argv",
+            "outputs",
+            "profile",
+            crate::proof_room_dispatch::FIELD,
+        ],
         "read-output" => &["id", "path", "offset", "limit"],
         "clean-snapshot" => &["id", "manifest_sha256"],
         "clean" => &["id", "digest"],
@@ -315,6 +323,9 @@ fn request_fields(request: &Value) -> Result<&str, String> {
         return Err(format!(
             "unexpected field {field:?} in submitter relay request"
         ));
+    }
+    if op == "exec-snapshot" {
+        crate::proof_room_dispatch::ProofRoom::parse(request)?;
     }
     Ok(op)
 }
@@ -887,6 +898,43 @@ mod tests {
         assert!(read_json::<Value>(&mut oversized.as_slice(), REQUEST_LIMIT)
             .unwrap_err()
             .contains("relay frame"));
+    }
+
+    #[test]
+    fn relay_admits_only_the_fixed_claude_proof_room_request() {
+        let mut request = json!({
+            "v":1,"op":"exec-snapshot","id":"11112222333344445555666677778888",
+            "mode":"llm","provider":"claude","argv":["__proof-room"],
+            "outputs":["room/result.json", "harness/events.jsonl"],"profile":"{}",
+        });
+        for selection in [json!(true), json!("qualification")] {
+            request["proof_room"] = selection;
+            assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
+        }
+        let mut qualification_report = request.clone();
+        qualification_report["outputs"] = json!(["harness/qualification.json"]);
+        assert_eq!(
+            request_fields(&qualification_report).unwrap(),
+            "exec-snapshot"
+        );
+        qualification_report["proof_room"] = json!(true);
+        assert!(request_fields(&qualification_report).is_err());
+        for (field, invalid_value) in [
+            ("proof_room", json!(false)),
+            ("proof_room", json!(null)),
+            ("proof_room", json!("true")),
+            ("argv", json!(["__proof-room", "/bin/sh"])),
+            ("provider", json!("glm")),
+            ("mode", json!("standard")),
+            ("outputs", json!([])),
+            ("outputs", json!(["harness/private"])),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = invalid_value;
+            assert!(request_fields(&invalid).is_err(), "{invalid}");
+        }
+        request.as_object_mut().unwrap().remove("proof_room");
+        assert!(request_fields(&request).is_err());
     }
 
     #[test]

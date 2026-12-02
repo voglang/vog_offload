@@ -1387,6 +1387,7 @@ fn public_job(
     if id.is_some_and(|expected| actual != expected) {
         return Err("worker returned a different job ID".into());
     }
+    crate::proof_room_dispatch::ProofRoom::selection(value)?;
     let mut view = serde_json::Map::new();
     for field in [
         "id",
@@ -1412,6 +1413,7 @@ fn public_job(
         "cleaned_ms",
         "mode",
         "provider",
+        crate::proof_room_dispatch::FIELD,
         "policy_sha256",
         crate::worker::isolation::SIBLING,
         crate::worker::isolation::EVIDENCE,
