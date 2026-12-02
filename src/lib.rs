@@ -461,6 +461,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-standard-profile"
                     | "__check-standard-exec"
                     | "__check-standard-homebrew-tools"
+                    | "__check-standard-native-toolchain"
                     | "__check-homebrew-read-group"
                     | "__check-event-watch"
                     | "__check-claude-broker"
@@ -752,6 +753,8 @@ mod tests {
         assert!(run_args(&["__check-standard-exec", "extra"]).is_err());
         assert!(run_args(&["__check-standard-homebrew-tools"]).is_ok());
         assert!(run_args(&["__check-standard-homebrew-tools", "extra"]).is_err());
+        assert!(run_args(&["__check-standard-native-toolchain"]).is_ok());
+        assert!(run_args(&["__check-standard-native-toolchain", "extra"]).is_err());
         assert!(run_args(&["__check-homebrew-read-group"]).is_ok());
         assert!(run_args(&["__check-homebrew-read-group", "extra"]).is_err());
         assert!(run_args(&["__check-job-cancel"]).is_ok());

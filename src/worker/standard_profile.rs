@@ -9,6 +9,13 @@ pub(super) const PINNED: PinnedProfile = PinnedProfile {
     size_limit: 4096,
 };
 const HOMEBREW_MACOS: &str = "homebrew_macos";
+const VOG_SWITCH: &str = "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam";
+const VOG_STUBLIBS: &str = concat!(
+    "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/lib/stublibs:",
+    "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/lib/ocaml/stublibs"
+);
+const CLT_BIN: &str = "/Library/Developer/CommandLineTools/usr/bin";
+const CLT_SDK: &str = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
 const EXCLUDED_GROUPS: &[&str] = &[
     "system_read_macos",
     "system_read_linux_core",
@@ -25,21 +32,31 @@ const READ_DIRS: &[&str] = &[
     "/usr/libexec",
     "/usr/share",
     "/System/Library",
+    CLT_BIN,
+    "/Library/Developer/CommandLineTools/usr/lib",
+    "/Library/Developer/CommandLineTools/SDKs",
+    VOG_SWITCH,
 ];
 const READ_FILES: &[&str] = &[
     "/Library/Developer/CommandLineTools/usr/bin/make",
     "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/zero",
     // Older submitters granted these files with homebrew_macos excluded.
     "/opt/homebrew/bin/uv",
     "/opt/homebrew/bin/rustup",
     "/opt/homebrew/opt/rustup/libexec/bin/rustup",
 ];
+const ALLOW_FILES: &[&str] = &["/dev/null"];
 const PATH_DIRS: &[&str] = &[
     "/usr/bin",
     "/bin",
     "/usr/sbin",
     "/sbin",
     "/opt/homebrew/bin",
+    CLT_BIN,
+    "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/bin",
 ];
 
 #[derive(Deserialize)]
@@ -79,6 +96,8 @@ struct Filesystem {
     read: Vec<String>,
     #[serde(default)]
     read_file: Vec<String>,
+    #[serde(default)]
+    allow_file: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +118,25 @@ struct Environment {
 struct Variables {
     #[serde(rename = "VOFF_JOB_PATH")]
     path: String,
+    #[serde(
+        rename = "OPAM_SWITCH_PREFIX",
+        default,
+        deserialize_with = "present_string"
+    )]
+    opam_switch_prefix: Option<String>,
+    #[serde(
+        rename = "CAML_LD_LIBRARY_PATH",
+        default,
+        deserialize_with = "present_string"
+    )]
+    caml_ld_library_path: Option<String>,
+    #[serde(rename = "SDKROOT", default, deserialize_with = "present_string")]
+    sdkroot: Option<String>,
+}
+
+// A missing variable is valid in historical profiles. An explicit value must be a string.
+fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 // Serde's derived struct visitor also accepts positional arrays. Require
@@ -184,6 +222,32 @@ fn validate_groups(groups: &Groups) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_variables(vars: &Variables) -> Result<(), String> {
+    validate_subset(
+        "environment.set_vars.VOFF_JOB_PATH",
+        vars.path.split(':'),
+        PATH_DIRS,
+    )?;
+    for (key, value, allowed) in [
+        ("OPAM_SWITCH_PREFIX", &vars.opam_switch_prefix, VOG_SWITCH),
+        (
+            "CAML_LD_LIBRARY_PATH",
+            &vars.caml_ld_library_path,
+            VOG_STUBLIBS,
+        ),
+        ("SDKROOT", &vars.sdkroot, CLT_SDK),
+    ] {
+        if let Some(value) = value {
+            validate_subset(
+                &format!("environment.set_vars.{key}"),
+                [value.as_str()],
+                &[allowed],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn admit(text: &str) -> Result<String, String> {
     let limit = PINNED.size_limit;
     if text.len() > limit {
@@ -208,14 +272,15 @@ pub(super) fn admit(text: &str) -> Result<String, String> {
         profile.filesystem.read_file.iter().map(String::as_str),
         READ_FILES,
     )?;
+    validate_subset(
+        "filesystem.allow_file",
+        profile.filesystem.allow_file.iter().map(String::as_str),
+        ALLOW_FILES,
+    )?;
     if !profile.network.block {
         return Err("standard profile requires network.block to be true".into());
     }
-    validate_subset(
-        "environment.set_vars.VOFF_JOB_PATH",
-        profile.environment.set_vars.path.split(':'),
-        PATH_DIRS,
-    )?;
+    validate_variables(&profile.environment.set_vars)?;
     crate::digest(text.as_bytes())
 }
 
@@ -234,10 +299,13 @@ mod tests {
         assert_eq!(
             narrow["filesystem"]["read_file"],
             json!([
-                "/Library/Developer/CommandLineTools/usr/bin/make",
                 "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+                "/dev/random",
+                "/dev/urandom",
+                "/dev/zero",
             ])
         );
+        assert_eq!(narrow["filesystem"]["allow_file"], json!(["/dev/null"]));
         narrow["groups"].as_object_mut().unwrap().remove("include");
         narrow["groups"]["exclude"]
             .as_array_mut()
@@ -250,6 +318,19 @@ mod tests {
             "/opt/homebrew/bin/rustup",
             "/opt/homebrew/opt/rustup/libexec/bin/rustup",
         ]);
+        narrow["filesystem"]
+            .as_object_mut()
+            .unwrap()
+            .remove("allow_file");
+        narrow["filesystem"]["read"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|dir| {
+                !dir.as_str().unwrap().starts_with("/Library/Developer/")
+                    && dir.as_str().unwrap() != VOG_SWITCH
+            });
+        narrow["environment"]["set_vars"] =
+            json!({"VOFF_JOB_PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"});
         let previous_default = narrow.to_string();
         assert_eq!(
             admit(&previous_default),
@@ -290,6 +371,16 @@ mod tests {
                 "unknown field `write`",
             ),
             (
+                "filesystem",
+                r#"{"allow_file":[],"allow_file":["/dev/null"]}"#,
+                "duplicate field `allow_file`",
+            ),
+            (
+                "filesystem",
+                r#"{"allow":["/dev"]}"#,
+                "unknown field `allow`",
+            ),
+            (
                 "network",
                 r#"{"block":true,"block":false}"#,
                 "duplicate field `block`",
@@ -313,6 +404,16 @@ mod tests {
             ("meta", r#"["name","description"]"#, "a JSON object"),
             ("network", r#"[true]"#, "a JSON object"),
             ("filesystem", "null", "a JSON object"),
+            (
+                "environment",
+                r#"{"set_vars":{"VOFF_JOB_PATH":"/bin","SDKROOT":null}}"#,
+                "expected a string",
+            ),
+            (
+                "environment",
+                r#"{"set_vars":{"VOFF_JOB_PATH":"/bin","SDKROOT":"/a","SDKROOT":"/b"}}"#,
+                "duplicate field `SDKROOT`",
+            ),
         ] {
             let mut profile: Value = serde_json::from_str(DEFAULT).unwrap();
             profile.as_object_mut().unwrap().remove(key);
@@ -404,6 +505,25 @@ mod tests {
             (
                 "filesystem",
                 "read",
+                json!(["/opt/voff/toolchains"]),
+                "disallows \"/opt/voff/toolchains\"",
+            ),
+            (
+                "filesystem",
+                "read",
+                json!(["/Library/Developer/CommandLineTools"]),
+                "disallows \"/Library/Developer/CommandLineTools\"",
+            ),
+            (
+                "filesystem",
+                "read",
+                json!(["/Users"]),
+                "disallows \"/Users\"",
+            ),
+            ("filesystem", "read", json!(["/dev"]), "disallows \"/dev\""),
+            (
+                "filesystem",
+                "read",
                 json!(["/usr/bin/.."]),
                 "disallows \"/usr/bin/..\"",
             ),
@@ -431,6 +551,24 @@ mod tests {
                 json!(["/opt/homebrew/bin"]),
                 "disallows \"/opt/homebrew/bin\"",
             ),
+            (
+                "filesystem",
+                "read_file",
+                json!(["/dev/tty"]),
+                "disallows \"/dev/tty\"",
+            ),
+            (
+                "filesystem",
+                "allow_file",
+                json!(["/dev/urandom"]),
+                "disallows \"/dev/urandom\"",
+            ),
+            (
+                "filesystem",
+                "allow_file",
+                json!(["/dev"]),
+                "disallows \"/dev\"",
+            ),
             ("meta", "name", json!("blank\nname"), "meta.name"),
             (
                 "meta",
@@ -441,9 +579,12 @@ mod tests {
         ] {
             let mut profile: Value = serde_json::from_str(DEFAULT).unwrap();
             profile[section][key] = value;
+            let admission = admit(&profile.to_string());
             assert!(
-                admit(&profile.to_string()).unwrap_err().contains(expected),
-                "{section}.{key}"
+                admission
+                    .as_ref()
+                    .is_err_and(|error| error.contains(expected)),
+                "{section}.{key}: {admission:?}"
             );
         }
         for path in [
@@ -454,6 +595,8 @@ mod tests {
             "/bin:/bin",
             "/usr/local/bin",
             "$HOME/bin",
+            "/opt/voff/toolchains/bin",
+            "/Library/Developer/CommandLineTools",
         ] {
             let mut profile: Value = serde_json::from_str(DEFAULT).unwrap();
             profile["environment"]["set_vars"]["VOFF_JOB_PATH"] = json!(path);
@@ -467,5 +610,43 @@ mod tests {
         assert!(admit(&" ".repeat(PINNED.size_limit + 1))
             .unwrap_err()
             .contains("4096 bytes"));
+    }
+
+    #[test]
+    fn default_uses_the_approved_native_toolchain() {
+        let profile: Value = serde_json::from_str(DEFAULT).unwrap();
+        let reads = profile["filesystem"]["read"].as_array().unwrap();
+        for directory in [
+            VOG_SWITCH,
+            CLT_BIN,
+            "/Library/Developer/CommandLineTools/usr/lib",
+            "/Library/Developer/CommandLineTools/SDKs",
+        ] {
+            assert!(reads.contains(&json!(directory)), "{directory}");
+        }
+        let vars = &profile["environment"]["set_vars"];
+        let path = vars["VOFF_JOB_PATH"].as_str().unwrap();
+        let mut paths = path.split(':');
+        assert_eq!(
+            paths.next(),
+            Some("/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/bin")
+        );
+        assert_eq!(paths.next(), Some(CLT_BIN));
+        for (key, required, forbidden) in [
+            ("OPAM_SWITCH_PREFIX", VOG_SWITCH, "/opt/voff/toolchains"),
+            ("CAML_LD_LIBRARY_PATH", VOG_STUBLIBS, "/tmp/stublibs"),
+            ("SDKROOT", CLT_SDK, "/Applications/Other.sdk"),
+        ] {
+            assert_eq!(vars[key], json!(required));
+            for value in [forbidden, ""] {
+                let mut changed = profile.clone();
+                changed["environment"]["set_vars"][key] = json!(value);
+                let error = admit(&changed.to_string()).unwrap_err();
+                assert!(
+                    error.contains(&format!("environment.set_vars.{key}")),
+                    "{error}"
+                );
+            }
+        }
     }
 }

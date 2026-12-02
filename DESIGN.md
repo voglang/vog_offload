@@ -248,6 +248,17 @@ tools without a voff release. The administrator owns changes to the shared
 installation. Check that jobs can read installed tools and that writes
 to the Homebrew prefix are denied in both modes.
 
+The STANDARD default also grants read access to the administrator-managed
+OCaml 5.3.0 switch at `/opt/voff/toolchains/vog-ocaml-5.3.0/_opam` and
+the Apple Command Line Tools command, library and SDK directories. Its
+`PATH` puts the switch and direct Apple tools ahead of system shims, so a
+native link can run without a shared xcrun cache. The profile sets
+`OPAM_SWITCH_PREFIX` to the switch, `CAML_LD_LIBRARY_PATH` to its two stub
+library directories, and `SDKROOT` to the Command Line Tools macOS SDK.
+The worker checks these values and read paths against exact allowed entries.
+The profile allows shell redirection through `/dev/null` and grants
+read access to `/dev/random`, `/dev/urandom` and `/dev/zero` for runtimes.
+
 **Implementation status (0.1.28).** For STANDARD and Claude jobs, the
 submitter sends its resolved JSON profile and retains the bytes locally
 for retries. The worker admits a closed set of settings, records the digest,

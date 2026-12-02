@@ -1,7 +1,7 @@
 {
   "meta": {
     "name": "voff-standard",
-    "description": "System reads, Homebrew reads, and search path for STANDARD jobs"
+    "description": "System, Homebrew and native Vog toolchain reads for STANDARD jobs"
   },
   "groups": {
     "include": ["homebrew_macos"],
@@ -21,19 +21,29 @@
       "/usr/lib",
       "/usr/libexec",
       "/usr/share",
-      "/System/Library"
+      "/System/Library",
+      "/Library/Developer/CommandLineTools/usr/bin",
+      "/Library/Developer/CommandLineTools/usr/lib",
+      "/Library/Developer/CommandLineTools/SDKs",
+      "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam"
     ],
     "read_file": [
-      "/Library/Developer/CommandLineTools/usr/bin/make",
-      "/Applications/Xcode.app/Contents/Developer/usr/bin/make"
-    ]
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+      "/dev/random",
+      "/dev/urandom",
+      "/dev/zero"
+    ],
+    "allow_file": ["/dev/null"]
   },
   "network": {
     "block": true
   },
   "environment": {
     "set_vars": {
-      "VOFF_JOB_PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+      "VOFF_JOB_PATH": "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+      "OPAM_SWITCH_PREFIX": "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam",
+      "CAML_LD_LIBRARY_PATH": "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/lib/stublibs:/opt/voff/toolchains/vog-ocaml-5.3.0/_opam/lib/ocaml/stublibs",
+      "SDKROOT": "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
     }
   }
 }

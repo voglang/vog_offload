@@ -852,7 +852,8 @@ controller_status() {
                 "$installed_binary" __check-claude-broker >/dev/null 2>&1 &&
                 "$installed_binary" __check-claude-profile >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-activity >/dev/null 2>&1 &&
-                "$installed_binary" __check-isolation-markers >/dev/null 2>&1; then
+                "$installed_binary" __check-isolation-markers >/dev/null 2>&1 &&
+                "$installed_binary" __check-standard-native-toolchain >/dev/null 2>&1; then
                 binary_hash=$binary_old_hash
                 binary_action=retain
             else
@@ -1216,6 +1217,7 @@ Job permissions
   The submitted standard profile supplies the job PATH
   Both modes use the submitted per-job profile
   The default profiles grant read-only Homebrew access
+  The default standard profile grants read-only access to the native Vog toolchain
   LLM mode requires a separate grant from this worker administrator and a configured broker
 
 SSH and enrollment
@@ -1394,6 +1396,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support live job observations'
     "$stage/voff" __check-isolation-markers >/dev/null 2>&1 ||
         fail 'the supplied controller does not support isolation markers'
+    "$stage/voff" __check-standard-native-toolchain >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support the standard native toolchain policy'
 fi
 stage_input "$nono" "$nono_hash" "$stage/nono"
 printf '%s' "$profile" >"$stage/lifecycle-profile.json"

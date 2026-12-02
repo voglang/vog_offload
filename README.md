@@ -142,6 +142,51 @@ local results, use the **output** manifest digest from collection with
 `voff clean "$JOB_ID" --host FGX --digest "$OUTPUT_SHA256"`. The job
 receipt remains available.
 
+### Provision the pinned Vog build tools on macOS
+
+For GROUND-5 native builds on FGX, run these commands from the voff
+checkout in a macOS administrator terminal. The toolchain installer needs
+Homebrew opam, Apple Command Line Tools and access to the opam repository
+and package sources. The bounded qualification also uses Homebrew Erlang
+and GNU coreutils (`gtimeout`).
+
+```sh
+./scripts/provision-vog-toolchain --preview
+sudo ./scripts/provision-vog-toolchain
+sudo ./target/release/voff worker provision
+```
+
+Use voff 0.1.32 or later on both ends. The installer builds OCaml 5.3.0,
+Dune 3.23.1, bisect_ppx 2.8.3 and ppxlib 0.35.0 directly in
+`/opt/voff/toolchains/vog-ocaml-5.3.0/_opam`. Opam runs as the invoking
+administrator's unprivileged login. The installer verifies the binaries
+and package metadata and seals the tree read-only to worker jobs. Rerun
+the same installer to resume an interrupted build.
+
+A fresh STANDARD job receives the following from the default profile:
+
+| Setting | Value |
+|---|---|
+| `OPAM_SWITCH_PREFIX` | `/opt/voff/toolchains/vog-ocaml-5.3.0/_opam` |
+| First two entries in `PATH` | `$OPAM_SWITCH_PREFIX/bin`, then `/Library/Developer/CommandLineTools/usr/bin` |
+| `SDKROOT` | `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk` |
+| `CAML_LD_LIBRARY_PATH` | `$OPAM_SWITCH_PREFIX/lib/stublibs:$OPAM_SWITCH_PREFIX/lib/ocaml/stublibs` |
+
+For native grading on this FGX route, use the absolute switch `bin`
+directory wherever GROUND-5 reads `toolchain_bin`. Worker scripts that
+set `TOOLCHAIN` themselves should take it from `OPAM_SWITCH_PREFIX`.
+Preserve the job’s remaining PATH so OCaml resolves `cc` and `ld` directly
+from the Command Line Tools. Use `/opt/homebrew/bin/python3` when the
+grader needs Homebrew Python. For Erlang, the qualification sets
+`ERL_ROOTDIR=/opt/homebrew/opt/erlang/lib/erlang` and uses the Homebrew
+`erlc` and `erl`. STANDARD keeps the network blocked.
+
+From the paired submitter, run `./scripts/smoke-vog-toolchain`. It builds
+and runs a native Dune executable linked to a C stub, checks bisect
+instrumentation, and runs a compiled Erlang module under a timeout. The
+script reports the measured tool versions and private receipt and verifies
+the collected result before cleaning that job.
+
 ## Enable Claude on a worker
 
 On the worker, install the Claude Code CLI in a shared location such as

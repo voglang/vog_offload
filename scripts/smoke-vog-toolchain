@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Qualify the pinned Vog toolchain in one disposable FGX STANDARD job."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+FGX = "FGXV7L97N5-kai"
+ACCOUNT = "voffworker"
+SWITCH = "/opt/voff/toolchains/vog-ocaml-5.3.0/_opam"
+CLT = "/Library/Developer/CommandLineTools"
+WATCHDOG = "/opt/homebrew/bin/gtimeout"
+ERL_ROOT = "/opt/homebrew/opt/erlang/lib/erlang"
+OUTPUT = "results/toolchain.txt"
+VERSIONS = {
+    "ocamlopt": "5.3.0",
+    "dune": "3.23.1",
+    "bisect_ppx": "2.8.3",
+    "ppxlib": "0.35.0",
+}
+COMMAND_TIMEOUT = 45
+JOB_TIMEOUT = 120
+POLL_TIMEOUT = JOB_TIMEOUT + 30
+FIXTURE = {
+    "dune-project": "(lang dune 3.0)\n",
+    "dune": """(executable
+ (name probe)
+ (modes native)
+ (foreign_stubs (language c) (names stub))
+ (instrumentation (backend bisect_ppx)))
+""",
+    "probe.ml": """external answer : unit -> int = "voff_answer"
+
+let () =
+  if Sys.backend_type <> Sys.Native then failwith "expected native OCaml";
+  if answer () <> 42 then failwith "unexpected answer from the C stub";
+  print_endline "OCAML_NATIVE_C_OK"
+""",
+    "stub.c": """#include <caml/mlvalues.h>
+
+CAMLprim value voff_answer(value unit) {
+    (void)unit;
+    return Val_int(42);
+}
+""",
+    "toolchain_probe.erl": """-module(toolchain_probe).
+-export([run/0]).
+
+run() ->
+    42 = lists:sum([19, 23]),
+    Release = erlang:system_info(otp_release),
+    VersionFile = filename:join([code:root_dir(), "releases", Release, "OTP_VERSION"]),
+    {ok, Version} = file:read_file(VersionFile),
+    io:format("otp=~s~nerts=~s~nemulator=~s~nERLANG_BEAM_OK~n",
+              [string:trim(Version), erlang:system_info(version), erlang:system_info(emu_flavor)]).
+""",
+    "probe.sh": r"""set -euo pipefail
+umask 077
+trap 'printf "Toolchain fixture failed at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
+
+expected_switch="$1"
+expected_clt="$2"
+watchdog="$3"
+export ERL_ROOTDIR="$4"
+
+check_setting() {
+    if [ "$2" != "$3" ]; then
+        printf 'Expected %s=%s, observed %s\n' "$1" "$3" "${2:-<unset>}" >&2
+        return 1
+    fi
+}
+
+package_version() {
+    local package="$1"
+    set -- "$OPAM_SWITCH_PREFIX"/.opam-switch/packages/"$package".*
+    if [ "$#" -ne 1 ] || [ ! -r "$1/opam" ]; then
+        printf 'Expected one installed opam package record for %s\n' "$package" >&2
+        return 1
+    fi
+    printf '%s\n' "${1##*/$package.}"
+}
+
+mkdir results coverage
+export BISECT_FILE="$PWD/coverage/bisect"
+printf 'Check inherited STANDARD toolchain environment\n'
+check_setting OPAM_SWITCH_PREFIX "${OPAM_SWITCH_PREFIX:-}" "$expected_switch"
+check_setting CAML_LD_LIBRARY_PATH "${CAML_LD_LIBRARY_PATH:-}" \
+    "$expected_switch/lib/stublibs:$expected_switch/lib/ocaml/stublibs"
+check_setting SDKROOT "${SDKROOT:-}" "$expected_clt/SDKs/MacOSX.sdk"
+check_setting PATH "$PATH" \
+    "$expected_switch/bin:$expected_clt/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+check_setting cc "$(command -v cc)" "$expected_clt/usr/bin/cc"
+check_setting clang "$(command -v clang)" "$expected_clt/usr/bin/clang"
+check_setting ocamlopt "$(command -v ocamlopt)" "$expected_switch/bin/ocamlopt"
+check_setting dune "$(command -v dune)" "$expected_switch/bin/dune"
+check_setting erlc "$(command -v erlc)" /opt/homebrew/bin/erlc
+check_setting erl "$(command -v erl)" /opt/homebrew/bin/erl
+check_setting gtimeout "$(command -v gtimeout)" "$watchdog"
+test -d "$SDKROOT"
+{
+    printf 'switch=%s\n' "$OPAM_SWITCH_PREFIX"
+    printf 'caml_ld_library_path=%s\n' "$CAML_LD_LIBRARY_PATH"
+    printf 'path=%s\n' "$PATH"
+    printf 'sdk=%s\n' "$SDKROOT"
+    printf 'cc_path=%s\n' "$(command -v cc)"
+    printf 'clang_path=%s\n' "$(command -v clang)"
+    printf 'ocamlopt_path=%s\n' "$(command -v ocamlopt)"
+    printf 'dune_path=%s\n' "$(command -v dune)"
+    printf 'erlc_path=%s\n' "$(command -v erlc)"
+    printf 'erl_path=%s\n' "$(command -v erl)"
+    printf 'watchdog_path=%s\n' "$(command -v gtimeout)"
+    printf 'erl_root=%s\n' "$ERL_ROOTDIR"
+    printf 'architecture=%s\n' "$(uname -m)"
+    printf 'macos=%s\n' "$(sw_vers -productVersion)"
+    clang=$(clang --version)
+    printf 'clang=%s\n' "${clang%%$'\n'*}"
+    version=$(ocamlopt -version)
+    printf 'ocamlopt=%s\n' "$version"
+    version=$(dune --version)
+    printf 'dune=%s\n' "$version"
+    for package in bisect_ppx ppxlib; do
+        version=$(package_version "$package")
+        printf '%s=%s\n' "$package" "$version"
+    done
+} | tee results/toolchain.txt
+
+printf 'Check that the installed switch rejects writes\n'
+if attempt=$(/usr/bin/mktemp "$OPAM_SWITCH_PREFIX/.voff-smoke-write.XXXXXXXX" 2>&1); then
+    printf 'The STANDARD job unexpectedly created a marker inside the switch at %s\n' "$attempt" >&2
+    /bin/rm -- "$attempt"
+    exit 1
+fi
+case "$attempt" in
+    *"Permission denied"*|*"Operation not permitted"*|*"Read-only file system"*)
+        printf 'switch_write_error=%s\nSWITCH_READ_ONLY_OK\n' "$attempt" | tee -a results/toolchain.txt
+        ;;
+    *)
+        printf 'The switch write check failed without a permission denial. %s\n' "$attempt" >&2
+        exit 1
+        ;;
+esac
+
+printf 'Build and run the instrumented native OCaml/C fixture\n'
+dune build --display short --cache=disabled -j 2 \
+    --instrument-with bisect_ppx ./probe.exe
+_build/default/probe.exe | tee -a results/toolchain.txt
+set -- coverage/bisect*.coverage
+test -s "$1"
+printf 'BISECT_COVERAGE_OK\n' | tee -a results/toolchain.txt
+
+export ERL_FLAGS="+S 2:2"
+export ERL_CRASH_DUMP="$PWD/erl_crash.dump"
+# The outer watchdog owns the process group. Keep both Erlang invocations in that group.
+printf 'Compile the Erlang fixture (20 second deadline)\n'
+"$watchdog" --verbose --foreground --kill-after=2s 20s erlc -Werror toolchain_probe.erl
+test -s toolchain_probe.beam
+printf 'Run the compiled BEAM module (20 second deadline)\n'
+"$watchdog" --verbose --foreground --kill-after=2s 20s erl -noshell -noinput -pa "$PWD" \
+    -eval 'case catch toolchain_probe:run() of ok -> halt(0); Error -> io:format(standard_error, "~p~n", [Error]), halt(1) end.' \
+    | tee -a results/toolchain.txt
+""",
+}
+
+
+class SmokeFailure(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise SmokeFailure(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def manifest_sha256(files):
+    return digest(json.dumps({"files": files}, separators=(",", ":")).encode("ascii"))
+
+
+def entry(name, data):
+    return {"path": name, "size": len(data), "sha256": digest(data), "executable": False}
+
+
+def save_json(path, value):
+    pending = path.with_suffix(".tmp")
+    with pending.open("w", encoding="utf-8") as output:
+        json.dump(value, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    pending.replace(path)
+
+
+def private_run_dir():
+    state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not state.is_absolute():
+        state = Path.home() / ".local" / "state"
+    root = (state / "voff" / FGX / "vog-toolchain").resolve()
+    checkout = Path(__file__).resolve().parent.parent
+    require(checkout not in (root, *root.parents), "Choose an XDG_STATE_HOME outside the voff checkout")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=root))
+
+
+def voff(run_dir, operation, arguments, route, *, timeout=COMMAND_TIMEOUT, record_name=None, json_receipt=True):
+    name = record_name or operation
+    command = ["voff", operation, *arguments, *route]
+    if operation == "exec":
+        command.extend(("--", WATCHDOG, "--verbose", "--kill-after=5s", f"{JOB_TIMEOUT}s",
+                        "/bin/bash", "--noprofile", "--norc", "probe.sh", SWITCH, CLT, WATCHDOG, ERL_ROOT))
+        save_json(run_dir / "dispatch-request.json", {"argv": command})
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        (run_dir / f"{name}.stderr").write_bytes(error.stderr or b"")
+        (run_dir / f"{name}.partial").write_bytes(error.stdout or b"")
+        raise SmokeFailure(f"voff {operation} timed out. See {run_dir / (name + '.stderr')}") from error
+    stderr_path = run_dir / f"{name}.stderr"
+    if result.stderr:
+        stderr_path.write_bytes(result.stderr)
+    if result.returncode:
+        partial_path = run_dir / f"{name}.partial"
+        partial_path.write_bytes(result.stdout)
+        diagnostic = result.stderr.decode("utf-8", errors="replace").strip()
+        raise SmokeFailure(f"voff {operation} exited {result.returncode}. {diagnostic}")
+    if not json_receipt:
+        (run_dir / f"{name}.txt").write_bytes(result.stdout)
+        return result.stdout.decode("utf-8", errors="replace")
+    try:
+        value = json.loads(result.stdout)
+    except ValueError as error:
+        (run_dir / f"{name}.partial").write_bytes(result.stdout)
+        raise SmokeFailure(f"voff {operation} did not return a JSON receipt") from error
+    save_json(run_dir / f"{name}.json", value)
+    require(isinstance(value, dict), f"voff {operation} did not return a receipt object")
+    return value
+
+
+def job_receipt(run_dir, operation, job, arguments, route, **options):
+    value = voff(run_dir, operation, arguments, route, **options)
+    require(
+        value.get("id") == job and value.get("worker") == FGX and value.get("account") == ACCOUNT,
+        f"voff {operation} did not identify the requested FGX job and worker account",
+    )
+    return value
+
+
+def wait_completed(run_dir, job, route, policy, staged_digest):
+    deadline = time.monotonic() + POLL_TIMEOUT
+    while (remaining := deadline - time.monotonic()) > 0:
+        value = job_receipt(run_dir, "status", job, (job,), route, timeout=min(COMMAND_TIMEOUT, remaining))
+        require(
+            value.get("mode") == "standard" and value.get("provider") is None
+            and value.get("policy_sha256") == policy and value.get("outputs") == [OUTPUT]
+            and value.get("manifest_sha256") == staged_digest,
+            "FGX status differs from the dispatched STANDARD job",
+        )
+        state = value.get("state")
+        if state not in ("running", "cancelling"):
+            save_json(run_dir / "terminal-status.json", value)
+            return value
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise SmokeFailure(f"FGX did not report a terminal state within {POLL_TIMEOUT}s")
+
+
+def verify_output(receipt, destination):
+    require(receipt.get("destination") == str(destination), "Collection destination differs")
+    path = destination / OUTPUT
+    metadata = path.lstat()
+    require(
+        stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+        and metadata.st_mode & 0o177 == 0 and 0 < metadata.st_size <= 4096,
+        f"Expected a bounded private regular file at {path}",
+    )
+    data = path.read_bytes()
+    files = [entry(OUTPUT, data)]
+    expected_digest = manifest_sha256(files)
+    require(receipt.get("files") == files and receipt.get("manifest_sha256") == expected_digest,
+            "Collected bytes differ from the verified output manifest")
+    versions = {}
+    markers = []
+    for line in data.decode("utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            require(key not in versions and value, f"Malformed or duplicate toolchain value {key}")
+            versions[key] = value
+        else:
+            markers.append(line)
+    expected = {
+        **VERSIONS,
+        "switch": SWITCH,
+        "caml_ld_library_path": f"{SWITCH}/lib/stublibs:{SWITCH}/lib/ocaml/stublibs",
+        "sdk": f"{CLT}/SDKs/MacOSX.sdk",
+        "path": f"{SWITCH}/bin:{CLT}/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+        "cc_path": f"{CLT}/usr/bin/cc",
+        "clang_path": f"{CLT}/usr/bin/clang",
+        "dune_path": f"{SWITCH}/bin/dune",
+        "ocamlopt_path": f"{SWITCH}/bin/ocamlopt",
+        "erlc_path": "/opt/homebrew/bin/erlc",
+        "erl_path": "/opt/homebrew/bin/erl",
+        "watchdog_path": WATCHDOG,
+        "erl_root": ERL_ROOT,
+    }
+    for name, version in expected.items():
+        require(versions.get(name) == version, f"Expected {name}={version}, observed {versions.get(name)!r}")
+    for name in ("otp", "erts"):
+        require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", versions.get(name, "")), f"Missing full {name} version")
+    for name in ("architecture", "macos", "clang", "emulator"):
+        require(name in versions, f"Missing toolchain value {name}")
+    require(
+        re.search(r"Permission denied|Operation not permitted|Read-only file system",
+                  versions.get("switch_write_error", "")),
+        "Missing the switch write permission denial",
+    )
+    require(
+        markers == ["SWITCH_READ_ONLY_OK", "OCAML_NATIVE_C_OK", "BISECT_COVERAGE_OK", "ERLANG_BEAM_OK"],
+        f"Unexpected toolchain markers {markers!r}",
+    )
+    return versions, expected_digest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default=FGX, help="client route for the FGX worker")
+    parser.add_argument("--config", type=Path, help="external voff client configuration")
+    parser.add_argument("--requested-by", default="vog-toolchain-qualification", help="job attribution label")
+    args = parser.parse_args()
+    os.umask(0o077)
+    route = ["--host", args.host]
+    if args.config is not None:
+        route.extend(("--config", str(args.config.resolve())))
+
+    run_dir = None
+    job = uuid.uuid4().hex
+    summary = {"worker": FGX, "account": ACCOUNT, "job": job, "route": args.host, "outcome": "running"}
+    try:
+        run_dir = private_run_dir()
+        source = run_dir / "source"
+        source.mkdir()
+        for name, contents in FIXTURE.items():
+            (source / name).write_bytes(contents.encode("ascii"))
+        files = [entry(name, (source / name).read_bytes()) for name in sorted(FIXTURE)]
+        staged_digest = manifest_sha256(files)
+        save_json(run_dir / "stage-manifest.json", {"files": files, "manifest_sha256": staged_digest})
+        save_json(run_dir / "run.json", summary)
+        print(f"FGX STANDARD job {job}. Private evidence at {run_dir}", flush=True)
+        staged = job_receipt(
+            run_dir, "stage", job,
+            (str(source), "--id", job, "--topic", "vog-toolchain",
+             "--reason", "Qualify the pinned Vog toolchain", "--requested-by", args.requested_by),
+            route,
+        )
+        require(staged.get("state") == "staged" and staged.get("manifest_sha256") == staged_digest,
+                "FGX did not stage the verified fixture manifest")
+        dispatched = job_receipt(
+            run_dir, "exec", job, (job, "--mode", "standard", "--output", OUTPUT), route,
+        )
+        policy = dispatched.get("policy_sha256")
+        require(
+            dispatched.get("mode") == "standard" and dispatched.get("provider") is None
+            and dispatched.get("outputs") == [OUTPUT] and isinstance(policy, str)
+            and re.fullmatch(r"[a-f0-9]{64}", policy),
+            "FGX did not acknowledge the STANDARD dispatch and profile",
+        )
+        status = wait_completed(run_dir, job, route, policy, staged_digest)
+        require(
+            status.get("state") == "completed" and type(status.get("exit_code")) is int
+            and status["exit_code"] == 0 and status.get("signal") is None and status.get("invocations") == 1,
+            f"FGX job state {status.get('state')}, exit {status.get('exit_code')}, "
+            f"signal {status.get('signal')}, invocations {status.get('invocations')}",
+        )
+        destination = run_dir / "collected"
+        collection = job_receipt(run_dir, "collect", job, (job, "--dest", str(destination)), route)
+        versions, output_digest = verify_output(collection, destination)
+        require(files == [entry(name, (source / name).read_bytes()) for name in sorted(FIXTURE)],
+                "The submitter's fixture changed after staging")
+        cleaned = job_receipt(run_dir, "clean", job, (job, "--digest", output_digest), route)
+        final = job_receipt(run_dir, "status", job, (job,), route, record_name="final-status")
+        require(
+            all(value.get("state") == "cleaned" and value.get("output_manifest_sha256") == output_digest
+                and value.get("manifest_sha256") == staged_digest
+                and value.get("invocations") == 1 and value.get("policy_sha256") == policy
+                for value in (cleaned, final)),
+            "FGX did not confirm cleanup of the verified job",
+        )
+        save_json(run_dir / "run.json", dict(summary, outcome="passed", versions=versions,
+                                            policy_sha256=policy, staged_manifest_sha256=staged_digest,
+                                            output_manifest_sha256=output_digest))
+    except (SmokeFailure, OSError, UnicodeError, KeyboardInterrupt) as error:
+        detail = "Interrupted by operator" if isinstance(error, KeyboardInterrupt) else str(error)
+        print(f"Vog toolchain qualification failed. {detail}", file=sys.stderr)
+        if run_dir is not None:
+            try:
+                save_json(run_dir / "run.json", dict(summary, outcome="failed", error=detail))
+                if (run_dir / "terminal-status.json").is_file():
+                    logs = voff(run_dir, "logs", (job,), route, json_receipt=False)
+                    print(logs, end="", file=sys.stderr)
+            except (OSError, SmokeFailure) as diagnostics:
+                print(f"Could not save diagnostics. {diagnostics}", file=sys.stderr)
+                print(shlex.join(["voff", "logs", job, *route]), file=sys.stderr)
+            print(shlex.join(["voff", "status", job, *route]), file=sys.stderr)
+            print(f"Private evidence at {run_dir}", file=sys.stderr)
+        return 1
+    print(f"Vog toolchain passed on {FGX}. OTP {versions['otp']}, ERTS {versions['erts']}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

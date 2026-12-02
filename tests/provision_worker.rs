@@ -2292,6 +2292,55 @@ fn worker_apply_resumes_after_interruption_and_preserves_enrolled_keys() {
 }
 
 #[test]
+fn worker_upgrades_a_controller_without_the_standard_native_toolchain_policy() {
+    let fixture = WorkerFixture::new();
+    let initial = fixture.run(None);
+    assert!(initial.status.success(), "{initial:?}");
+
+    let controller = fixture.install().join("voff");
+    let previous = br#"#!/bin/sh
+case "$*" in
+    '__check-standard-native-toolchain') exit 1 ;;
+    *) exit 0 ;;
+esac
+"#;
+    fs::write(&controller, previous).unwrap();
+    let preview = fixture
+        .configured_command()
+        .arg("--preview")
+        .output()
+        .unwrap();
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        summary_rows(&plan, PREVIEW_END).contains(&"Replace controller"),
+        "{plan}"
+    );
+    assert_eq!(fs::read(&controller).unwrap(), previous);
+
+    let unsupported = WorkerFixture::confirm(fixture.command_for(&controller).args([
+        "--name",
+        "FGX-test",
+        "--nono",
+        "/usr/bin/true",
+    ]));
+    assert!(!unsupported.status.success(), "{unsupported:?}");
+    assert!(String::from_utf8_lossy(&unsupported.stderr)
+        .contains("supplied controller does not support the standard native toolchain policy"));
+    assert_eq!(fs::read(&controller).unwrap(), previous);
+
+    let applied = fixture.run(None);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(
+        fs::read(controller).unwrap(),
+        fs::read("/usr/bin/true").unwrap()
+    );
+    let repeated = fixture.run(None);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("No changes applied."));
+}
+
+#[test]
 fn enrollment_provision_upgrades_a_running_0_1_24_controller_and_resumes_bootstrap() {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

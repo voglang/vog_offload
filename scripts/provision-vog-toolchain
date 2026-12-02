@@ -1,0 +1,291 @@
+#!/bin/bash -p
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin LC_ALL=C
+umask 077
+
+usage() {
+    cat <<'HELP'
+Usage: sudo ./scripts/provision-vog-toolchain
+       ./scripts/provision-vog-toolchain --preview
+
+Build OCaml 5.3.0, Dune 3.23.1, bisect_ppx 2.8.3 and ppxlib 0.35.0
+in /opt/voff/toolchains/vog-ocaml-5.3.0/_opam on a macOS worker.
+Run from a trusted administrator terminal with opam, the Xcode command
+line tools and network access. Package commands run as that login user with a
+dedicated opam root. The completed switch is shared read-only with workers.
+Review and confirm the plan before installing for the first time.
+Run the same command to resume a failed installation or verify a completed one.
+HELP
+}
+
+fail() {
+    printf 'Vog toolchain: %s\n' "$*" >&2
+    exit 1
+}
+
+case "$#:${1-}" in
+    0:) preview=no ;;
+    1:--preview) preview=yes ;;
+    1:--help|1:-h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+[ "$(uname -s)" = Darwin ] || fail 'this installer requires macOS'
+
+opt=/opt
+clt=/Library/Developer/CommandLineTools
+base=$opt/voff
+toolchains=$base/toolchains
+switch=$toolchains/vog-ocaml-5.3.0
+prefix=$switch/_opam
+build=$base/.vog-ocaml-5.3.0-build
+opam_root=$build/opam
+state=$toolchains/.vog-ocaml-5.3.0-state
+lock=$toolchains/.vog-ocaml-5.3.0-lock
+repository=https://opam.ocaml.org
+packages=(ocaml-base-compiler.5.3.0 dune.3.23.1 bisect_ppx.2.8.3 ppxlib.0.35.0)
+
+print_plan() {
+    printf '%s\n' 'Vog toolchain installation plan'
+    printf '  Build in place at %s\n' "$prefix"
+    printf '  Install %s\n' "${packages[*]}"
+    printf '  Fetch the opam repository at %s and its package archives over the network\n' "$repository"
+    printf '  Build as %s with private opam state at %s\n' "$builder" "$opam_root"
+    printf '  Use Apple command line tools from %s\n' "$clt"
+    printf '%s\n' '  Publish as root:wheel with read and execute permissions for workers'
+}
+
+if [ "$preview" = yes ]; then
+    builder='the administrator who applies this plan'
+    print_plan
+    printf '%s\n' 'Preview only. No changes applied.'
+    exit 0
+fi
+[ "$EUID" -eq 0 ] && [[ "${SUDO_UID-}" =~ ^[1-9][0-9]*$ ]] ||
+    fail 'run sudo ./scripts/provision-vog-toolchain from your regular administrator login'
+builder_uid=$SUDO_UID
+builder=$(id -nu "$builder_uid") || fail 'cannot identify the invoking administrator'
+[ "$builder" != voffworker ] && [[ " $(id -Gn "$builder_uid") " = *" admin "* ]] ||
+    fail 'the invoking user must be a regular administrator'
+cd /
+
+exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+no_acl() {
+    local acl
+    acl=$(find -P "$1" -prune -acl -print) && [ -z "$acl" ]
+}
+
+managed_directory() {
+    [ -d "$1" ] && [ ! -L "$1" ] && no_acl "$1" ||
+        fail "expected a real directory without an ACL at $1"
+    [ "$(stat -f '%u %g %Lp' "$1")" = "$2 0 $3" ] ||
+        fail "unexpected ownership or permissions at $1 (expected uid $2, wheel, mode $3)"
+}
+
+ensure_shared_directory() {
+    if ! exists "$1"; then
+        mkdir -m 755 "$1" || [ -d "$1" ] || fail "cannot create $1"
+    fi
+    managed_directory "$1" 0 755
+}
+
+managed_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && no_acl "$1" &&
+        [ "$(stat -f '%u %g %Lp %l' "$1")" = '0 0 600 1' ] ||
+        fail "unexpected installer file at $1"
+}
+
+state_stage=
+cleanup() {
+    if [ -n "$state_stage" ]; then rm -f "$state_stage"; fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+write_state() {
+    state_stage=$(mktemp "$toolchains/.vog-ocaml-5.3.0-state.XXXXXXXX")
+    printf '%s\n' "$*" >"$state_stage"
+    mv -f "$state_stage" "$state"
+    state_stage=
+}
+
+as_builder() {
+    /usr/bin/sudo -n -u "#$builder_uid" -- /usr/bin/env -i \
+        HOME="$build" TMPDIR="$build" PATH="$PATH" LC_ALL=C \
+        DEVELOPER_DIR="$clt" SDKROOT="$clt/SDKs/MacOSX.sdk" "$@"
+}
+
+verify_runtime() {
+    local ocamlc ocamlopt stdlib dune
+    ocamlc=$(as_builder "$prefix/bin/ocamlc" -version) || fail 'cannot run the installed ocamlc'
+    ocamlopt=$(as_builder "$prefix/bin/ocamlopt" -version) || fail 'cannot run the installed ocamlopt'
+    stdlib=$(as_builder "$prefix/bin/ocamlopt" -where) || fail 'cannot locate the OCaml standard library'
+    dune=$(as_builder "$prefix/bin/dune" --version) || fail 'cannot run the installed dune'
+    [ "$ocamlc" = 5.3.0 ] && [ "$ocamlopt" = 5.3.0 ] ||
+        fail "expected OCaml 5.3.0, observed ocamlc $ocamlc and ocamlopt $ocamlopt"
+    [ "$stdlib" = "$prefix/lib/ocaml" ] || fail "OCaml is linked to a different prefix, $stdlib"
+    [ "$dune" = 3.23.1 ] || fail "expected Dune 3.23.1, observed $dune"
+    local package
+    for package in "${packages[@]}"; do
+        [ -f "$prefix/.opam-switch/packages/$package/opam" ] ||
+            fail "missing installed package metadata for $package"
+    done
+    [ -f "$prefix/lib/bisect_ppx/dune-package" ] && [ -f "$prefix/lib/ppxlib/dune-package" ] ||
+        fail 'missing installed bisect_ppx or ppxlib library metadata'
+}
+
+check_tree_types() {
+    local unexpected
+    unexpected=$(find -P -x "$switch" \
+        \( ! -type d ! -type f ! -type l -o -type f -links +1 \) -print) ||
+        fail "cannot inspect $switch"
+    [ -z "$unexpected" ] || fail "unexpected file types or hard links in $switch"$'\n'"$unexpected"
+    find -P -x "$switch" -type l -exec /bin/sh -ec '
+        switch=$1
+        shift
+        for link do
+            resolved=$(realpath "$link")
+            case "$resolved" in
+                "$switch"/*) ;;
+                *) printf "Vog toolchain: symlink leaves the switch at %s\n" "$link" >&2; exit 1 ;;
+            esac
+        done
+    ' check-links "$switch" {} + || fail 'cannot validate the installed switch symlinks'
+}
+
+verify_shared_tree() {
+    local unexpected
+    check_tree_types
+    unexpected=$(find -P -x "$switch" -mindepth 1 \
+        \( ! -user root -o ! -group wheel -o -acl \
+        -o ! -type l \( -perm +7022 -o ! -perm -444 \) \
+        -o -type d ! -perm -111 \) -print) ||
+        fail "cannot inspect permissions under $switch"
+    [ -z "$unexpected" ] || fail "unsafe permissions under $switch"$'\n'"$unexpected"
+}
+
+read_phase() {
+    phase=
+    if exists "$state"; then
+        managed_file "$state"
+        phase=$(cat "$state")
+        [ -n "$phase" ] || fail "empty installer state at $state"
+    elif exists "$switch" || exists "$build"; then
+        fail "an unmanaged path exists at $switch or $build; inspect it before installing"
+    fi
+    case "$phase" in
+        ''|ready|"building $builder_uid"|"built $builder_uid") ;;
+        *) fail "an installation is recorded in $state; resume using its original administrator login" ;;
+    esac
+}
+
+check_build_tools() {
+    opam=$(type -P opam) || fail 'install opam on this Mac (brew install opam), then retry'
+    [ -x "$clt/usr/bin/clang" ] && [ -x "$clt/usr/bin/make" ] && [ -d "$clt/SDKs/MacOSX.sdk" ] ||
+        fail "install the Xcode command line tools at $clt (xcode-select --install), then retry"
+    /usr/bin/sudo -n -u "#$builder_uid" -- /usr/bin/env DEVELOPER_DIR="$clt" \
+        /usr/bin/xcrun --no-cache --find clang >/dev/null ||
+        fail "xcrun could not find clang in the Xcode command line tools at $clt"
+}
+
+managed_directory "$opt" 0 755
+if exists "$base"; then managed_directory "$base" 0 755; fi
+if exists "$toolchains"; then managed_directory "$toolchains" 0 755; fi
+read_phase
+planned_phase=$phase
+case "$phase" in
+    '')
+        print_plan
+        check_build_tools
+        printf 'Apply this plan? [y/N] '
+        IFS= read -r answer || answer=
+        if [[ "$answer" != [yY] && "$answer" != [yY][eE][sS] ]]; then
+            printf '\n%s\n' 'No changes applied.'
+            exit 0
+        fi
+        ;;
+    "building $builder_uid") check_build_tools ;;
+esac
+
+ensure_shared_directory "$base"
+ensure_shared_directory "$toolchains"
+if [ -n "$phase" ] || exists "$lock"; then managed_file "$lock"; fi
+exec 9>>"$lock"
+managed_file "$lock"
+lockf -s -t 0 9 || fail 'another Vog toolchain installer holds the lock'
+read_phase
+[ "$planned_phase" = "$phase" ] || fail 'the installation changed after inspection; rerun the installer'
+if [ "$phase" = ready ]; then
+    managed_directory "$switch" 0 755
+    verify_shared_tree
+    verify_runtime
+    printf 'Vog toolchain already verified at %s. No changes applied.\n' "$prefix"
+    exit 0
+fi
+
+prepare_private_directory() {
+    if ! exists "$1"; then mkdir -m 700 "$1"; fi
+    if [ "$(stat -f '%u' "$1")" = 0 ]; then
+        managed_directory "$1" 0 700
+        chown -n "$builder_uid:0" "$1"
+    fi
+    managed_directory "$1" "$builder_uid" 700
+}
+
+if [ "$phase" != "built $builder_uid" ]; then
+    [ -n "$phase" ] || write_state building "$builder_uid"
+    prepare_private_directory "$build"
+    prepare_private_directory "$switch"
+
+    printf 'Building Vog toolchain as %s at %s.\n' "$builder" "$prefix"
+    printf 'Using opam repository %s and private state at %s.\n' "$repository" "$opam_root"
+    if [ ! -f "$opam_root/config" ]; then
+        as_builder "$opam" init --root "$opam_root" --bare --no-setup --no-opamrc \
+            --no default "$repository" ||
+            fail 'opam initialization failed; check the diagnostics and rerun from a trusted terminal'
+    fi
+    switches=$(as_builder "$opam" switch list --root "$opam_root" --short) ||
+        fail "cannot inspect the private opam root at $opam_root"
+    if ! grep -Fxq -- "$switch" <<<"$switches"; then
+        as_builder "$opam" switch create --root "$opam_root" "$switch" --empty \
+            --no-install --no-switch --yes ||
+            fail 'local opam switch creation failed; rerun this installer to retry'
+    fi
+    as_builder "$opam" switch set-invariant --root "$opam_root" --switch "$switch" \
+        --no-action --yes "${packages[0]}" ||
+        fail 'cannot set the OCaml compiler invariant; rerun this installer to retry'
+    as_builder "$opam" install --root "$opam_root" --switch "$switch" --assume-depexts \
+        --yes "${packages[@]}" ||
+        fail "opam installation failed; see $opam_root/log and rerun this installer to retry"
+    installed=$(as_builder "$opam" list --root "$opam_root" --switch "$switch" \
+        --installed --short --columns=package) || fail 'cannot inspect installed opam packages'
+    for package in "${packages[@]}"; do
+        grep -Fxq -- "$package" <<<"$installed" || fail "opam did not install $package"
+    done
+    verify_runtime
+    write_state built "$builder_uid"
+fi
+
+printf 'Securing the shared switch at %s.\n' "$prefix"
+[ -d "$switch" ] && [ ! -L "$switch" ] || fail "missing managed switch directory $switch"
+chown -n 0:0 "$switch"
+chmod -N "$switch"
+chmod 700 "$switch"
+check_tree_types
+chown -n -R -P -x 0:0 "$switch"
+chmod -R -P -N "$switch"
+find -P -x "$switch" -mindepth 1 \( -type d -o -type f \) \
+    -exec chmod u-s,g-s,a-t,go-w,a+rX {} +
+verify_shared_tree
+chmod 755 "$switch"
+if ! (verify_runtime); then
+    chmod 700 "$switch"
+    fail 'shared switch verification failed; rerun this installer to retry'
+fi
+write_state ready
+printf 'Vog toolchain ready at %s\n' "$prefix"
+printf '%s\n' 'OCaml 5.3.0, Dune 3.23.1, bisect_ppx 2.8.3, ppxlib 0.35.0.'
