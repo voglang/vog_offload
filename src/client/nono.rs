@@ -261,12 +261,16 @@ impl Proxy {
             .args(["-p", &self.port.to_string()])
             .args(["-o", &format!("ProxyCommand={}", self.command)]);
     }
+
+    pub(super) fn unavailable_host(&self, diagnostic: &str) -> Option<&str> {
+        crate::nono_ssh::worker_connect_failed(diagnostic).then_some(self.host.as_str())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{atomic_write, smoke_with, ssh_command, tests::Temp};
+    use crate::client::{atomic_write, smoke_with, ssh_command, ssh_exchange, tests::Temp};
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -543,5 +547,57 @@ mod tests {
             stderr.contains("received <__nono-ssh-proxy> <2001:db8::1> <22>"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    fn ssh_routes_tailnet_worker_connect_failures_to_the_status_probe() {
+        for (host, proxy_error, expect_probe) in [
+            (
+                "worker.example.ts.net",
+                "voff: nono CONNECT returned HTTP 502: worker unavailable, unresolved, or SSH is refusing connections",
+                true,
+            ),
+            (
+                "worker.example.TS.NET.",
+                "voff: nono CONNECT returned HTTP 504: worker connection timed out",
+                true,
+            ),
+            (
+                "worker.example.ts.net",
+                "voff: nono CONNECT returned HTTP 403: destination denied. Check the nono profile grant for this worker",
+                false,
+            ),
+            (
+                "worker.example.ts.net",
+                "voff: nono CONNECT returned HTTP 407: proxy authentication rejected. Use the current nono session",
+                false,
+            ),
+            (
+                "worker.example.test",
+                "voff: nono CONNECT returned HTTP 504: worker connection timed out",
+                false,
+            ),
+        ] {
+            let temp = Temp::new();
+            let config = legacy_pairing(&temp);
+            let mut settings = configure(&config, None).unwrap();
+            let executable = temp.0.join("synthetic proxy");
+            fs::write(
+                &executable,
+                format!("#!/bin/sh\nprintf '%s\\n' '{}' >&2\nexit 1\n", proxy_error),
+            )
+            .unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let route = &mut settings.route;
+            route.nono = Some(Proxy::new(&executable, host.into(), 22).unwrap());
+            let error = ssh_exchange(route, &mut ssh_command(route), &json!({}), || {
+                assert!(expect_probe, "unexpected probe for {proxy_error}");
+                "synthetic status hint".into()
+            })
+            .unwrap_err();
+            assert!(error.message.contains(proxy_error), "{error:?}");
+            assert_eq!(error.message.contains("synthetic status hint"), expect_probe);
+            assert!(!error.unreachable, "{error:?}");
+        }
     }
 }

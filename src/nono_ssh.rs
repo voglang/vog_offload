@@ -14,6 +14,19 @@ use std::{
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADERS: usize = 16 * 1024;
+const WORKER_UNAVAILABLE: &str =
+    "nono CONNECT returned HTTP 502: worker unavailable, unresolved, or SSH is refusing connections";
+const WORKER_TIMEOUT: &str = "nono CONNECT returned HTTP 504: worker connection timed out";
+
+pub(crate) fn worker_connect_failed(diagnostic: &str) -> bool {
+    // The proxy helper reports CONNECT failures before forwarding SSH bytes.
+    diagnostic.lines().any(|line| {
+        matches!(
+            line.strip_prefix("voff: "),
+            Some(WORKER_UNAVAILABLE | WORKER_TIMEOUT)
+        )
+    })
+}
 
 pub(crate) fn worker_authority(host: &str, port: &str) -> Result<String, String> {
     if port != "22" {
@@ -154,8 +167,8 @@ fn check_response(headers: &[u8]) -> Result<(), String> {
     let message = match code {
         403 => "destination denied. Check the nono profile grant for this worker",
         407 => "proxy authentication rejected. Use the current nono session",
-        502 => "worker unavailable, unresolved, or SSH is refusing connections",
-        504 => "worker connection timed out",
+        502 => return Err(WORKER_UNAVAILABLE.into()),
+        504 => return Err(WORKER_TIMEOUT.into()),
         _ => "proxy rejected the connection",
     };
     Err(format!("nono CONNECT returned HTTP {code}: {message}"))

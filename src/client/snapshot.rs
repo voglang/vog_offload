@@ -1,6 +1,6 @@
 use super::{
-    check_identity, public_job, relay, request, resolve_config, result, rpc, ssh_command, valid_id,
-    Configured, Route,
+    check_identity, public_job, relay, request, resolve_config, result, rpc, ssh_command,
+    ssh_failure, valid_id, Configured, Route,
 };
 use crate::{
     digest,
@@ -96,13 +96,15 @@ fn read_output(mut input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 fn exchange(
+    route: Option<&Route>,
     command: &mut Command,
     send: impl FnOnce(&mut Input) -> Result<(), String>,
 ) -> Result<Value, String> {
-    exchange_with_limit(command, send, REPLY_LIMIT)
+    exchange_with_limit(route, command, send, REPLY_LIMIT)
 }
 
 fn exchange_with_limit(
+    route: Option<&Route>,
     command: &mut Command,
     send: impl FnOnce(&mut Input) -> Result<(), String>,
     reply_limit: usize,
@@ -116,7 +118,7 @@ fn exchange_with_limit(
     };
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let (sent, status, stdout, stderr) = thread::scope(|scope| {
+    let (sent, status, stdout, stderr, source_failed) = thread::scope(|scope| {
         let stdout = scope.spawn(move || read_output(stdout, reply_limit));
         let stderr = scope.spawn(move || read_output(stderr, DIAGNOSTIC_LIMIT));
         let sent = send(&mut input);
@@ -129,7 +131,7 @@ fn exchange_with_limit(
         let status = child.wait();
         let stdout = stdout.join().expect("stdout reader");
         let stderr = stderr.join().expect("stderr reader");
-        (sent, status, stdout, stderr)
+        (sent, status, stdout, stderr, source_failed)
     });
     let status = status.map_err(|error| format!("wait for SSH: {error}"))?;
     let stdout = stdout.map_err(|error| format!("read SSH reply: {error}"))?;
@@ -145,13 +147,20 @@ fn exchange_with_limit(
         // An older worker can reject the request before consuming the body.
         return response.map_err(|error| format!("invalid SSH worker reply: {error}"));
     }
-    sent?;
-    if !status.success() {
-        let diagnostic: String = String::from_utf8_lossy(&stderr).chars().take(500).collect();
-        return Err(format!(
-            "SSH transport failed ({status}): {:?}",
-            diagnostic.trim()
-        ));
+    match sent {
+        Err(error) if source_failed || status.success() => return Err(error),
+        sent if !status.success() => {
+            return Err(ssh_failure(
+                route,
+                status,
+                stdout.is_empty(),
+                &stderr,
+                sent.err(),
+                crate::enrollment_network::tailnet_ssh_hint,
+            )
+            .message);
+        }
+        _ => {}
     }
     if stdout.len() > reply_limit {
         return Err(format!(
@@ -177,7 +186,8 @@ pub(super) fn control_request(
         return Ok(reply);
     }
     exchange_with_limit(
-        &mut command(route),
+        Some(route),
+        command(route).env("LC_ALL", "C"),
         |input| writeln!(input, "{request}").map_err(|error| format!("send SSH request: {error}")),
         reply_limit,
     )
@@ -216,13 +226,14 @@ fn stage_header(request: &StageRequest<'_>, manifest_bytes: usize, hash: &str) -
 }
 
 fn upload(
+    route: &Route,
     command: &mut Command,
     header: &Value,
     root: &Path,
     manifest: &Manifest,
     manifest_bytes: &[u8],
 ) -> Result<Value, String> {
-    exchange(command, |input| {
+    exchange(Some(route), command, |input| {
         writeln!(input, "{header}").map_err(|error| format!("send snapshot header: {error}"))?;
         send_snapshot(root, manifest, manifest_bytes, input)
     })
@@ -306,7 +317,8 @@ fn stage_prepared(
             })
         } else {
             upload(
-                &mut command(route),
+                route,
+                command(route).env("LC_ALL", "C"),
                 header,
                 root,
                 &manifest,
@@ -408,7 +420,7 @@ mod tests {
             "-c",
             "head -c 262144 /dev/zero >&2; printf '%s\\n' '{\"v\":1,\"ok\":false,\"error\":\"request too large\"}'",
         ]);
-        let reply = exchange(piped(&mut command), |input| {
+        let reply = exchange(None, piped(&mut command), |input| {
             input
                 .write_all(&[0; 262_144])
                 .map_err(|error| error.to_string())
@@ -421,14 +433,14 @@ mod tests {
     fn exchange_refuses_an_oversized_acknowledgment_and_aborts_on_source_failure() {
         let mut oversized = Command::new("/bin/sh");
         oversized.args(["-c", "cat >/dev/null; head -c 262144 /dev/zero"]);
-        let error = exchange(piped(&mut oversized), |_| Ok(())).unwrap_err();
+        let error = exchange(None, piped(&mut oversized), |_| Ok(())).unwrap_err();
         assert!(
             error.contains(&format!("{REPLY_LIMIT}-byte limit")),
             "{error}"
         );
 
         let mut failed_source = Command::new("/bin/cat");
-        let error = exchange(piped(&mut failed_source), |input| {
+        let error = exchange(None, piped(&mut failed_source), |input| {
             input.write_all(b"partial snapshot").unwrap();
             Err("source changed during upload".into())
         })
@@ -484,7 +496,17 @@ mod tests {
             piped(&mut command);
             command
         };
-        let send = || upload(&mut endpoint(), &header, &source, &manifest, &encoded).unwrap();
+        let send = || {
+            upload(
+                &route,
+                &mut endpoint(),
+                &header,
+                &source,
+                &manifest,
+                &encoded,
+            )
+            .unwrap()
+        };
         let view = |value: &Value| {
             staged_view(
                 value,
@@ -508,7 +530,7 @@ mod tests {
 
         let request = json!({"v":1,"op":"discard-snapshot","id":ID});
         let cleaned = result(
-            exchange(&mut endpoint(), |input| {
+            exchange(Some(&route), &mut endpoint(), |input| {
                 writeln!(input, "{request}").map_err(|error| error.to_string())
             })
             .unwrap(),

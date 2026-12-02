@@ -18,10 +18,16 @@ pub(crate) const ENROLLMENT_REJECTION: &str =
     r#"{"error":"worker could not record the pending request"}"#;
 
 const STATUS_LIMIT: usize = 16 * 1024 * 1024;
+const STATUS_HINT_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "macos")]
 const TAILSCALE_INSTALLS: &[&str] = &["/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
 #[cfg(not(target_os = "macos"))]
 const TAILSCALE_INSTALLS: &[&str] = &["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
+#[cfg(target_os = "macos")]
+const TERMINAL_TAILSCALE_STATUS: &str =
+    "TAILSCALE_BE_CLI=1 /Applications/Tailscale.app/Contents/MacOS/Tailscale status";
+#[cfg(not(target_os = "macos"))]
+const TERMINAL_TAILSCALE_STATUS: &str = "tailscale status";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -259,18 +265,19 @@ fn installed_tailscale(path: &str) -> Option<&Path> {
     .then_some(executable)
 }
 
-fn read_status(executable: &Path) -> Result<Vec<u8>, String> {
+fn read_status(executable: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
     let mut child = Command::new(executable)
         .env_clear()
         .env("TAILSCALE_BE_CLI", "1")
-        .args(["status", "--json"])
+        .arg("status")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("cannot run Tailscale status: {error}"))?;
     let mut stdout = child.stdout.take().expect("piped status output");
-    let deadline = Instant::now() + ENROLLMENT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let result = (|| {
         let mut output = Vec::new();
         let mut buffer = [0; 8192];
@@ -309,12 +316,51 @@ fn read_status(executable: &Path) -> Result<Vec<u8>, String> {
     result
 }
 
-fn tailnet_status() -> Result<TailnetStatus, String> {
-    let executable = TAILSCALE_INSTALLS
+fn tailscale_executable() -> Result<&'static Path, String> {
+    TAILSCALE_INSTALLS
         .iter()
         .find_map(|path| installed_tailscale(path))
-        .ok_or("cannot find a trusted system installation of the Tailscale CLI")?;
-    parse_tailnet_status(&read_status(executable)?)
+        .ok_or_else(|| "cannot find a trusted system installation of the Tailscale CLI".into())
+}
+
+fn tailnet_status() -> Result<TailnetStatus, String> {
+    parse_tailnet_status(&read_status(
+        tailscale_executable()?,
+        &["--json"],
+        ENROLLMENT_TIMEOUT,
+    )?)
+}
+
+#[derive(Deserialize)]
+struct BackendStatus {
+    #[serde(rename = "BackendState")]
+    state: String,
+}
+
+fn status_hint(output: Result<Vec<u8>, String>) -> String {
+    let status = output
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<BackendStatus>(&bytes).ok());
+    match status.as_ref().map(|status| status.state.as_str()) {
+        Some("Running") => "Tailscale is running locally. SSH could not reach the worker.".into(),
+        Some("Stopped") => "Tailscale is stopped locally. Connect it and retry.".into(),
+        Some("NeedsLogin" | "NeedsMachineAuth") => format!(
+            "Tailscale needs login or device approval. Run `{TERMINAL_TAILSCALE_STATUS}` in your Terminal."
+        ),
+        _ => format!(
+            "Local Tailscale status is unavailable here. Run `{TERMINAL_TAILSCALE_STATUS}` in your Terminal."
+        ),
+    }
+}
+
+pub(crate) fn tailnet_ssh_hint() -> String {
+    status_hint(tailscale_executable().and_then(|executable| {
+        read_status(
+            executable,
+            &["--json", "--peers=false"],
+            STATUS_HINT_TIMEOUT,
+        )
+    }))
 }
 
 pub(crate) fn tailnet_ips() -> Result<(Vec<IpAddr>, Vec<IpAddr>), String> {
@@ -344,6 +390,46 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn ssh_hint_reports_only_the_local_backend_state() {
+        for (state, expected) in [
+            (
+                "Running",
+                "Tailscale is running locally. SSH could not reach the worker.",
+            ),
+            (
+                "Stopped",
+                "Tailscale is stopped locally. Connect it and retry.",
+            ),
+            (
+                "NeedsMachineAuth",
+                "Tailscale needs login or device approval.",
+            ),
+            ("NeedsLogin", "Tailscale needs login or device approval."),
+            (
+                "private-unrecognized-state",
+                "Local Tailscale status is unavailable here.",
+            ),
+        ] {
+            let output = serde_json::json!({
+                "BackendState": state,
+                "Peer": {"private-peer": {"DNSName": "private-host.ts.net"}},
+            });
+            let hint = status_hint(Ok(output.to_string().into_bytes()));
+            assert!(hint.starts_with(expected), "{hint}");
+            assert!(!hint.contains("private"), "{hint}");
+        }
+        for output in [
+            Err("private permission failure".into()),
+            Ok(b"private non-JSON output".to_vec()),
+        ] {
+            let hint = status_hint(output);
+            assert!(hint.contains(TERMINAL_TAILSCALE_STATUS), "{hint}");
+            assert!(hint.contains("in your Terminal"), "{hint}");
+            assert!(!hint.contains("private"), "{hint}");
+        }
+    }
 
     #[test]
     fn tailnet_membership_uses_assigned_ips_and_excludes_advertised_subnets() {

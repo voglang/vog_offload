@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -461,10 +461,62 @@ fn ssh_command(route: &Route) -> Command {
 }
 
 fn ssh(route: &Route, request: &Value) -> Result<Value, String> {
-    ssh_reply(&mut ssh_command(route), request).map_err(|error| error.message)
+    ssh_reply(route, request).map_err(|error| error.message)
 }
 
-fn ssh_reply(command: &mut Command, request: &Value) -> Result<Value, status::TransportError> {
+fn ssh_reply(route: &Route, request: &Value) -> Result<Value, status::TransportError> {
+    ssh_exchange(
+        route,
+        ssh_command(route).env("LC_ALL", "C"),
+        request,
+        crate::enrollment_network::tailnet_ssh_hint,
+    )
+}
+
+fn ssh_failure(
+    route: Option<&Route>,
+    exit: ExitStatus,
+    no_reply: bool,
+    stderr: &[u8],
+    send_error: Option<String>,
+    probe: impl FnOnce() -> String,
+) -> status::TransportError {
+    let diagnostic = std::str::from_utf8(stderr).ok().map(str::trim);
+    let connection_failure = diagnostic.filter(|_| exit.code() == Some(255) && no_reply);
+    let unavailable_host = connection_failure.and_then(status::unavailable_host);
+    let proxy_host = connection_failure
+        .and_then(|diagnostic| route?.nono.as_ref()?.unavailable_host(diagnostic));
+    let tailnet_failure =
+        route.is_some() && unavailable_host.or(proxy_host).is_some_and(tailnet_name);
+    let mut message = send_error.filter(|_| !tailnet_failure).unwrap_or_else(|| {
+        let rendered: String = String::from_utf8_lossy(stderr).chars().take(500).collect();
+        format!("SSH transport failed ({exit}): {:?}", rendered.trim())
+    });
+    if tailnet_failure {
+        message.push_str(". ");
+        message.push_str(probe().trim_end_matches('.'));
+    }
+    status::TransportError {
+        message,
+        unreachable: unavailable_host.is_some(),
+    }
+}
+
+fn tailnet_name(host: &str) -> bool {
+    const TAILNET_SUFFIX: &str = ".ts.net";
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() > TAILNET_SUFFIX.len()
+        && host
+            .get(host.len() - TAILNET_SUFFIX.len()..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(TAILNET_SUFFIX))
+}
+
+fn ssh_exchange(
+    route: &Route,
+    command: &mut Command,
+    request: &Value,
+    probe: impl FnOnce() -> String,
+) -> Result<Value, status::TransportError> {
     let mut child = command.spawn().map_err(|e| io_error("start SSH", e))?;
     let request = format!("{request}\n");
     let written = child
@@ -476,23 +528,14 @@ fn ssh_reply(command: &mut Command, request: &Value) -> Result<Value, status::Tr
         .wait_with_output()
         .map_err(|e| io_error("wait for SSH", e))?;
     if !response.status.success() {
-        let unreachable = response.status.code() == Some(255)
-            && response.stdout.is_empty()
-            && std::str::from_utf8(&response.stderr)
-                .is_ok_and(|stderr| status::connection_unavailable(stderr.trim()));
-        let diagnostic: String = String::from_utf8_lossy(&response.stderr)
-            .chars()
-            .take(500)
-            .collect();
-        let message = format!(
-            "SSH transport failed ({}): {:?}",
+        return Err(ssh_failure(
+            Some(route),
             response.status,
-            diagnostic.trim()
-        );
-        return Err(status::TransportError {
-            message,
-            unreachable,
-        });
+            response.stdout.is_empty(),
+            &response.stderr,
+            None,
+            probe,
+        ));
     }
     written.map_err(|e| io_error("send SSH request", e))?;
     serde_json::from_slice(&response.stdout)
@@ -1688,6 +1731,80 @@ mod tests {
         assert!(check_exit(&json!({"exit_code": 0, "invocations": 1})).is_ok());
         let error = check_exit(&json!({"exit_code": 0, "invocations": 2})).unwrap_err();
         assert_eq!(error, "synthetic build did not run exactly once");
+    }
+
+    #[test]
+    fn direct_ssh_probes_only_an_unanswered_tailnet_connect_failure() {
+        let route: Route = serde_json::from_value(json!({
+            "ssh_alias": "worker.fixture.ts.net",
+            "worker": "fixture",
+            "account": "voffworker"
+        }))
+        .unwrap();
+        let command = |diagnostic: &str, stdout: &str, code: &str| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    r#"read -r line; printf '%s' "$1" >&2; printf '%s' "$2"; exit "$3""#,
+                    "sh",
+                    diagnostic,
+                    stdout,
+                    code,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+        let timeout = "ssh: connect to host worker.fixture.ts.net port 22: Operation timed out";
+        for (stderr, stdout, code, expected_probe) in [
+            (timeout, "", "255", true),
+            (
+                "ssh: Could not resolve hostname worker.fixture.ts.net: Name or service not known",
+                "",
+                "255",
+                true,
+            ),
+            (
+                "ssh: connect to host worker.fixture.net port 22: Connection refused",
+                "",
+                "255",
+                false,
+            ),
+            (
+                "worker.fixture.ts.net: Permission denied (publickey).",
+                "",
+                "255",
+                false,
+            ),
+            ("Host key verification failed.", "", "255", false),
+            (timeout, "partial reply", "255", false),
+            (timeout, "", "1", false),
+        ] {
+            let error = ssh_exchange(
+                &route,
+                &mut command(stderr, stdout, code),
+                &json!({}),
+                || {
+                    assert!(expected_probe, "unexpected probe for {stderr}");
+                    "synthetic status hint".into()
+                },
+            )
+            .unwrap_err();
+            assert!(error.message.contains(stderr), "{error:?}");
+            assert_eq!(
+                error.message.contains("synthetic status hint"),
+                expected_probe
+            );
+        }
+        assert_eq!(
+            ssh_exchange(&route, &mut command(timeout, "{}", "0"), &json!({}), || {
+                panic!("successful SSH probed Tailscale")
+            })
+            .unwrap(),
+            json!({})
+        );
     }
 
     pub(super) struct Temp(pub(super) PathBuf);

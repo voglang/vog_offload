@@ -1,6 +1,6 @@
 use super::{
     atomic_write, check_identity, io_error, public_job, request, require_private, result,
-    ssh_command, ssh_reply, storage_root, versioned_reply, Configured, Route,
+    ssh_reply, storage_root, versioned_reply, Configured, Route,
 };
 use crate::submitter_grants::{absolute_path, check_ancestors, check_metadata, paired_address};
 use serde::{Deserialize, Serialize};
@@ -35,18 +35,18 @@ impl From<String> for TransportError {
     }
 }
 
-pub(super) fn connection_unavailable(diagnostic: &str) -> bool {
+pub(super) fn unavailable_host(diagnostic: &str) -> Option<&str> {
     // SSH also uses exit 255 for authentication and host-key failures.
     // Recognize only diagnostics from an unsuccessful network connection.
     if diagnostic.lines().count() != 1 {
-        return false;
+        return None;
     }
-    if let Some((_, reason)) = diagnostic
+    if let Some((host, rest)) = diagnostic
         .strip_prefix("ssh: connect to host ")
         .and_then(|rest| rest.split_once(" port "))
-        .and_then(|rest| rest.1.split_once(": "))
-        .filter(|(port, _)| port.parse::<u16>().is_ok())
     {
+        let (port, reason) = rest.split_once(": ")?;
+        port.parse::<u16>().ok()?;
         return matches!(
             reason,
             "Connection refused"
@@ -55,18 +55,20 @@ pub(super) fn connection_unavailable(diagnostic: &str) -> bool {
                 | "No route to host"
                 | "Network is unreachable"
                 | "Host is down"
-        );
+        )
+        .then_some(host);
     }
     diagnostic
         .strip_prefix("ssh: Could not resolve hostname ")
         .and_then(|rest| rest.split_once(": "))
-        .is_some_and(|(_, reason)| {
+        .and_then(|(host, reason)| {
             matches!(
                 reason,
                 "Name or service not known"
                     | "Temporary failure in name resolution"
                     | "nodename nor servname provided, or not known"
             )
+            .then_some(host)
         })
 }
 
@@ -424,7 +426,7 @@ pub(super) fn inspect(settings: &Configured, job: Option<&str>) -> Result<(), St
             if route.relay.is_some() {
                 request(route, query).map_err(TransportError::from)
             } else {
-                ssh_reply(ssh_command(route).env("LC_ALL", "C"), query)
+                ssh_reply(route, query)
             }
         },
         || cache_binding(settings),
@@ -729,7 +731,7 @@ mod tests {
             "ssh: connect to host worker port 22: Operation timed out",
             "ssh: Could not resolve hostname worker: Name or service not known",
         ] {
-            assert!(connection_unavailable(diagnostic), "{diagnostic}");
+            assert!(unavailable_host(diagnostic).is_some(), "{diagnostic}");
         }
         for diagnostic in [
             "voffworker@worker: Permission denied (publickey).",
@@ -737,7 +739,7 @@ mod tests {
             "ssh: connect to host worker port 22: Operation timed out\nHost key verification failed.",
             "unexpected SSH reply",
         ] {
-            assert!(!connection_unavailable(diagnostic), "{diagnostic}");
+            assert!(unavailable_host(diagnostic).is_none(), "{diagnostic}");
         }
     }
 }

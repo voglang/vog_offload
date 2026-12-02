@@ -336,6 +336,10 @@ the submitter's clock, so clock skew can affect it.
 Relay and custom SSH configurations can read live activity. Use
 `voff watch` after reconnect to recover intervening transitions.
 
+After a direct or nono SSH connection failure for a `.ts.net` worker,
+the submitter briefly checks local Tailscale status. The error reports
+the local connection state or gives a Terminal command to check it.
+
 ## Catch up after a disconnect
 
 Run `voff watch --host FGX` to read up to 64 retained events for your
