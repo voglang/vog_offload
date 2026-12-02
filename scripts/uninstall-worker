@@ -14,10 +14,11 @@ if [ "$#" -eq 1 ] && [[ "$1" = --help || "$1" = -h ]]; then
 Usage: voff worker uninstall [--preview] [--archive-dir PATH | --delete-data]
 
 Retire the local worker, including its service account and SSH access.
-Choose Archive, Delete, or Cancel. Archive is the default and saves the
-job data under the invoking user's ~/voff-archive. Use --archive-dir PATH
-to select a different directory. Its parent must already exist.
-Deleting job data requires typing DELETE.
+Choose Archive, Delete, or Cancel for job data and account-generated
+Library and .config data. Archive defaults to the invoking user's
+~/voff-archive. Use --archive-dir PATH to select a different directory.
+Its parent must already exist.
+Permanent deletion requires typing DELETE.
 Run with sudo to apply, or use --preview to show the plan without changes.
 HELP
     exit 0
@@ -77,6 +78,8 @@ home=$data/home
 state=$data/state
 claude_supervisor=$data/claude-supervisor
 claude_token=$install/claude-token
+isolation_credential=$install/isolation-credential
+home_entries=(Library .config)
 name_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$'
 guid_pattern='^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'
 
@@ -316,11 +319,11 @@ check_install_contents() {
         case "${path##*/}" in
             account-identity|worker.json|authorized_keys|lifecycle-profile.json|claude-profile.json) root_path "$path" file 644 ;;
             voff|nono|lifecycle-nono|launch-lifecycle|launch-standard|launch-claude|ssh-entry) root_path "$path" file 755 ;;
-            claude-token)
-                [ "$directory" = "$install" ] || fail 'unexpected Claude token in retirement staging'
+            claude-token|isolation-credential)
+                [ "$directory" = "$install" ] || fail "unexpected credential in retirement staging at $path"
                 root_path "$path" file
                 [[ "$(stat -f '%u %g %Lp' "$path")" =~ ^0\ 6[0-9]{2}\ 640$ ]] ||
-                    fail "unexpected Claude token permissions at $path"
+                fail "unexpected credential permissions at $path"
                 ;;
             .access.lock|.access-initializing|.provision.lock) root_path "$path" file 600 ;;
             enrollment) [ -d "$path" ] && [ ! -L "$path" ] || fail "expected an enrollment directory at $path" ;;
@@ -382,6 +385,25 @@ stop_enrollment() {
     fi
 }
 
+check_home() {
+    local directory=$1 path owner group mode
+    root_path "$directory" directory 755
+    check_archive_device "$directory"
+    for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
+        exists "$path" || continue
+        case "${path##*/}" in
+            Library|.config) ;;
+            *) fail "unexpected content at $path; review the worker home" ;;
+        esac
+        [ ! -L "$path" ] && [ -d "$path" ] || fail "expected worker directory at $path"
+        read -r owner group mode <<<"$(stat -f '%u %g %Lp' "$path")"
+        [[ ( "$owner $group" = "$uid $uid" || "$owner $group" = '0 0' ) && "$mode" =~ ^[0-7]{3}$ ]] &&
+            (( (8#$mode & 022) == 0 )) || fail "unexpected ownership or permissions at $path"
+        no_acl "$path"
+        check_archive_device "$path"
+    done
+}
+
 check_data() {
     local directory=$1 path
     if ! exists "$directory"; then return; fi
@@ -390,10 +412,7 @@ check_data() {
     for path in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
         exists "$path" || continue
         case "${path##*/}" in
-            home)
-                root_path "$path" directory 755
-                require_empty "$path"
-                ;;
+            home) check_home "$path" ;;
             state|claude-supervisor)
                 [[ "${path##*/}" != claude-supervisor || "$directory" = "$data" ]] ||
                     fail 'unexpected Claude supervisor state in retirement staging'
@@ -619,7 +638,7 @@ inspect() {
                 ! exists "$path" || fail "active worker path reappeared after retirement at $path"
             done
         fi
-        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist" "$claude_supervisor" "$claude_token"; do
+        for path in "$entry" "$keys" "$rule" "$home" "$enrollment_plist" "$claude_supervisor" "$claude_token" "$isolation_credential"; do
             ! exists "$path" || fail "active worker path reappeared after retirement at $path"
         done
         if exists "$archive"; then
@@ -640,6 +659,10 @@ inspect() {
     if exists "$claude_token"; then
         [ "$account" = voffworker ] && [ "$(stat -f '%u %g %Lp' "$claude_token")" = "0 $uid 640" ] ||
             fail "unexpected Claude token group at $claude_token"
+    fi
+    if exists "$isolation_credential"; then
+        [ "$account" = voffworker ] && [ "$(stat -f '%u %g %Lp' "$isolation_credential")" = "0 $uid 640" ] ||
+            fail "unexpected isolation credential group at $isolation_credential"
     fi
     check_enrollment_inbox "$source/enrollment"
     if exists "$enrollment_plist"; then
@@ -668,9 +691,15 @@ inspect() {
     check_account
     check_remote_login
     check_data "$data"
-    for path in "$home" "$state"; do
-        if exists "$path" && exists "$archive_data/${path##*/}"; then
-            fail "both active and archived paths exist for $path"
+    if exists "$state" && exists "$archive_data/state"; then
+        fail "both active and archived paths exist for $state"
+    fi
+    if [ "$journal_version" -eq 1 ] && exists "$home" && exists "$archive_data/home"; then
+        fail "both active and archived paths exist for $home"
+    fi
+    for path in "${home_entries[@]}"; do
+        if exists "$home/$path" && exists "$archive_data/home/$path"; then
+            fail "both active and archived paths exist for $home/$path"
         fi
     done
     if exists "$entry"; then
@@ -704,34 +733,124 @@ enrollment_processes() {
         }'
 }
 
-# Running jobs hold a BSD flock. An orphaned "running" receipt without a
-# process or a live lease is uncertain and is preserved with the other records.
-activity() {
-    local flag status processes control job lease details ignored enrollment_pid=
-    [ "$phase" = disposed ] && return 0
+worker_processes() {
+    local flag status processes ignored= details enrollment_pid
     if [ "${1-}" = allow-enrollment ]; then
         details=$(enrollment_details) || exit 1
         enrollment_pid=$(printf '%s\n' "$details" | awk '/^[[:blank:]]*pid = [1-9][0-9]*$/ {print $3}')
+        if [[ "$enrollment_pid" =~ ^[1-9][0-9]*$ ]]; then
+            ignored=$(enrollment_processes "$enrollment_pid") || fail 'cannot inspect enrollment listener processes'
+        fi
     fi
     for flag in -u -U; do
         if processes=$(pgrep -l "$flag" "$uid"); then
-            if [[ "$enrollment_pid" =~ ^[1-9][0-9]*$ ]]; then
-                ignored=$(enrollment_processes "$enrollment_pid") || fail 'cannot inspect enrollment listener processes'
-                processes=$(printf '%s\n' "$processes" | awk -v ignored="$ignored" '
-                    BEGIN { count = split(ignored, pids); for (i = 1; i <= count; i++) skip[pids[i]] = 1 }
-                    !($1 in skip)') || fail 'cannot filter enrollment listener processes'
-                [ -n "$processes" ] || continue
-            fi
-            printf 'processes are active for %s (UID %s):\n' "$account" "$uid"
-            printf '%s\n' "$processes" | sed 's/[^[:print:]]/?/g'
-            return
+            printf '%s\n' "$processes" | awk -v ignored="$ignored" '
+                BEGIN { count = split(ignored, pids); for (i = 1; i <= count; i++) skip[pids[i]] = 1 }
+                !($1 in skip)' || fail 'cannot filter enrollment listener processes'
         else
             status=$?
             [ "$status" -eq 1 ] || fail "cannot check processes for $account"
         fi
     done
+}
+
+read_worker_domain() {
+    local result status
+    if result=$(launchctl print "user/$uid" 2>&1); then
+        [ -n "$result" ] || fail "launchctl returned an empty user domain for UID $uid"
+        printf '%s\n' "$result"
+    else
+        status=$?
+        case "$status:$result" in
+            "112:Could not find domain for user: $uid"|"3:Could not print domain: 3: No such process") ;;
+            *) fail "cannot inspect launchd domain user/$uid (exit $status): $result" ;;
+        esac
+    fi
+}
+
+review_worker_services() {
+    local domain target rows pid label details path program expected command
+    domain=$(read_worker_domain) || exit 1
+    [ -n "$domain" ] || return 0
+    target=user/$uid
+    rows=$(printf '%s\n' "$domain" | awk -v target="$target" -v uid="$uid" '
+        NR == 1 { if ($0 != target " = {") exit 1 }
+        $1 == "type" && $2 == "=" && $3 == "user" { user = 1 }
+        $1 == "handle" && $2 == "=" && $3 == uid { handle = 1 }
+        $1 == "gui" && $2 == "asid" && $4 !~ /^(0|-1|4294967295)$/ { exit 1 }
+        $1 == "session" && $2 == "=" && $3 != "Background" { exit 1 }
+        $1 == "subdomains" && $2 == "=" && $3 == "{" { guarded = 1; next }
+        $1 == "unmanaged" && $2 == "processes" && $3 == "=" && $4 == "{" { guarded = 1; next }
+        guarded { if ($0 !~ /^[[:blank:]]*}[[:blank:]]*$/) exit 1; guarded = 0; next }
+        $1 == "services" && $2 == "=" && $3 == "{" { services++; inside = 1; next }
+        inside && $0 ~ /^[[:blank:]]*}[[:blank:]]*$/ { inside = 0; next }
+        inside {
+            if (NF != 3 || $1 !~ /^([0-9]+|-)$/ || $3 !~ /^[A-Za-z0-9_.-]+$/ || seen[$3]++) exit 1
+            print $1, $3
+        }
+        END { if (!user || !handle || services != 1 || inside || guarded) exit 1 }
+    ') || fail "cannot verify an idle background launchd domain at $target; check for a login session or unmanaged process"
+    # Distinguish a verified empty domain from an absent domain.
+    printf '%s\n' '0 - -'
+    while read -r pid label; do
+        [ -n "$label" ] || continue
+        expected= command=
+        case "$label" in
+            com.apple.distnoted.xpc.agent) expected=/usr/sbin/distnoted; command=distnoted ;;
+            com.apple.lsd) expected=/usr/libexec/lsd; command=lsd ;;
+            com.apple.cfprefsd.xpc.agent) expected=/usr/sbin/cfprefsd; command=cfprefsd ;;
+            com.apple.trustd.agent) expected=/usr/libexec/trustd; command=trustd ;;
+            com.apple.secd) expected=/usr/libexec/secd; command=secd ;;
+            com.apple.containermanagerd) expected=/usr/libexec/containermanagerd; command=containermanage ;;
+            com.apple.metadata.mdbulkimport)
+                expected=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdbulkimport
+                command=mdbulkimport
+                ;;
+            com.apple.pluginkit.pkd) expected=/usr/libexec/pkd; command=pkd ;;
+        esac
+        if [[ "$pid" = 0 || "$pid" = - ]]; then
+            pid=0
+        elif [ -z "$expected" ]; then
+            fail "unrecognized running launchd service $target/$label (PID $pid)"
+        fi
+        details=$(launchctl print "$target/$label" 2>&1) ||
+            fail "cannot verify launchd service $target/$label"
+        [ "${details%%$'\n'*}" = "$target/$label = {" ] &&
+            [ "$(sed -n 's/^[[:blank:]]*domain = //p' <<<"$details")" = "$target" ] ||
+            fail "unexpected launchd service domain for $target/$label"
+        path=$(sed -n 's/^[[:blank:]]*path = //p' <<<"$details")
+        if [ -n "$expected" ]; then
+            program=$(sed -n 's/^[[:blank:]]*program = //p' <<<"$details")
+            [ "$path" = "/System/Library/LaunchAgents/$label.plist" ] && [ "$program" = "$expected" ] ||
+                fail "unrecognized launchd configuration for $target/$label"
+        elif [[ "$label" != com.apple.* || "$path" != /System/Library/* || ! -e "$path" ||
+                "$path" = *$'\n'* || "$path" = *'/../'* || "$path" = *'/./'* ]]; then
+            fail "unrecognized dormant launchd service $target/$label"
+        fi
+        program=$(sed -n 's/^[[:blank:]]*pid = //p' <<<"$details")
+        [ "${program:-0}" = "$pid" ] || fail "launchd service changed while inspecting $target/$label; retry uninstall"
+        printf '%s %s %s\n' "$pid" "$label" "${command:--}"
+    done <<<"$rows"
+}
+
+receipt_state() {
+    /usr/bin/perl -MJSON::PP -MFcntl=:DEFAULT,:mode -e '
+        my $path = shift;
+        sysopen(my $file, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die "$path: $!\n";
+        my @info = stat($file);
+        @info && S_ISREG($info[2]) && $info[3] == 1 or die "unsafe worker receipt $path\n";
+        local $/;
+        my $receipt = decode_json(<$file>);
+        ref($receipt) eq "HASH" && defined($receipt->{state}) && !ref($receipt->{state})
+            or die "invalid worker receipt $path\n";
+        print $receipt->{state};
+    ' -- "$1"
+}
+
+job_activity() {
+    local status control job lease receipt job_state
     if [ "$EUID" -ne 0 ]; then
-        printf '%s\n' 'job leases require administrator privileges to inspect'
+        printf '%s\n' 'run sudo voff worker uninstall --preview to verify job leases and launchd services'
         return
     fi
     control=$state/control
@@ -748,22 +867,77 @@ activity() {
             fail "unexpected job directory at $job"
         check_archive_device "$job"
         lease=$job/lease.lock
-        exists "$lease" || continue
-        [ ! -L "$lease" ] && [ -f "$lease" ] &&
-            [ "$(stat -f '%u %g %Lp %l' "$lease")" = "$uid $uid 600 1" ] ||
-            fail "unexpected job lease at $lease"
-        check_archive_device "$lease"
-        if lockf -s -t 0 7 7<"$lease"; then
-            continue
-        else
-            status=$?
-            if [ "$status" -eq 75 ]; then
-                printf 'job %s holds an execution lease\n' "${job##*/}"
-                return
+        if exists "$lease"; then
+            [ ! -L "$lease" ] && [ -f "$lease" ] &&
+                [ "$(stat -f '%u %g %Lp %l' "$lease")" = "$uid $uid 600 1" ] ||
+                fail "unexpected job lease at $lease"
+            check_archive_device "$lease"
+            if lockf -s -t 0 7 7<"$lease"; then
+                :
+            else
+                status=$?
+                if [ "$status" -eq 75 ]; then
+                    printf 'job %s holds an execution lease\n' "${job##*/}"
+                    return
+                fi
+                fail "cannot check job lease at $lease"
             fi
-            fail "cannot check job lease at $lease"
         fi
+        # A committed purge can already have removed some receipts.
+        [ "$phase" = retiring ] || continue
+        receipt=$job/receipt.json
+        # Staging may create a control directory before publishing a receipt.
+        if ! exists "$receipt" && ! exists "$lease"; then continue; fi
+        [ ! -L "$receipt" ] && [ -f "$receipt" ] &&
+            [ "$(stat -f '%u %g %Lp %l' "$receipt")" = "$uid $uid 600 1" ] ||
+            fail "cannot verify job receipt at $receipt"
+        check_archive_device "$receipt"
+        job_state=$(receipt_state "$receipt" 2>/dev/null) || fail "cannot read job state at $receipt"
+        case "$job_state" in
+            running|cancelling|uncertain)
+                printf 'job %s has an uncertain outcome (%s)\n' "${job##*/}" "$job_state"
+                return
+                ;;
+            staged|cancelled|completed|cleaning|cleaned) ;;
+            *) fail "unrecognized job state at $receipt" ;;
+        esac
     done
+}
+
+check_activity() {
+    local policy=${1-} active details
+    busy= services= domain_loaded=no
+    [ "$phase" = disposed ] && return 0
+    if [ "$policy" = allow-enrollment ] && [ "$EUID" -eq 0 ] && [ "$user_present" = yes ]; then
+        if details=$(review_worker_services 2>&1); then
+            services=$details
+            if [ -n "$services" ]; then domain_loaded=yes; fi
+        else
+            busy=${details#worker uninstall: }
+        fi
+    fi
+    active=$(unrecognized_worker_processes "$policy") || exit 1
+    if [ -n "$active" ]; then
+        busy=$(printf 'processes are active for %s (UID %s):\n%s\n%s' "$account" "$uid" "$active" "$busy" |
+            sed 's/[^[:print:]]/?/g')
+    elif [ -z "$busy" ]; then
+        busy=$(job_activity) || exit 1
+    fi
+}
+
+unrecognized_worker_processes() {
+    local processes
+    processes=$(worker_processes "${1-}" | sort -u) || exit 1
+    printf '%s\n%s\n%s\n' "$services" '---' "$processes" | awk '
+        $0 == "---" { processes = 1; next }
+        !processes && $1 > 0 { name[$1] = $3; next }
+        processes && NF && (NF != 2 || !($1 in name) || ($2 != name[$1] &&
+            !(name[$1] == "containermanage" && $2 == "containermanagerd")))
+    ' || fail 'cannot match worker processes to launchd services'
+}
+
+worker_service_labels() {
+    awk 'NF && $2 != "-" {print $2}' <<<"$services" | sort
 }
 
 refuse_busy() {
@@ -771,8 +945,7 @@ refuse_busy() {
     if [ "$1" = quiesced ]; then
         printf '%s\n' 'The worker endpoint is disabled.' >&2
     fi
-    printf 'If jobs are idle and only macOS per-user services remain, verify the domain with sudo launchctl print user/%s before stopping it with sudo launchctl bootout user/%s.\n' "$uid" "$uid" >&2
-    fail 'review worker job status and wait for the worker to be idle before retrying uninstall'
+    fail 'review sudo voff worker status, resolve any uncertain job outcome, and retry when the worker is idle'
 }
 
 print_plan() {
@@ -788,6 +961,11 @@ print_plan() {
     if exists "$enrollment_plist"; then
         printf '  Stop the enrollment listener and remove %s\n' "$enrollment_plist"
     fi
+    if [ "$domain_loaded" = yes ]; then
+        printf '  Stop the worker launchd domain user/%s\n' "$uid"
+        awk 'NF && $2 != "-" && $1 > 0 {print "    " $2}' <<<"$services" | sort
+        awk '$1 == 0 && $2 != "-" {dormant++} END {if (dormant) print "    Dormant macOS services: " dormant}' <<<"$services"
+    fi
     if exists "$enrollment_dir"; then
         printf '  Remove the enrollment inbox at %s and its pending requests\n' "$enrollment_dir"
     fi
@@ -797,10 +975,13 @@ print_plan() {
         printf '  Remove the worker membership from the local Remote Login access list (%s)\n' "$ssh_group"
     fi
     if exists "$home"; then
-        printf '  Remove the empty worker home at %s\n' "$home"
+        printf '  Remove the worker home directory at %s\n' "$home"
     fi
     if exists "$claude_token"; then
         printf '  Permanently delete the dedicated Claude token at %s\n' "$claude_token"
+    fi
+    if exists "$isolation_credential"; then
+        printf '  Remove the installer isolation fixture at %s\n' "$isolation_credential"
     fi
     if exists "$claude_supervisor"; then
         printf '  Delete private Claude supervisor state at %s\n' "$claude_supervisor"
@@ -838,9 +1019,9 @@ job_directory_count() {
 print_data_plan() {
     if [ "$phase" = disposed ]; then
         if [ "$disposition" = archive ]; then
-            printf '  Job data archived at %s\n' "$destination_file"
+            printf '  Worker data archived at %s\n' "$destination_file"
         else
-            printf '  Finish removing the staged job data\n'
+            printf '  Finish removing the staged worker data\n'
         fi
         printf '  Clear retirement staging at %s\n' "$archive"
         return
@@ -848,7 +1029,8 @@ print_data_plan() {
     if [ "$phase" = purging ]; then
         printf '  Finish the committed deletion of worker job data.\n'
     fi
-    local source=$state job_count workspace_count allocated
+    local source=$state job_count workspace_count allocated name home_path verb=Archive
+    if [ "$disposition" = delete ]; then verb='Permanently delete'; fi
     if exists "$archive_data/state"; then source=$archive_data/state; fi
     if exists "$source"; then
         printf '  Job data at %s\n' "$source"
@@ -864,6 +1046,13 @@ print_data_plan() {
     else
         printf '  No worker job data found at %s\n' "$source"
     fi
+    for name in "${home_entries[@]}"; do
+        home_path=$home/$name
+        if exists "$archive_data/home/$name"; then home_path=$archive_data/home/$name; fi
+        if exists "$home_path"; then
+            printf '  %s account-generated home data at %s\n' "$verb" "$home_path"
+        fi
+    done
     if [ "$disposition" = delete ] && [ "$phase" = retiring ]; then
         printf '  Permanently delete worker job data.\n'
     elif [ "$disposition" = archive ] && [ -n "$destination_file" ]; then
@@ -976,15 +1165,28 @@ select_plan() {
 plan_fingerprint() {
     local path
     printf '%s\n' "$worker" "$account" "$uid" "$user_guid" "$group_guid" \
-        "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$journal_version" "$phase"
-    for path in "$entry" "$keys" "$data" "$home" "$state" "$archive_data" \
-        "$archive_data/home" "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir" \
-        "$claude_token" "$claude_supervisor"; do
+        "$member_name" "$member_guid" "$remote_guid" "$user_present" "$group_present" "$journal_version" "$phase" "$domain_loaded"
+    worker_service_labels
+    for path in "$entry" "$keys" "$data" "$state" "$archive_data" \
+        "$archive_data/state" "$rule" "$install" "$enrollment_plist" "$enrollment_dir" \
+        "$claude_token" "$claude_supervisor" "$isolation_credential"; do
         if exists "$path"; then stat -f '%N %d %i' "$path" || return 1; fi
     done
-    if exists "$keys"; then shasum -a 256 "$keys"; fi
-    if exists "$enrollment_plist"; then shasum -a 256 "$enrollment_plist"; fi
-    if exists "$pending"; then shasum -a 256 "$pending"; fi
+    worker_home_fingerprint || return 1
+    if exists "$keys"; then shasum -a 256 "$keys" || return 1; fi
+    if exists "$enrollment_plist"; then shasum -a 256 "$enrollment_plist" || return 1; fi
+    if exists "$pending"; then shasum -a 256 "$pending" || return 1; fi
+}
+
+worker_home_fingerprint() {
+    local directory name
+    for directory in "$home" "$archive_data/home"; do
+        if ! exists "$directory"; then continue; fi
+        stat -f '%N %d %i' "$directory" || return 1
+        for name in "${home_entries[@]}"; do
+            if exists "$directory/$name"; then stat -f '%N %d %i' "$directory/$name" || return 1; fi
+        done
+    done
 }
 
 inspect
@@ -993,8 +1195,8 @@ if [ "$absent" = yes ]; then
     exit 0
 fi
 select_plan
+check_activity allow-enrollment
 print_plan
-busy=$(activity allow-enrollment) || exit 1
 if [ "$preview" = yes ]; then
     if [ -n "$busy" ]; then printf '  Activity check: %s\n' "$busy"; fi
     printf '%s\n' 'Preview only. No changes applied.'
@@ -1029,8 +1231,11 @@ if [ "$journal_version" -ne 2 ] && [ -z "$requested" ]; then
 fi
 
 planned=$(plan_fingerprint) || fail 'cannot record the reviewed plan'
+planned_home=$(worker_home_fingerprint) || fail 'cannot record the reviewed worker home data'
+planned_services=$(worker_service_labels) || fail 'cannot record the reviewed launchd services'
+planned_domain=$domain_loaded
 if [ "$disposition" = delete ]; then
-    printf 'Permanently delete the worker job data and uninstall %s? Type DELETE to confirm. ' "$worker"
+    printf 'Permanently delete the listed worker data and uninstall %s? Type DELETE to confirm. ' "$worker"
     IFS= read -r answer && [ "$answer" = DELETE ] || cancel
 else
     [ -n "$destination_file" ] ||
@@ -1082,6 +1287,8 @@ if exists "$install"; then
     fi
 fi
 inspect
+check_activity allow-enrollment
+[ -z "$busy" ] || refuse_busy active
 current=$(plan_fingerprint) || fail 'cannot recheck the reviewed plan'
 [ "$absent" = no ] && [ "$current" = "$planned" ] ||
     fail 'the worker changed after preview. Review a new plan'
@@ -1089,8 +1296,6 @@ if [ "$phase" = retiring ] && [ "$disposition" = delete ]; then
     purge_state=$(directory_identity "$state") || exit 1
     purge_install=$(directory_identity "$install") || exit 1
 fi
-busy=$(activity allow-enrollment) || exit 1
-[ -z "$busy" ] || refuse_busy active
 
 write_pending() {
     local next_phase=$1
@@ -1125,6 +1330,24 @@ stage_move() {
     ! exists "$source" || fail "could not move $source to $destination"
 }
 
+stage_home_entries() {
+    local name current
+    current=$(worker_home_fingerprint) || fail 'cannot verify the reviewed worker home data'
+    [ "$current" = "$planned_home" ] || fail 'worker home data changed after preview. Review a new plan'
+    if ! exists "$home"; then return; fi
+    check_home "$home"
+    for name in "${home_entries[@]}"; do
+        exists "$home/$name" || continue
+        if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
+        root_path "$archive_data" directory 755
+        if ! exists "$archive_data/home"; then mkdir -m 755 "$archive_data/home"; fi
+        check_home "$archive_data/home"
+        if ! (stage_move "$home/$name" "$archive_data/home/$name"); then
+            fail "cannot stage worker home data at $home/$name; correct any macOS filesystem access restriction for this terminal and retry sudo voff worker uninstall"
+        fi
+    done
+}
+
 remove_worker_home() {
     local path=$1
     if ! exists "$path"; then return; fi
@@ -1134,6 +1357,22 @@ remove_worker_home() {
     check_archive_device "$path"
     require_empty "$path"
     rmdir "$path" || fail "cannot remove the empty worker home at $path"
+}
+
+stop_worker_services() {
+    local remaining current_services active
+    check_account
+    check_activity allow-enrollment
+    [ -z "$busy" ] || refuse_busy quiesced
+    [ "$domain_loaded" = yes ] || return 0
+    current_services=$(worker_service_labels) || fail 'cannot recheck the reviewed launchd services'
+    [ "$planned_domain" = yes ] && [ "$current_services" = "$planned_services" ] ||
+        fail 'the worker launchd services changed after preview. Review a new plan'
+    active=$(unrecognized_worker_processes) || exit 1
+    [ -z "$active" ] || fail 'a new worker process appeared before stopping launchd. Review a new plan'
+    launchctl bootout "user/$uid" || fail "cannot stop the reviewed launchd domain user/$uid; retry sudo voff worker uninstall"
+    remaining=$(read_worker_domain) || exit 1
+    [ -z "$remaining" ] || fail "the worker launchd domain user/$uid is still loaded; retry sudo voff worker uninstall"
 }
 
 retire_worker() {
@@ -1157,7 +1396,8 @@ retire_worker() {
     stop_enrollment
     stage_move "$entry" "$archive/ssh-entry"
     stage_move "$keys" "$archive/authorized_keys"
-    busy=$(activity) || exit 1
+    stop_worker_services
+    check_activity
     [ -z "$busy" ] || refuse_busy quiesced
 
     # Keep the account-only Match rule in force until the account is gone.
@@ -1178,12 +1418,16 @@ retire_worker() {
     [ "$remote_guid" = "$planned_remote_guid" ] && [ "$member_name" = no ] && [ "$member_guid" = no ] ||
         fail 'could not verify removal of the worker Remote Login membership'
 
-    busy=$(activity) || exit 1
+    check_activity
     [ -z "$busy" ] || refuse_busy quiesced
     if exists "$claude_token"; then
         # Remove the credential from the live installation before any staging move.
         rm -f "$claude_token" || fail "cannot delete the dedicated Claude token at $claude_token"
         ! exists "$claude_token" || fail "the dedicated Claude token remains at $claude_token"
+    fi
+    if exists "$isolation_credential"; then
+        rm -f "$isolation_credential" || fail "cannot remove the isolation fixture at $isolation_credential"
+        ! exists "$isolation_credential" || fail "the isolation fixture remains at $isolation_credential"
     fi
     if exists "$claude_supervisor"; then
         check_data "$data"
@@ -1191,10 +1435,18 @@ retire_worker() {
         ! exists "$claude_supervisor" || fail "supervisor state remains at $claude_supervisor"
     fi
     if [ "$disposition" = archive ] && exists "$state"; then
+        ! exists "$archive/.jobs.tar.gz" || fail 'live job data appeared after this archive was prepared'
         if ! exists "$archive_data"; then mkdir -m 755 "$archive_data"; fi
         root_path "$archive_data" directory 755
         stage_move "$state" "$archive_data/state"
     fi
+    if [ "$disposition" = archive ] && exists "$archive/.jobs.tar.gz"; then
+        local name
+        for name in "${home_entries[@]}"; do
+            ! exists "$home/$name" || fail "live home data appeared after this archive was prepared at $home/$name"
+        done
+    fi
+    stage_home_entries
     if [ "$user_present" = yes ]; then
         dscl /Local/Default -delete "/Users/$account" || fail "cannot delete local user $account"
         check_account
@@ -1208,7 +1460,7 @@ retire_worker() {
     remove_worker_home "$home"
     stage_move "$rule" "$archive/000-voff.conf"
     if [ "$disposition" = archive ]; then stage_move "$install" "$archive/install"; fi
-    busy=$(activity) || exit 1
+    check_activity
     [ -z "$busy" ] || refuse_busy quiesced
 }
 
@@ -1242,7 +1494,7 @@ if [ "$phase" = retiring ]; then
     retire_worker
     if [ "$disposition" = archive ]; then
         if ! (export_worker_archive "$archive" "$operator_uid" "$destination_file" yes); then
-            fail "job data remains staged at $archive_data/state. Restore access or free space at $destination_file, then retry sudo voff worker uninstall. Use --archive-dir to choose a different location"
+            fail "worker data remains staged at $archive_data. Resolve any reported permission or space error, then retry sudo voff worker uninstall. Use --archive-dir to choose a different archive destination"
         fi
         archive_digest=$(shasum -a 256 "$archive/.jobs.tar.gz") ||
             fail 'cannot verify the digest of the staged archive'
@@ -1259,7 +1511,7 @@ fi
 
 if [ "$phase" = purging ]; then
     inspect
-    busy=$(activity) || exit 1
+    check_activity
     [ -z "$busy" ] || refuse_busy quiesced
     check_purge_path "$state" "$purge_state"
     if exists "$state"; then
@@ -1272,18 +1524,17 @@ fi
 
 if [ "$disposition" = archive ]; then
     verify_worker_archive_destination "$destination_file" "$operator_uid" "$archive_digest" ||
-        fail "cannot verify the committed job archive at $destination_file. Restore that archive and retry sudo voff worker uninstall"
+        fail "cannot verify the committed worker archive at $destination_file. Restore that archive and retry sudo voff worker uninstall"
 fi
 if exists "$archive"; then
     check_stage_contents
-    remove_worker_home "$archive_data/home"
-    rm -rf -x "$archive" || fail "cannot clear worker retirement staging at $archive"
+    rm -rf -x "$archive" || fail "cannot clear worker retirement staging at $archive; correct any macOS filesystem access restriction for this terminal and retry sudo voff worker uninstall"
     ! exists "$archive" || fail "worker retirement staging remains at $archive"
     sync
 fi
 rm -f "$pending" || fail "cannot clear the completed uninstall record at $pending"
 if [ "$disposition" = archive ]; then
-    printf 'Worker %s uninstalled. Job data archived at %s\n' "$worker" "$destination_file"
+    printf 'Worker %s uninstalled. Worker data archived at %s\n' "$worker" "$destination_file"
 else
-    printf 'Worker %s uninstalled. Job data deleted.\n' "$worker"
+    printf 'Worker %s uninstalled. Worker data deleted.\n' "$worker"
 fi

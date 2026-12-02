@@ -20,7 +20,7 @@ const USER_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000001";
 const GROUP_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000002";
 const PEER_GUID: &str = "AAAAAAAA-0000-0000-0000-000000000003";
 const JOB: &str = "abcdef00000000000000000000000000";
-const JOB_RECEIPT: &[u8] = b"{\"state\":\"running\"}\n";
+const JOB_RECEIPT: &[u8] = b"{\"state\":\"completed\"}\n";
 const AUTHORIZATIONS: &str = "# fixture grant ledger\nrestrict ssh-ed25519 fixture alpha\n";
 
 struct Worker {
@@ -197,9 +197,12 @@ case "$2" in
     '%u %g %Lp %l'|'%u %g %Lp')
         case "$3" in
             "$FIXTURE/db/data/state"|"$FIXTURE/db/data/state/"*|"$FIXTURE/db/data/claude-supervisor"|\
+            "$FIXTURE/db/data/home/Library"|"$FIXTURE/db/data/home/.config"|\
+            "$FIXTURE/db/voff-archive/"*/data/home/Library|"$FIXTURE/db/voff-archive/"*/data/home/.config|\
             "$FIXTURE/db/voff-archive/"*/data/state|"$FIXTURE/db/voff-archive/"*/data/state/*|\
             "$FIXTURE/library/Application Support/org.voglang.voff/enrollment"|"$FIXTURE/db/voff-archive/"*/install/enrollment) ids='601 601' ;;
-            "$FIXTURE/library/Application Support/org.voglang.voff/claude-token") ids='0 601' ;;
+            "$FIXTURE/library/Application Support/org.voglang.voff/claude-token"|\
+            "$FIXTURE/library/Application Support/org.voglang.voff/isolation-credential") ids='0 601' ;;
             *) ids='0 0' ;;
         esac
         case "$3" in
@@ -237,6 +240,14 @@ if [ -f "$FIXTURE/directory/enrollment-loaded" ]; then
 fi
 if [ "${ACTIVE_PROCESS-no}" = yes ]; then
     printf '%s\n' '1234 fixture-process'
+    found=yes
+fi
+if [ -f "$FIXTURE/directory/user-domain" ]; then
+    printf '%s\n' '421 distnoted' '422 containermanage'
+    found=yes
+fi
+if [ "${UNRECOGNIZED_DISTNOTED-no}" = yes ]; then
+    printf '%s\n' '423 distnoted'
     found=yes
 fi
 [ "$found" = yes ]
@@ -367,6 +378,12 @@ case "${2-}" in
             exit 143
         fi
         ;;
+    "$FIXTURE/db/data/home/.config")
+        if [ "${FAIL_HOME_STAGE-no}" = yes ]; then
+            printf '%s\n' 'mv: Operation not permitted' >&2
+            exit 1
+        fi
+        ;;
 esac
 exec /bin/mv "$@"
 "#,
@@ -393,6 +410,10 @@ fi
 if [ "${FAIL_STATE_DELETE-no}" = yes ] && [ "${!#}" = "$FIXTURE/db/data/state" ]; then
     /bin/rm -r "$FIXTURE/db/data/state/workspaces"
     printf '%s\n' 'fixture partial state deletion' >&2
+    exit 1
+fi
+if [ "${FAIL_HOME_CLEANUP-no}" = yes ] && [ "${!#}" = "$FIXTURE/db/voff-archive/AAAAAAAA-0000-0000-0000-000000000001" ]; then
+    printf '%s\n' 'rm: Operation not permitted' >&2
     exit 1
 fi
 for path in "$@"; do
@@ -424,6 +445,42 @@ exec /usr/bin/shlock "$@"
                 "launchctl",
                 r#"
 case "$*" in
+    'print user/601')
+        if [ ! -f "$FIXTURE/directory/user-domain" ]; then
+            printf '%s\n' 'Could not find domain for user: 601' >&2
+            exit 112
+        fi
+        printf '%s\n' 'user/601 = {' '  type = user' '  handle = 601' '  session = Background' '  services = {'
+        printf '%s\n' '    421 - com.apple.distnoted.xpc.agent' '    422 - com.apple.containermanagerd'
+        if [ "${UNKNOWN_DOMAIN_SERVICE-no}" = yes ]; then
+            printf '%s\n' '    0 - org.fixture.unknown'
+        fi
+        printf '%s\n' '  }' '}'
+        ;;
+    'print user/601/com.apple.distnoted.xpc.agent')
+        printf '%s\n' 'user/601/com.apple.distnoted.xpc.agent = {' '  domain = user/601' '  pid = 421'
+        printf '%s\n' '  program = /usr/sbin/distnoted' '  path = /System/Library/LaunchAgents/com.apple.distnoted.xpc.agent.plist' '}'
+        ;;
+    'print user/601/com.apple.containermanagerd')
+        printf '%s\n' 'user/601/com.apple.containermanagerd = {' '  domain = user/601' '  pid = 422'
+        printf '%s\n' '  program = /usr/libexec/containermanagerd' '  path = /System/Library/LaunchAgents/com.apple.containermanagerd.plist' '}'
+        ;;
+    'print user/601/org.fixture.unknown')
+        printf '%s\n' 'user/601/org.fixture.unknown = {' '  domain = user/601' '  path = /Library/LaunchAgents/org.fixture.unknown.plist' '}'
+        ;;
+    'bootout user/601')
+        [ -f "$FIXTURE/directory/user-domain" ]
+        [ ! -f "$FIXTURE/directory/enrollment-loaded" ]
+        [ ! -f "$FIXTURE/library/Application Support/org.voglang.voff/ssh-entry" ]
+        [ -f "$FIXTURE/library/.voff-retiring" ]
+        if [ "${FAIL_USER_BOOTOUT-no}" = yes ]; then exit 95; fi
+        /bin/rm "$FIXTURE/directory/user-domain"
+        printf '%s\n' "$*" >>"$FIXTURE/directory/domain-bootouts"
+        if [ "${HOME_DATA_AT_SHUTDOWN-no}" = yes ]; then
+            mkdir -m 700 "$FIXTURE/db/data/home/Library"
+            printf '%s\n' 'appeared during shutdown' >"$FIXTURE/db/data/home/Library/fixture"
+        fi
+        ;;
     'print system/org.voglang.voff.enrollment')
         [ -f "$FIXTURE/directory/enrollment-loaded" ] || exit 1
         printf '\tpath = %s\n\tpid = 4321\n' "$FIXTURE/library/LaunchDaemons/org.voglang.voff.enrollment.plist"
@@ -468,6 +525,17 @@ esac
 
     fn pending(&self) -> PathBuf {
         self.root.join("library/.voff-retiring")
+    }
+
+    fn seed_home_data(&self) {
+        for (name, mode, content) in [
+            ("Library", 0o700, b"worker preferences\n".as_slice()),
+            (".config", 0o755, b"worker configuration\n".as_slice()),
+        ] {
+            let path = self.root.join("db/data/home").join(name);
+            DirBuilder::new().mode(mode).create(&path).unwrap();
+            self.file(path.join("fixture"), content, 0o600);
+        }
     }
 
     fn seed_enrollment(&self) -> PathBuf {
@@ -718,6 +786,163 @@ fn planned_archive(output: &Output) -> PathBuf {
         .find_map(|line| line.strip_prefix("  Archive job data to "))
         .unwrap_or_else(|| panic!("no archive destination in {plan}"));
     PathBuf::from(path)
+}
+
+#[test]
+fn reviews_and_quiesces_only_the_recognized_idle_worker_domain() {
+    let worker = Worker::new("voffworker", None);
+    let loaded = worker.root.join("directory/user-domain");
+    let bootouts = worker.root.join("directory/domain-bootouts");
+    worker.file(&loaded, b"", 0o600);
+    worker.seed_enrollment();
+    let preview = worker.run(&["--preview"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        plan.contains("Stop the worker launchd domain user/601"),
+        "{plan}"
+    );
+    assert!(plan.contains("com.apple.distnoted.xpc.agent"), "{plan}");
+    assert!(plan.contains("com.apple.containermanagerd"), "{plan}");
+    assert!(!plan.contains("Activity check"), "{plan}");
+    assert!(loaded.exists());
+    assert!(!bootouts.exists());
+
+    for flag in ["UNRECOGNIZED_DISTNOTED", "UNKNOWN_DOMAIN_SERVICE"] {
+        let blocked = worker.run(&["--delete-data"], b"DELETE\n", Some(flag));
+        assert!(!blocked.status.success(), "{blocked:?}");
+        assert!(loaded.exists());
+        assert!(!bootouts.exists());
+        assert_active(&worker);
+    }
+    for state in ["running", "cancelling", "uncertain"] {
+        worker.file(
+            worker.job().join("receipt.json"),
+            format!("{{\"state\":\"{state}\"}}\n"),
+            0o600,
+        );
+        let blocked = worker.run(&["--delete-data"], b"DELETE\n", None);
+        assert!(!blocked.status.success(), "{blocked:?}");
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("uncertain outcome"));
+        assert!(loaded.exists());
+        assert!(!bootouts.exists());
+        assert_active(&worker);
+    }
+    worker.file(worker.job().join("receipt.json"), JOB_RECEIPT, 0o600);
+
+    let cancelled = worker.run(&["--delete-data"], b"\n", None);
+    assert!(cancelled.status.success(), "{cancelled:?}");
+    assert!(loaded.exists());
+    assert!(!bootouts.exists());
+    assert_active(&worker);
+
+    let failed = worker.run(&["--delete-data"], b"DELETE\n", Some("FAIL_USER_BOOTOUT"));
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("cannot stop the reviewed launchd domain")
+    );
+    assert!(loaded.exists());
+    assert!(!bootouts.exists());
+    assert!(worker.pending().is_file());
+    assert!(worker.job().join("receipt.json").is_file());
+
+    let changed = worker.run(&[], b"DELETE\n", Some("HOME_DATA_AT_SHUTDOWN"));
+    assert!(!changed.status.success(), "{changed:?}");
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("home data changed after preview"));
+    assert!(worker.root.join("db/data/home/Library/fixture").is_file());
+    assert!(worker.pending().is_file());
+
+    let retired = worker.run(&[], b"DELETE\n", None);
+    assert!(retired.status.success(), "{retired:?}");
+    assert!(!loaded.exists());
+    assert_eq!(fs::read_to_string(bootouts).unwrap(), "bootout user/601\n");
+    assert_retired(&worker);
+}
+
+#[test]
+fn archives_worker_home_data_after_a_partial_stage_without_following_links() {
+    let worker = Worker::new("voffworker", None);
+    worker.seed_home_data();
+    let live = worker.root.join("db/data/home");
+    let stage = worker.stage().join("data/home");
+    let operator_file = worker.root.join("operator/.config/submitter");
+    symlink(&operator_file, live.join("Library/linked")).unwrap();
+    worker.file(
+        worker.install().join("isolation-credential"),
+        b"never archive",
+        0o640,
+    );
+
+    let preview = worker.run(&["--preview"], b"", None);
+    assert!(preview.status.success(), "{preview:?}");
+    let plan = String::from_utf8_lossy(&preview.stdout);
+    for name in ["Library", ".config"] {
+        assert!(plan.contains(live.join(name).to_str().unwrap()), "{plan}");
+    }
+    let refused = worker.run(&[], b"\n\nyes\n", Some("FAIL_HOME_STAGE"));
+    assert!(!refused.status.success(), "{refused:?}");
+    let destination = planned_archive(&refused);
+    assert!(!destination.exists());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("macOS filesystem access restriction")
+    );
+    assert!(worker.pending().is_file());
+    assert!(stage.join("Library/fixture").is_file());
+    assert!(live.join(".config/fixture").is_file());
+    assert!(worker.root.join("directory/user").is_file());
+    assert!(!worker.install().join("isolation-credential").exists());
+
+    let retired = worker.run(&[], b"yes\n", None);
+    assert!(retired.status.success(), "{retired:?}");
+    let entries = Command::new("/usr/bin/tar")
+        .arg("-tvzf")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(entries.status.success(), "{entries:?}");
+    let listed = String::from_utf8_lossy(&entries.stdout);
+    for line in [
+        "home/Library/fixture",
+        "home/.config/fixture",
+        "home/Library/linked ->",
+    ] {
+        assert!(listed.contains(line), "{listed}");
+    }
+    assert!(!listed.contains("isolation-credential"), "{listed}");
+    assert_eq!(fs::read(&operator_file).unwrap(), b"submitter fixture\n");
+    assert_eq!(fs::metadata(destination).unwrap().mode() & 0o777, 0o600);
+    assert_retired(&worker);
+}
+
+#[test]
+fn resumes_confirmed_home_deletion_with_private_staging() {
+    let worker = Worker::new("voffworker", None);
+    worker.seed_home_data();
+    let live = worker.root.join("db/data/home");
+    symlink(worker.root.join("operator/.config"), live.join(".other")).unwrap();
+    let refused = worker.run(&["--delete-data"], b"DELETE\n", None);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unexpected content"));
+    assert_active(&worker);
+    fs::remove_file(live.join(".other")).unwrap();
+    symlink(
+        worker.root.join("operator/.config"),
+        live.join("Library/linked"),
+    )
+    .unwrap();
+
+    let failed = worker.run(&["--delete-data"], b"DELETE\n", Some("FAIL_HOME_CLEANUP"));
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("macOS filesystem access restriction"));
+    assert!(worker.pending().is_file());
+    assert_eq!(fs::metadata(worker.stage()).unwrap().mode() & 0o777, 0o700);
+    assert!(worker.stage().join("data/home/Library/fixture").exists());
+    assert!(!live.exists());
+    assert!(!worker.archive_dir().exists());
+
+    let retired = worker.run(&[], b"DELETE\n", None);
+    assert!(retired.status.success(), "{retired:?}");
+    assert_retired(&worker);
 }
 
 #[test]
@@ -985,7 +1210,7 @@ fn requires_exact_delete_confirmation_for_either_selection_method() {
         let input = format!("{select_delete}DELETE\n");
         let applied = worker.run(args, input.as_bytes(), Some("REFUSE_DIRECTORY_RENAMES"));
         assert!(applied.status.success(), "{applied:?}");
-        assert!(String::from_utf8_lossy(&applied.stdout).contains("Job data deleted."));
+        assert!(String::from_utf8_lossy(&applied.stdout).contains("Worker data deleted."));
         assert!(!worker.archive_dir().exists());
         assert_retired(&worker);
     }

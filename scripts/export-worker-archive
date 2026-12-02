@@ -155,46 +155,51 @@ verify_worker_archive_destination() {
 
 export_worker_archive() {
     local stage=$1 operator_uid=$2 destination=$3 create_parent=${4-no}
-    local source=$stage/data/state sealed=$stage/.jobs.tar.gz temporary digest manifest=
+    local source=$stage/data sealed=$stage/.jobs.tar.gz temporary digest manifest=
     local members=(-T /dev/null)
     if ! exists "$sealed"; then
-        if exists "$source"; then
+        if exists "$source/state" || exists "$source/home/Library" || exists "$source/home/.config"; then
             manifest=$(mktemp "$stage/.job-files.XXXXXXXX") ||
-                fail "cannot list staged job data under $stage"
+                fail "cannot list staged worker data under $stage"
             if ! /usr/bin/perl - "$stage" "$source" >"$manifest" <<'PERL'
 use strict;
 use warnings;
 use File::Find;
 use Fcntl qw(:mode);
-my ($stage, $source) = @ARGV;
+my ($stage, $data) = @ARGV;
 $SIG{__WARN__} = sub { die @_ };
 my ($device) = stat($stage) or die "cannot inspect staging filesystem: $!\n";
--d $source && !-l $source or die "invalid staged job directory: $source\n";
 my %links;
-find({no_chdir => 1, wanted => sub {
-    my ($dev, $inode, $mode, $count) = lstat($_) or die "cannot inspect $_: $!\n";
-    $dev == $device or die "job data crosses a filesystem at $_\n";
-    my $relative = 'state' . substr($_, length($source));
-    if ($relative =~ m{\Astate/(?:registry\.lock|control/[a-f0-9]{32}/lease\.lock)\z}) {
-        S_ISREG($mode) && $count == 1 or die "unexpected worker lock at $_\n";
-        return;
-    }
-    S_ISDIR($mode) || S_ISLNK($mode) || S_ISREG($mode)
-        or die "cannot archive special file $_\n";
-    if (S_ISREG($mode) && $count > 1) {
-        $links{$inode} //= [$count, $_];
-        --$links{$inode}[0];
-    }
-    print "$relative\0" or die "cannot write job archive file list: $!\n";
-}}, $source);
-for my $remaining (values %links) {
-    $remaining->[0] == 0 or die "job file has a hard link outside staged state: $remaining->[1]\n";
+for my $source ("$data/state", "$data/home") {
+    next unless -e $source || -l $source;
+    -d $source && !-l $source or die "invalid staged worker directory: $source\n";
+    # Older pending retirements could stage an empty home.
+    next if $source eq "$data/home" && !-d "$source/Library" && !-d "$source/.config";
+    find({no_chdir => 1, wanted => sub {
+        my ($dev, $inode, $mode, $count) = lstat($_) or die "cannot inspect $_: $!\n";
+        $dev == $device or die "worker data crosses a filesystem at $_\n";
+        my $relative = substr($_, length($data) + 1);
+        if ($relative =~ m{\Astate/(?:registry\.lock|control/[a-f0-9]{32}/lease\.lock)\z}) {
+            S_ISREG($mode) && $count == 1 or die "unexpected worker lock at $_\n";
+            return;
+        }
+        S_ISDIR($mode) || S_ISLNK($mode) || S_ISREG($mode)
+            or die "cannot archive special file $_\n";
+        if (S_ISREG($mode) && $count > 1) {
+            $links{$inode} //= [$count, $_];
+            --$links{$inode}[0];
+        }
+        print "$relative\0" or die "cannot write worker archive file list: $!\n";
+    }}, $source);
 }
-close(STDOUT) or die "cannot flush job archive file list: $!\n";
+for my $remaining (values %links) {
+    $remaining->[0] == 0 or die "worker file has a hard link outside staged data: $remaining->[1]\n";
+}
+close(STDOUT) or die "cannot flush worker archive file list: $!\n";
 PERL
             then
                 rm -f "$manifest"
-                fail "cannot safely archive job data under $source"
+                fail "cannot safely archive worker data under $source"
             fi
             members=(-C "$stage/data" --null --no-recursion -T "$manifest")
         fi
@@ -206,7 +211,7 @@ PERL
             ! gzip -t "$temporary"; then
             if [ -n "$manifest" ]; then rm -f "$manifest"; fi
             rm -f "$temporary"
-            fail "could not package job data from $source"
+            fail "could not package worker data from $source"
         fi
         if [ -n "$manifest" ]; then rm -f "$manifest"; fi
         mv "$temporary" "$sealed" || fail "cannot seal the staged job archive at $sealed"
@@ -217,5 +222,5 @@ PERL
     # Only the root shell opens the trusted source. The operator process reads
     # the bytes from stdin and performs all filesystem operations on its side.
     worker_archive_destination "$destination" "$operator_uid" yes "$create_parent" "$digest" <"$sealed" ||
-        fail "archive publication is pending. Staged job data is preserved at $stage"
+        fail "archive publication is pending. Staged worker data is preserved at $stage"
 }
