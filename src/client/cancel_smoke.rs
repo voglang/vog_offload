@@ -810,6 +810,25 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
 
     #[test]
+    fn cancellation_retries_transport_errors_only() {
+        for error in [
+            "cancel reply unresolved: SSH transport failed (exit status: 255): \"disconnected\"",
+            "cancel reply unresolved: read relay frame length: failed to fill whole buffer",
+        ] {
+            assert!(lost_cancel_reply(error), "{error}");
+        }
+        for error in [
+            "worker rejected request: \"the running controller predates job cancellation\"",
+            "cancel: invalid worker protocol version",
+            "cancel reply unresolved: invalid SSH worker reply: expected value at line 1 column 1",
+            "cancel reply unresolved: invalid relay SSH reply: expected value at line 1 column 1",
+            "worker returned a different job ID",
+        ] {
+            assert!(!lost_cancel_reply(error), "{error}");
+        }
+    }
+
+    #[test]
     fn smoke_recovers_a_lost_cancel_reply_and_preserves_unrelated_jobs() {
         let temp = Temp::new();
         let worker_state = temp.0.join("worker-state");
@@ -903,6 +922,7 @@ esac
         assert_eq!(receipt.outcome, "passed");
         assert!(receipt.replay_verified);
         assert_eq!(receipt.cancel_attempts.len(), 4);
+        assert!(receipt.cancel_attempts[0].retryable);
         assert!(receipt.cancel_attempts[0]
             .error
             .as_deref()
