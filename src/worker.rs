@@ -608,6 +608,12 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
 fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), String> {
     let control = config.control(id);
     let workspace = config.workspace(id);
+    // The lease protects this accepted job while the broker check runs.
+    // A cancel can still update the receipt before the controller claims it.
+    let before = read_receipt(config, id)?;
+    let prepared =
+        (before["state"] == "running" && before["claimed"] != true && before["kind"] == "snapshot")
+            .then(|| execution::command(config, id, &before));
     let (submitter, mut launcher, invocations, stdout, stderr, fixtures) = {
         let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
@@ -618,10 +624,13 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         if receipt["state"] != "running" || receipt["claimed"] == true {
             return Err("execution already claimed or unavailable".into());
         }
+        if receipt != before {
+            return Err("execution receipt changed before claim".into());
+        }
         private_dir(&workspace, false)?;
         let submitter = field(&receipt, "submitter")?.to_owned();
-        let mut command = if receipt["kind"] == "snapshot" {
-            match execution::command(config, id, &receipt) {
+        let mut command = if let Some(prepared) = prepared {
+            match prepared {
                 Ok(command) => command,
                 Err(why) => return registry.uncertain(id, &mut receipt, &why),
             }
@@ -1782,6 +1791,114 @@ exec "$@"
             "configured claude launcher or policy changed after dispatch"
         );
         assert_eq!(read_receipt(&config, ID).unwrap(), receipt);
+    }
+
+    #[test]
+    fn waiting_for_broker_preflight_keeps_the_registry_available() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const SIBLING: &str = "12121212121212121212121212121212";
+        let fixture = Fixture::new();
+        let config = &fixture.config();
+        let (header, body) = snapshot_payload(&[("task", b"synthetic input", false)]);
+        request(&fixture.policy, snapshot_frame(&header, &body).as_slice()).unwrap();
+        dispatch(
+            config,
+            &json!({
+                "v": 1, "op": "stage", "id": SIBLING, "topic": "sibling",
+                "reason": "synthetic fixture", "input": "alpha\n",
+            }),
+        )
+        .unwrap();
+
+        let launcher = fixture.directory.join("launch-claude");
+        fs::write(
+            &launcher,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" != --check ]; then
+    printf 'launched\n' >> "$1/.launches"
+    exit
+fi
+dir=${0%/*}
+: > "$dir/check-ready"
+while [ ! -e "$dir/check-release" ]; do /bin/sleep 0.02; done
+printf 'voff-claude-profile-v1\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&launcher, fixture.directory.join("nono")).unwrap();
+        let token = fixture.directory.join("claude-token");
+        fs::write(&token, b"synthetic credential\n").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let submitter = access::Submitter {
+            name: "fixture-user".into(),
+            llm: true,
+        };
+        let execute = json!({
+            "v": 1, "op": "exec-snapshot", "id": ID, "mode": "llm", "provider": "claude",
+            "argv": ["/bin/true"], "outputs": [],
+            "profile": include_str!("../scripts/claude-profile.json"),
+        });
+        let ready = fixture.directory.join("check-ready");
+        let release = fixture.directory.join("check-release");
+        let wait_until_ready = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "broker check did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        std::thread::scope(|scope| {
+            let launch = scope.spawn(|| execution::launch(config, &submitter, ID, &execute));
+            wait_until_ready();
+            let (sender, receiver) = mpsc::channel();
+            scope.spawn(move || {
+                let status = dispatch(config, &json!({"v": 1, "op": "status", "id": ID}));
+                let sibling = dispatch(config, &json!({"v": 1, "op": "cancel", "id": SIBLING}));
+                sender.send((status, sibling)).unwrap();
+            });
+            let concurrent = receiver.recv_timeout(Duration::from_secs(2));
+            fs::write(&release, []).unwrap();
+            assert_eq!(launch.join().unwrap().unwrap()["state"], "running");
+            let (status, sibling) = concurrent.expect("admission check blocked the registry");
+            assert_eq!(status.unwrap()["state"], "staged");
+            assert_eq!(sibling.unwrap()["state"], "cancelled");
+        });
+
+        fs::remove_file(&ready).unwrap();
+        fs::remove_file(&release).unwrap();
+        let control = config.control(ID);
+        let lease = controlled_file(&control.join("lease.lock"), false).unwrap();
+        lock(&lease, false).unwrap();
+        std::thread::scope(|scope| {
+            let controller = scope.spawn(move || execute_accepted(config, ID, lease));
+            wait_until_ready();
+            let (sender, receiver) = mpsc::channel();
+            scope.spawn(move || {
+                let cancel = dispatch(config, &json!({"v": 1, "op": "cancel", "id": ID}));
+                sender.send(cancel).unwrap();
+            });
+            let concurrent = receiver.recv_timeout(Duration::from_secs(2));
+            fs::write(&release, []).unwrap();
+            controller.join().unwrap().unwrap();
+            assert_eq!(
+                concurrent
+                    .expect("controller check blocked the registry")
+                    .unwrap()["state"],
+                "cancelling"
+            );
+        });
+        let cancelled = read_receipt(config, ID).unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert_eq!(cancelled["invocations"], 0);
+        assert!(cancelled["claimed_ms"].is_null());
+        assert!(cancelled["started_ms"].is_null());
+        assert!(!config.workspace(ID).join(".launches").exists());
     }
 
     fn watch(config: &Config, after: Option<&Value>) -> Value {

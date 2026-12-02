@@ -53,6 +53,31 @@ model="$(printf '%s' "$catalog" | /usr/bin/perl -MJSON::PP -e '
 ')" || exit 26
 unset catalog
 
+classify_codex_failure() {
+    /usr/bin/perl -MJSON::PP -e '
+        my $events = shift eq "events";
+        my $error = "";
+        if ($events) {
+            while (<STDIN>) {
+                my $event = eval { decode_json($_) };
+                next unless ref($event) eq "HASH" && ($event->{type} // "") eq "turn.failed";
+                next unless ref($event->{error}) eq "HASH";
+                my $message = $event->{error}{message};
+                $error .= "$message\n" if defined($message) && !ref($message);
+            }
+        } else {
+            local $/;
+            $error = <STDIN> // "";
+        }
+        exit 28 if $error =~ /\b(?:HTTP|status)[ :]+(?:401|403)\b/i;
+        exit 29 if $error =~ /\b(?:HTTP|status)[ :]+429\b/i;
+        exit 30 if $error =~ /\b(?:HTTP|status)[ :]+(?:404|407|5[0-9]{2})\b/i;
+        exit 31 if !$events && $error =~ /error (?:finding codex home|loading configuration)|workspace routing discovery failed/i;
+        exit 32 if !$events && $error =~ /certificate|error sending request/i;
+        exit 24;
+    ' "$1"
+}
+
 reply="$(
     # Send only CLI stdout to the outer substitution. Classify stderr in
     # memory on failure so URLs, headers and bodies never reach job logs.
@@ -68,17 +93,19 @@ reply="$(
         status=$?
     fi
     [ "$status" -ne 142 ] || exit 27  # 128 + SIGALRM on macOS
-    printf '%s' "$diagnostic" | /usr/bin/perl -e '
-        local $/;
-        my $error = <STDIN> // "";
-        exit 28 if $error =~ /\b(?:HTTP|status)[ :]+(?:401|403)\b/i;
-        exit 29 if $error =~ /\b(?:HTTP|status)[ :]+429\b/i;
-        exit 30 if $error =~ /\b(?:HTTP|status)[ :]+(?:404|407|5[0-9]{2})\b/i;
-        exit 31 if $error =~ /error (?:finding codex home|loading configuration)|workspace routing discovery failed/i;
-        exit 32 if $error =~ /certificate|error sending request/i;
-        exit 24;
-    '
-)" || exit "$?"
+    printf '%s' "$diagnostic" | classify_codex_failure stderr
+)" || {
+    status=$?
+    case "$status" in
+        24|31|32)
+            # Codex can report the HTTP status only in its JSON event stream.
+            classified=0
+            printf '%s\n' "$reply" | classify_codex_failure events || classified=$?
+            case "$classified" in 28|29|30) exit "$classified" ;; esac
+            ;;
+    esac
+    exit "$status"
+}
 
 # The CLI event stream establishes the reply, a single completed turn and
 # absence of tool items. It does not attribute the reply to a backend model.

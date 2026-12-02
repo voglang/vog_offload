@@ -281,7 +281,12 @@ fn clean(
     }
     let control = config.control(id);
     match receipt["state"].as_str() {
-        Some("cleaned") => return Ok(result(receipt)),
+        Some("cleaned") => {
+            // Older workers could finish a verified clean via discard and leave the seal behind.
+            remove_workspace(&control.join(SEALED))?;
+            sync_dir(&control)?;
+            return Ok(result(receipt));
+        }
         Some("completed") => {
             let (_, actual) = sealed_manifest(&sealed_root(&control)?, &declared_paths(receipt)?)?;
             if actual != digest {
@@ -555,6 +560,53 @@ mod tests {
             assert!(!control.join(INCOMING).exists(), "{kind}");
             assert!(owned_receipt(&config, OWNER, ID).unwrap()["output_manifest_sha256"].is_null());
         }
+    }
+
+    #[test]
+    fn discard_refuses_to_finish_interrupted_verified_cleanup() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let workspace = config.workspace(ID);
+        fs::write(workspace.join("output"), b"verified output").unwrap();
+        let collected = request(&config, OWNER, ID, &collect_request()).unwrap();
+        let control = config.control(ID);
+        let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        receipt["state"] = json!("cleaning");
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("clean --digest"));
+        assert_eq!(
+            owned_receipt(&config, OWNER, ID).unwrap()["state"],
+            "cleaning"
+        );
+        assert!(!snapshot::discard_pending(&config, OWNER, ID).unwrap());
+        assert!(workspace.is_dir());
+        assert!(control.join(SEALED).is_dir());
+
+        let clean = clean_request(&collected);
+        let result = request(&config, OWNER, ID, &clean).unwrap();
+        assert_eq!(result["state"], "cleaned");
+        assert!(!workspace.exists());
+        assert!(!control.join(SEALED).exists());
+        assert_eq!(request(&config, OWNER, ID, &clean).unwrap(), result);
+    }
+
+    #[test]
+    fn verified_cleanup_removes_outputs_left_by_an_old_discard() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        fs::write(config.workspace(ID).join("output"), b"verified output").unwrap();
+        let collected = request(&config, OWNER, ID, &collect_request()).unwrap();
+        let control = config.control(ID);
+        snapshot::remove_owned_workspace(&config, OWNER, ID).unwrap();
+        let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        receipt["state"] = json!("cleaned");
+        receipt["cleaned_ms"] = json!(123);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+
+        let result = request(&config, OWNER, ID, &clean_request(&collected)).unwrap();
+        assert_eq!(result["cleaned_ms"], 123);
+        assert!(!control.join(SEALED).exists());
     }
 
     #[test]

@@ -307,8 +307,20 @@ fn run_with(
             config,
             &receipt.route,
         );
+        let logs_hint = if provider.id == "codex" && receipt.terminal.is_some() {
+            let logs = job_command(
+                "logs",
+                &receipt.job_id,
+                &receipt.host,
+                config,
+                &receipt.route,
+            );
+            format!("\nFor launcher output, run {logs}. The fixture keeps raw provider output out of job logs.")
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "{error}\nInspect the fixture job with {status}\n{name} smoke receipt at {}{save_error}",
+            "{error}\nInspect the fixture job with {status}{logs_hint}\n{name} smoke receipt at {}{save_error}",
             path.display()
         ));
     }
@@ -1126,6 +1138,20 @@ exit "$MOCK_EXIT"
             assert!(arguments.contains(option), "{arguments}");
         }
         fs::remove_file(temp.0.join(OUTPUT)).unwrap();
+        for (status, expected) in [
+            (401, 28),
+            (403, 28),
+            (429, 29),
+            (404, 30),
+            (407, 30),
+            (503, 30),
+        ] {
+            let failed = [json!({
+                "type":"turn.failed",
+                "error":{"message":format!("unexpected status {status} {PROVIDER_CANARY}")},
+            })];
+            assert_eq!(run(&catalog, &failed, "1", ""), Some(expected));
+        }
         for (code, diagnostic, expected) in [
             ("1", "unclassified", 24),
             ("1", "unexpected status 401 Unauthorized", 28),
@@ -1340,6 +1366,11 @@ exit "$MOCK_EXIT"
             let error = result.unwrap_err();
             assert!(error.contains("exact PONG"), "{error}");
             assert!(!error.contains(PROVIDER_CANARY), "{error}");
+            if provider.id == "codex" {
+                let id = receipt["job_id"].as_str().unwrap();
+                assert!(error.contains(&format!("voff logs {id} --host")), "{error}");
+                assert!(error.contains("keeps raw provider output out of job logs"));
+            }
             assert_eq!(receipt["outcome"], "failed");
             assert_eq!(receipt["verified_result"], Value::Null);
             assert_eq!(receipt["cleaned"], false);

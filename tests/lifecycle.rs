@@ -528,6 +528,64 @@ esac
 }
 
 #[test]
+fn completion_waits_for_a_child_that_closed_its_logs() {
+    let fixture = Fixture::new();
+    let (state, owner, _) = cancellation_worker(&fixture);
+    let script = br#"set -eu
+exec 3>processes
+printf 'pending' > result.txt
+(
+    : > child-ready
+    remaining=600
+    until [ -f release ]; do
+        [ -d "$PWD" ] && [ "$remaining" -gt 0 ] || exit 98
+        /bin/sleep 0.05
+        remaining=$((remaining - 1))
+    done
+    printf 'finished' > result.txt
+) </dev/null >/dev/null 2>&1 3>&- &
+"#;
+    stage_task(&owner, FIRST, script);
+    let workspace = state.join("workspaces").join(FIRST);
+    let mut launcher_pipe = process_pipe(&workspace);
+    let execution = rpc(
+        &owner,
+        json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],"outputs":["result.txt"]}),
+    );
+    assert_eq!(execution["state"], "running");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !workspace.join("child-ready").exists() || pipe_has_writer(&mut launcher_pipe) {
+        assert!(
+            Instant::now() < deadline,
+            "launcher did not leave its child running"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    // Keep the child alive for several controller polls after the launcher
+    // and the log streams have closed.
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        let status = rpc(&owner, json!({"v":1,"op":"status","id":FIRST}));
+        assert_eq!(status["state"], "running", "{status}");
+        assert_eq!(status["activity"]["live"], true, "{status}");
+        sleep(Duration::from_millis(20));
+    }
+    let collect = json!({"v":1,"op":"collect-snapshot","id":FIRST});
+    let unavailable = endpoint(&owner, &collect, false).unwrap();
+    assert_eq!(unavailable["ok"], false, "{unavailable}");
+
+    fs::write(workspace.join("release"), b"").unwrap();
+    wait_exit(&owner, FIRST);
+    let manifest = rpc(&owner, collect);
+    assert_eq!(
+        manifest["files"][0]["sha256"],
+        format!("{:x}", Sha256::digest(b"finished"))
+    );
+}
+
+#[test]
 fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
     let fixture = Fixture::new();
     let (state, owner, _) = cancellation_worker(&fixture);

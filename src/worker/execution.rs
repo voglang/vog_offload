@@ -1,5 +1,5 @@
 use super::{
-    accept_launch, claude_profile, codex_profile, effective_uid, err, field, glm_profile,
+    accept_launch, cancel, claude_profile, codex_profile, effective_uid, err, field, glm_profile,
     isolation, owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot,
     stage_lock, standard_profile, sync_dir, Config,
 };
@@ -7,9 +7,11 @@ use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 const CONFIG_FILE_LIMIT: u64 = 1024 * 1024;
 const DISPATCH_LIMIT: usize = 8192;
@@ -17,6 +19,10 @@ const CLAUDE_TOKEN: &str = "claude-token";
 const GLM_TOKEN: &str = "glm-token";
 const CODEX_ENROLLMENT: &str = "codex-enrolled";
 const CODEX_ENROLLMENT_CONTENT: &[u8] = b"voff-codex-enrollment-v1\n";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const CHECK_REAP_TIMEOUT: Duration = Duration::from_secs(1);
+const CHECK_POLL: Duration = Duration::from_millis(10);
+const CHECK_OUTPUT_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -173,21 +179,113 @@ impl Installation {
         if let Some(profile) = profile {
             check.arg(profile);
         }
-        let output = check
-            .env_clear()
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|error| format!("cannot check the managed {provider} launcher: {error}"))?;
-        if !output.status.success() {
+        let (status, output) = run_preflight(&mut check, profile.is_some(), CHECK_TIMEOUT)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut => format!(
+                    "managed {provider} launcher check timed out; ask the worker administrator to check its CLI and policy"
+                ),
+                _ => format!("cannot check the managed {provider} launcher: {error}"),
+            })?;
+        if !status.success() {
             return Err(format!("managed {provider} launcher check failed; ask the worker administrator to check its CLI and policy"));
         }
         let expected = format!("voff-{}-profile-v1\n", route.label());
-        if profile.is_some() && output.stdout != expected.as_bytes() {
+        if profile.is_some() && output != expected.as_bytes() {
             return Err(format!("managed {provider} launcher does not support submitter profiles; ask the worker administrator to upgrade it"));
         }
         Ok(())
     }
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
+}
+
+fn check_output(stdout: &mut ChildStdout, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut descriptor = libc::pollfd {
+        fd: stdout.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut bytes = [0; CHECK_OUTPUT_LIMIT + 1];
+    let mut length = 0;
+    loop {
+        let millis = remaining(deadline)?.as_millis().max(1) as libc::c_int;
+        // The pipe is open and this process is its only reader.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if ready == 0 {
+            continue;
+        }
+        match stdout.read(&mut bytes[length..]) {
+            Ok(0) => return Ok(bytes[..length].to_vec()),
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+        if length > CHECK_OUTPUT_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "launcher check output exceeds its size limit",
+            ));
+        }
+    }
+}
+
+fn wait_for_check(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        let remaining = remaining(deadline)?;
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(remaining.min(CHECK_POLL));
+    }
+}
+
+fn run_preflight(
+    command: &mut Command,
+    capture_profile_marker: bool,
+    timeout: Duration,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    command
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command.stdout(if capture_profile_marker {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let deadline = Instant::now() + timeout;
+    let mut child = cancel::spawn(command)?;
+    let result = (|| {
+        // Read to EOF before reaping. A descendant holding the pipe open
+        // can time out even after the launcher has exited.
+        let output = child
+            .stdout
+            .take()
+            .map(|mut stdout| check_output(&mut stdout, deadline))
+            .transpose()?
+            .unwrap_or_default();
+        let status = wait_for_check(&mut child, deadline)?;
+        Ok((status, output))
+    })();
+    if result.is_err() {
+        // Keep the group leader unreaped until after sending the last signal.
+        let _ = cancel::request_stop(child.id() as libc::pid_t, libc::SIGKILL);
+        let _ = wait_for_check(&mut child, Instant::now() + CHECK_REAP_TIMEOUT);
+    }
+    result
 }
 
 fn historical_claude_digest(config: &Config) -> Result<String, String> {
@@ -371,8 +469,8 @@ pub(super) fn launch(
         return Err("dispatch requires an owned snapshot job".into());
     }
     let _workspace = stage_lock(&config.control(id), false)?;
-    let registry = registry(config)?;
-    let mut receipt = registry.observe(&submitter.name, id)?;
+    let locked = registry(config)?;
+    let mut receipt = locked.observe(&submitter.name, id)?;
     let mode = field(request, "mode")?;
     if !receipt["mode"].is_null() {
         if receipt["mode"] != mode
@@ -415,16 +513,30 @@ pub(super) fn launch(
     let digest = route.admit(profile)?;
     snapshot::verify_workspace(config, &submitter.name, id, None)?;
     let installation = Installation::load(config, route)?;
-    if let Some(sibling) = request.get(isolation::SIBLING) {
+    if request.get(isolation::SIBLING).is_some() {
         isolation::admit(config, &submitter.name, id, request)?;
-        receipt[isolation::SIBLING] = sibling.clone();
     }
     let control = config.control(id);
     let profile_path = pinned.persist(&control, profile)?;
-    if let Err(error) = installation.preflight(route, Some(&profile_path)) {
-        fs::remove_file(&profile_path).map_err(err)?;
-        sync_dir(&control)?;
-        return Err(error);
+    let locked = if route.broker().is_some() {
+        // The stage lock keeps this job's workspace and profile stable while
+        // other jobs continue to use the registry during the broker check.
+        drop(locked);
+        if let Err(error) = installation.preflight(route, Some(&profile_path)) {
+            fs::remove_file(&profile_path).map_err(err)?;
+            sync_dir(&control)?;
+            return Err(error);
+        }
+        let locked = registry(config)?;
+        if locked.observe(&submitter.name, id)? != receipt {
+            return Err("conflict: staged snapshot changed during broker check".into());
+        }
+        locked
+    } else {
+        locked
+    };
+    if let Some(sibling) = request.get(isolation::SIBLING) {
+        receipt[isolation::SIBLING] = sibling.clone();
     }
     receipt["mode"] = json!(mode);
     receipt["argv"] = json!(spec.argv);
@@ -436,7 +548,7 @@ pub(super) fn launch(
     }
     receipt["launcher"] = json!(installation.launcher);
     receipt["launcher_sha256"] = json!(installation.launcher_sha256);
-    accept_launch(&registry, id, receipt)
+    accept_launch(&locked, id, receipt)
 }
 
 pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Command, String> {
@@ -480,4 +592,28 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
     }
     command.args(spec.argv);
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_bounds_output_and_process_wait() {
+        let mut oversized = Command::new("/bin/sh");
+        oversized.args(["-c", "printf '%065d' 0"]);
+        let error = run_preflight(&mut oversized, true, Duration::from_secs(3)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        // A descendant can retain stdout after the launcher has exited.
+        // A launcher can also close stdout and continue running indefinitely.
+        for script in ["/bin/sleep 5 & exit", "exec 1>&-; exec /bin/sleep 5"] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let started = Instant::now();
+            let error = run_preflight(&mut command, true, Duration::from_millis(200)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+    }
 }

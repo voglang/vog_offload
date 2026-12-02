@@ -88,8 +88,7 @@ pub(super) fn monitor<'a>(
         .ok_or("invalid launcher process group")?;
     let receipt_path = config.control(id).join("receipt.json");
     let mut observed: Option<(Metadata, File)> = None;
-    let mut launcher_finished = None;
-    let mut native = None;
+    let mut launcher_exited = false;
     let mut cancelling = false;
     let mut cancelling_since: Option<Instant> = None;
     let mut forced = false;
@@ -102,10 +101,9 @@ pub(super) fn monitor<'a>(
     };
 
     loop {
-        if launcher_finished.is_none() {
+        if !launcher_exited {
             match exited(group) {
-                Ok(true) => launcher_finished = Some(millis()),
-                Ok(false) => {}
+                Ok(exited) => launcher_exited = exited,
                 Err(error) => {
                     return record_uncertain(&format!("could not observe launcher exit: {error}"));
                 }
@@ -148,26 +146,22 @@ pub(super) fn monitor<'a>(
                 }
                 forced = true;
             }
-            if forced && launcher_finished.is_some() && !stopped {
-                // Reap only after the last signal and a confirmed launcher exit.
-                // A reused group ID can delay verification but is never signalled.
-                if native.is_none() {
-                    match launcher.wait() {
-                        Ok(status) => native = Some(status),
-                        Err(error) => {
-                            return record_uncertain(&format!("could not reap launcher: {error}"))
-                        }
-                    }
-                }
-                match group_stopped(group) {
-                    Ok(confirmed) => stopped = confirmed,
-                    Err(error) => {
-                        return record_uncertain(&format!(
-                            "could not verify job process group stopped: {error}"
-                        ));
-                    }
+        }
+        // The launcher can exit and close every pipe while a child keeps
+        // working. Keep its PID reserved until the group has stopped so a
+        // concurrent cancellation can still signal the same group.
+        let ready_to_check_group = if cancelling { forced } else { drained };
+        if launcher_exited && !stopped && ready_to_check_group {
+            match group_stopped(group) {
+                Ok(confirmed) => stopped = confirmed,
+                Err(error) => {
+                    return record_uncertain(&format!(
+                        "could not verify job process group stopped: {error}"
+                    ));
                 }
             }
+        }
+        if let Some(started) = cancelling_since {
             if started.elapsed() >= STOP_LIMIT && !(stopped && drained) {
                 let why = if stopped {
                     "execution logs did not close after stopping the job process group"
@@ -178,19 +172,15 @@ pub(super) fn monitor<'a>(
             }
         }
 
-        if let Some(finished) = launcher_finished.filter(|_| drained && (!cancelling || stopped)) {
+        if stopped && drained {
+            let finished = millis();
             let registry = registry(config)?;
             let mut receipt = owned_receipt(config, submitter, id)?;
             match receipt["state"].as_str() {
-                Some("running") => {}
-                Some("cancelling") if stopped => {}
-                Some("cancelling") => {
-                    cancelling = true;
-                    continue;
-                }
+                Some("running" | "cancelling") => {}
                 _ => return Err("execution receipt changed unexpectedly".into()),
             }
-            let native = match native.map_or_else(|| launcher.wait(), Ok) {
+            let native = match launcher.wait() {
                 Ok(status) => status,
                 Err(error) => {
                     registry.uncertain(
@@ -240,10 +230,10 @@ fn group_signal(group: libc::pid_t, code: libc::c_int) -> io::Result<bool> {
     Err(error)
 }
 
-fn request_stop(group: libc::pid_t, code: libc::c_int) -> io::Result<()> {
+pub(super) fn request_stop(group: libc::pid_t, code: libc::c_int) -> io::Result<()> {
     // The group is the launcher's own session and its leader is unreaped.
     // Darwin can return EPERM when the remaining group members are zombies.
-    // Verify absence independently after reaping.
+    // Verify whether any live group members remain independently.
     match group_signal(group, code) {
         Ok(_) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(()),
@@ -266,37 +256,91 @@ fn group_stopped(group: libc::pid_t) -> io::Result<bool> {
                 Ok(false)
             }
         }
-        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(false),
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            #[cfg(target_os = "macos")]
+            {
+                // Darwin excludes zombies from killpg and can report EPERM
+                // for a group with only the held launcher and other zombies.
+                macos_group_stopped(group)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(false)
+            }
+        }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_group_stopped(group: libc::pid_t) -> io::Result<bool> {
+    let members = macos_group_members(group)?;
+    for &pid in &members {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+        let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+        // A nonzero argument includes zombies in the BSD process query.
+        let received = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                1,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if received == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        if received != size {
+            return Err(io::Error::other("invalid BSD process status size"));
+        }
+        let info = unsafe { info.assume_init() };
+        if info.pbsi_pgid != group as u32 || info.pbsi_status != libc::SZOMB {
+            return Ok(false);
+        }
+    }
+    // A member may have forked between the PID list and its individual
+    // status check. Look for any additional processes after those checks.
+    Ok(macos_group_members(group)?
+        .iter()
+        .all(|pid| members.contains(pid)))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_group_members(group: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+    let mut members = vec![0; 16];
+    loop {
+        let capacity = libc::c_int::try_from(members.len() * std::mem::size_of::<libc::pid_t>())
+            .map_err(|_| io::Error::other("process group list is too large"))?;
+        let count =
+            unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), capacity) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = count as usize;
+        if count > members.len() {
+            return Err(io::Error::other("invalid process group list size"));
+        }
+        if count < members.len() {
+            members.truncate(count);
+            return Ok(members);
+        }
+        members.resize(members.len() * 2, 0);
     }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_group_stopped(group: libc::pid_t) -> io::Result<bool> {
-    let mut observed_member = false;
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        else {
-            continue;
-        };
-        let current_group = unsafe { libc::getpgid(pid) };
-        if current_group == -1 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error);
-            }
-        }
-        if current_group != group {
-            continue;
-        }
-        let stat = match std::fs::read(entry.path().join("stat")) {
+    let members = linux_group_members(group)?;
+    for &pid in &members {
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
             Err(error) => return Err(error),
         };
         // /proc/PID/stat starts with PID and a parenthesized command name.
@@ -316,11 +360,7 @@ fn linux_group_stopped(group: libc::pid_t) -> io::Result<bool> {
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .and_then(|text| text.parse::<libc::pid_t>().ok())
             .ok_or_else(|| io::Error::other("missing process group"))?;
-        if member != group {
-            continue;
-        }
-        observed_member = true;
-        if !matches!(state, b"Z" | b"X" | b"x") {
+        if member != group || !matches!(state, b"Z" | b"X" | b"x") {
             return Ok(false);
         }
         // A dead thread group leader can still have live threads. Field 20
@@ -334,9 +374,38 @@ fn linux_group_stopped(group: libc::pid_t) -> io::Result<bool> {
             return Ok(false);
         }
     }
-    // A missing list does not explain the group the kernel just reported.
-    // Try again if it disappeared or could not be observed during this scan.
-    Ok(observed_member)
+    // A missing list does not explain the group the kernel reported.
+    // Also check for processes forked during the per-PID status checks.
+    Ok(!members.is_empty()
+        && linux_group_members(group)?
+            .iter()
+            .all(|pid| members.contains(pid)))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_group_members(group: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let current_group = unsafe { libc::getpgid(pid) };
+        if current_group == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        if current_group == group {
+            members.push(pid);
+        }
+    }
+    Ok(members)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -486,15 +486,14 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
     let binding = &reservation.binding;
     binding.check_worker(config, id)?;
     let mut receipt = match existing {
-        Some(entry) if entry["state"] == "cleaned" => return Ok(result(&entry)),
-        Some(entry)
-            if matches!(
-                entry["state"].as_str(),
-                Some("staged" | "cancelled" | "cleaning")
-            ) =>
-        {
-            entry
+        Some(entry) if !entry["output_manifest_sha256"].is_null() => {
+            return Err("collected snapshot outputs require voff clean --digest".into())
         }
+        Some(entry) if entry["state"] == "cleaned" && reservation.discard_ms.is_some() => {
+            return Ok(result(&entry))
+        }
+        Some(entry) if entry["state"] == "cleaning" && reservation.discard_ms.is_some() => entry,
+        Some(entry) if matches!(entry["state"].as_str(), Some("staged" | "cancelled")) => entry,
         Some(_) => {
             return Err("discard requires an unlaunched snapshot or a cancelled snapshot".into())
         }
