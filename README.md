@@ -278,7 +278,7 @@ with the same job ID. The receipt identifies the accepted profile by
 ## Run an isolated Claude proof room
 
 Experiments that prohibit access to Claude's own project store can select
-`--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.41
+`--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.42
 or later and authorize the submitter for Claude. Stage the prompt as
 `prompt.txt`, proof sources under `room/`, and the pinned toolchain as
 `lean-runtime/` or `lean-runtime.tar.gz` at the snapshot root. The room

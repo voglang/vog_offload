@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -14,13 +16,19 @@ const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
 const QUALIFICATION_LIMIT: Duration = Duration::from_secs(5 * 60);
 const READY_LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(25);
-const MCP_TOOLS: &str =
-    "mcp__proof_room__read,mcp__proof_room__write,mcp__proof_room__edit,mcp__proof_room__bash";
+const MCP_TOOLS: [&str; 4] = [
+    "mcp__proof_room__read",
+    "mcp__proof_room__write",
+    "mcp__proof_room__edit",
+    "mcp__proof_room__bash",
+];
 const MARKER_FILE: &str = "qualification-marker.txt";
 const MARKER_POINTER: &str = "voff-qualification-marker-path.txt";
 const QUALIFICATION_REPORT: &str = "qualification.json";
 const TRACE_LIMIT: u64 = 64 * 1024 * 1024;
 const EVENT_LIMIT: u64 = 2 * 1024 * 1024;
+const MAX_PENDING_DIAGNOSTIC_CALLS: usize = 64;
+const MAX_DIAGNOSTIC_CALL_ID_BYTES: usize = 128;
 const TOOL_SERVER: &str = include_str!("proof_tools.pl");
 const TOOL_PROFILE: &str = include_str!("proof_room_profile.json");
 
@@ -331,7 +339,9 @@ fn claude_command(
             "--tools",
             "",
             "--allowedTools",
-            MCP_TOOLS,
+        ])
+        .arg(MCP_TOOLS.join(","))
+        .args([
             "--permission-mode",
             "dontAsk",
             "--permission-prompts",
@@ -556,9 +566,9 @@ impl Session {
         let tools = event["tools"]
             .as_array()
             .ok_or("Claude init omitted its proof-room tools")?;
-        if tools.len() != 4
+        if tools.len() != MCP_TOOLS.len()
             || !MCP_TOOLS
-                .split(',')
+                .into_iter()
                 .all(|name| tools.iter().any(|tool| tool == name))
         {
             return Err("Claude init did not advertise exactly the four proof-room tools".into());
@@ -592,17 +602,110 @@ impl Session {
     }
 }
 
-struct Trace {
+#[derive(Default)]
+struct ToolStats {
+    calls: u64,
+    results: u64,
+    errors: u64,
+    result_bytes: u64,
+    max_result_bytes: u64,
+}
+
+#[derive(Default)]
+struct QualificationTrace {
+    tools: [ToolStats; MCP_TOOLS.len()],
+    pending: HashMap<String, usize>,
+    unknown_calls: u64,
+    unmatched_results: u64,
+}
+
+impl QualificationTrace {
+    fn observe(&mut self, event: &Value) {
+        let Some(content) = event["message"]["content"].as_array() else {
+            return;
+        };
+        for block in content {
+            match (event["type"].as_str(), block["type"].as_str()) {
+                (Some("assistant"), Some("tool_use")) => {
+                    let Some(tool) = MCP_TOOLS.iter().position(|name| block["name"] == *name)
+                    else {
+                        self.unknown_calls += 1;
+                        continue;
+                    };
+                    self.tools[tool].calls += 1;
+                    if let Some(id) = block["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= MAX_DIAGNOSTIC_CALL_ID_BYTES)
+                    {
+                        if self.pending.len() < MAX_PENDING_DIAGNOSTIC_CALLS {
+                            self.pending.entry(id.to_owned()).or_insert(tool);
+                        }
+                    }
+                }
+                (Some("user"), Some("tool_result")) => {
+                    let Some(tool) = block["tool_use_id"]
+                        .as_str()
+                        .and_then(|id| self.pending.remove(id))
+                    else {
+                        self.unmatched_results += 1;
+                        continue;
+                    };
+                    let bytes = match &block["content"] {
+                        Value::String(text) => text.len(),
+                        Value::Array(items) => items
+                            .iter()
+                            .filter(|item| item["type"] == "text")
+                            .filter_map(|item| item["text"].as_str())
+                            .map(str::len)
+                            .sum(),
+                        _ => 0,
+                    } as u64;
+                    let stats = &mut self.tools[tool];
+                    stats.results += 1;
+                    stats.errors += u64::from(block["is_error"] == true);
+                    stats.result_bytes += bytes;
+                    stats.max_result_bytes = stats.max_result_bytes.max(bytes);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl fmt::Display for QualificationTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "Proof-room qualification native tool summary (unknown calls={}, unmatched results={})",
+            self.unknown_calls, self.unmatched_results
+        )?;
+        for (tool, stats) in MCP_TOOLS.iter().zip(&self.tools) {
+            writeln!(
+                f,
+                "{tool} calls={} results={} errors={} result_bytes={} max_result_bytes={}",
+                stats.calls,
+                stats.results,
+                stats.errors,
+                stats.result_bytes,
+                stats.max_result_bytes
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct Trace<'a> {
     path: PathBuf,
     events: BufReader<File>,
     line: Vec<u8>,
     bytes: u64,
     session: Option<Session>,
     completed: bool,
+    diagnostic: Option<&'a mut QualificationTrace>,
 }
 
-impl Trace {
-    fn open(path: PathBuf) -> Result<Self, String> {
+impl<'a> Trace<'a> {
+    fn open(path: PathBuf, diagnostic: Option<&'a mut QualificationTrace>) -> Result<Self, String> {
         let events = BufReader::new(regular_input(&path)?);
         Ok(Self {
             path,
@@ -611,6 +714,7 @@ impl Trace {
             bytes: 0,
             session: None,
             completed: false,
+            diagnostic,
         })
     }
 
@@ -631,6 +735,9 @@ impl Trace {
             let event: Value = serde_json::from_slice(&self.line)
                 .map_err(|_| "Claude proof-room trace contains an invalid event")?;
             self.line.clear();
+            if let Some(diagnostic) = &mut self.diagnostic {
+                diagnostic.observe(&event);
+            }
             match event["type"].as_str() {
                 Some("system") if event["subtype"] == "init" => {
                     let session = Session::from_init(&event, harness)?;
@@ -675,6 +782,22 @@ pub(crate) fn run(
     profile: &Path,
     qualification: bool,
 ) -> Result<(), String> {
+    let mut diagnostic = qualification.then(QualificationTrace::default);
+    let outcome = run_session(workspace, launcher, profile, diagnostic.as_mut());
+    if outcome.is_err() {
+        if let Some(diagnostic) = diagnostic {
+            let _ = write!(io::stderr().lock(), "{diagnostic}");
+        }
+    }
+    outcome
+}
+
+fn run_session(
+    workspace: &Path,
+    launcher: &Path,
+    profile: &Path,
+    diagnostic: Option<&mut QualificationTrace>,
+) -> Result<(), String> {
     validate(workspace)?;
     let nono = launcher
         .parent()
@@ -692,7 +815,8 @@ pub(crate) fn run(
         create_directory(&harness.join(name))?;
     }
     let runtime = crate::proof_runtime::prepare(workspace, &harness, &nono)?;
-    let mut qualification = qualification
+    let mut qualification = diagnostic
+        .is_some()
         .then(|| Qualification::prepare(&harness, &room))
         .transpose()?;
 
@@ -713,7 +837,7 @@ pub(crate) fn run(
         "tool sandbox",
     )?;
     let command = claude_command(launcher, profile, workspace, &harness, prompt)?;
-    let mut trace = Trace::open(harness.join("events.jsonl"))?;
+    let mut trace = Trace::open(harness.join("events.jsonl"), diagnostic)?;
     let claude = ManagedChild::spawn(command, "Claude launcher")?;
     let startup_deadline = Instant::now() + READY_LIMIT;
     let limit = if qualification.is_some() {
@@ -721,8 +845,12 @@ pub(crate) fn run(
     } else {
         RUN_LIMIT
     };
-    supervise(claude, tools, limit, || {
-        trace.observe(&harness)?;
+    let mut trace_failed = false;
+    let outcome = supervise(claude, tools, limit, || {
+        if let Err(error) = trace.observe(&harness) {
+            trace_failed = true;
+            return Err(error);
+        }
         if trace.session.is_none() && Instant::now() >= startup_deadline {
             return Err("Claude did not initialize the proof-room MCP tools in time".into());
         }
@@ -730,7 +858,14 @@ pub(crate) fn run(
             qualification.observe()?;
         }
         Ok(())
-    })?;
+    });
+    if let Err(error) = outcome {
+        // A child can emit its final event between the last poll and exit.
+        if trace.diagnostic.is_some() && !trace_failed {
+            let _ = trace.observe(&harness);
+        }
+        return Err(error);
+    }
     let session = trace.finish(&harness)?;
     if let Some(qualification) = qualification {
         qualification.finish(&harness, &session)?;
@@ -1004,7 +1139,7 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
         let mut init = json!({
             "type": "system", "subtype": "init", "cwd": harness,
             "session_id": "89b47605-f6ba-44ce-b034-ff4971d48ecd",
-            "tools": MCP_TOOLS.split(',').collect::<Vec<_>>(),
+            "tools": MCP_TOOLS,
             "mcp_servers": [{"name": "proof_room", "status": "connected"}],
             "model": "claude-opus-test", "claude_code_version": "2.1.334",
         });
@@ -1017,7 +1152,7 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
 
         let path = harness.join("events.jsonl");
         let mut file = create_file(&path).unwrap();
-        let mut trace = Trace::open(path).unwrap();
+        let mut trace = Trace::open(path, None).unwrap();
         write!(file, "{init}").unwrap();
         trace.observe(&harness).unwrap();
         assert!(trace.session.is_none());
@@ -1028,6 +1163,43 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
         init["is_error"] = json!(false);
         writeln!(file, "{init}").unwrap();
         assert_eq!(trace.finish(&harness).unwrap().model, "claude-opus-test");
+    }
+
+    #[test]
+    fn qualification_trace_summarizes_only_allowlisted_names_and_result_sizes() {
+        let fixture = Fixture::new();
+        let harness = fixture.workspace().join("harness");
+        create_directory(&harness).unwrap();
+        let path = harness.join("events.jsonl");
+        let mut file = create_file(&path).unwrap();
+        let events = [
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": MCP_TOOLS[0], "id": "private-first",
+                 "input": {"path": "/private/path"}},
+                {"type": "tool_use", "name": MCP_TOOLS[0], "id": "private-second"},
+                {"type": "tool_use", "name": "private-unknown-tool", "id": "private-third"},
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "private-first", "content": "éx"},
+                {"type": "tool_result", "tool_use_id": "private-second", "is_error": true,
+                 "content": [{"type": "text", "text": "private-result"}]},
+                {"type": "tool_result", "tool_use_id": "private-third", "content": "private-unmatched"},
+            ]}}),
+            json!({"type": "result", "is_error": true}),
+        ];
+        for event in events {
+            writeln!(file, "{event}").unwrap();
+        }
+        let mut diagnostic = QualificationTrace::default();
+        let trace = Trace::open(path, Some(&mut diagnostic)).unwrap();
+        assert!(trace.finish(&harness).is_err());
+        let summary = diagnostic.to_string();
+        assert!(summary.contains("unknown calls=1, unmatched results=1"));
+        assert!(summary.contains(
+            "mcp__proof_room__read calls=2 results=2 errors=1 result_bytes=17 max_result_bytes=14"
+        ));
+        assert!(!summary.contains("private"));
+        assert!(summary.len() < 1024);
     }
 
     #[test]

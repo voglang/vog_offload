@@ -36,6 +36,8 @@ CLI_VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?")
 MODEL = re.compile(r"(?:opus|claude-opus-[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,90})")
 COMMAND_TIMEOUT = 45
 JOB_WAIT = 360
+# voff retains up to 16 KiB per stream and escapes terminal controls.
+LOG_OUTPUT_LIMIT = 256 * 1024
 SHELL_OK = "VOFF_SHELL_PERMISSION_DENIED"
 SHELL_PROBE = "/usr/bin/perl -MErrno=EACCES,EPERM -e " + shlex.quote(r"""
 open(my $pointer, '<', 'voff-qualification-marker-path.txt') or exit 10;
@@ -403,10 +405,15 @@ def verify_artifacts(run_dir, run, anchor):
     }
 
 
-def voff(run_dir, run, operation, *arguments, timeout=COMMAND_TIMEOUT):
+def voff_command(run, operation, *arguments):
     command = ["voff", operation, *arguments, "--host", run["host"]]
     if run["config"] is not None:
         command.extend(("--config", run["config"]))
+    return command
+
+
+def voff_output(run_dir, command, timeout):
+    operation = command[1]
     try:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as error:
@@ -418,9 +425,52 @@ def voff(run_dir, run, operation, *arguments, timeout=COMMAND_TIMEOUT):
     if result.returncode:
         save(run_dir / f"{operation}.partial", result.stdout)
         raise Failure(f"voff {operation} failed. See the private command evidence")
-    value = json_object(result.stdout)
+    return result.stdout
+
+
+def voff(run_dir, run, operation, *arguments, timeout=COMMAND_TIMEOUT):
+    value = json_object(voff_output(run_dir, voff_command(run, operation, *arguments), timeout))
     base_receipt(value, run)
     return value
+
+
+def failed_terminal(run_dir, run, terminal, offline):
+    state = terminal.get("state")
+    if state not in ("completed", "cancelled", "uncertain", "cleaning", "cleaned", "staged"):
+        state = "unknown"
+    exit_code, signal, invocations = (terminal.get(key) for key in ("exit_code", "signal", "invocations"))
+    native_exit = type(exit_code) is int
+    native_signal = type(signal) is int
+    exit_code = exit_code if native_exit else "none" if native_signal else "unknown"
+    signal = signal if native_signal else "none" if native_exit else "unknown"
+    invocations = invocations if type(invocations) is int else "unknown"
+    diagnostic = (
+        f"Proof-room job {run['job']} did not complete successfully exactly once "
+        f"(state={state}, exit_code={exit_code}, signal={signal}, invocations={invocations})."
+    )
+    if offline:
+        raise Failure(diagnostic)
+    command = voff_command(run, "logs", run["job"])
+    evidence = run_dir / "logs.txt"
+    try:
+        saved = evidence.exists()
+        if saved:
+            output = private_file(evidence, LOG_OUTPUT_LIMIT)
+        else:
+            output = voff_output(run_dir, command, COMMAND_TIMEOUT)
+        require(
+            0 < len(output) <= LOG_OUTPUT_LIMIT and output.startswith(b"stdout (")
+            and b"\nstderr (" in output,
+            "voff logs returned invalid or oversized output",
+        )
+        rendered = output.decode("utf-8")
+        if not saved:
+            save(evidence, output)
+    except (Failure, OSError, UnicodeError, KeyboardInterrupt) as error:
+        raise Failure(
+            f"{diagnostic}\nCould not retrieve bounded job logs. Retry with {shlex.join(command)}"
+        ) from error
+    raise Failure(f"{diagnostic}\n{rendered.rstrip()}")
 
 
 def drive(run_dir, run, offline):
@@ -463,12 +513,12 @@ def drive(run_dir, run, offline):
             raise Failure("Worker did not report a terminal state before the wait deadline")
     terminal = load(run_dir, "terminal")
     binding(terminal, run, anchor, policy)
-    require(
+    if not (
         terminal.get("state") == "completed" and type(terminal.get("exit_code")) is int
         and terminal["exit_code"] == 0 and terminal.get("signal") is None
-        and type(terminal.get("invocations")) is int and terminal["invocations"] == 1,
-        "Proof-room job did not complete successfully exactly once",
-    )
+        and type(terminal.get("invocations")) is int and terminal["invocations"] == 1
+    ):
+        failed_terminal(run_dir, run, terminal, offline)
 
     if not offline and not (run_dir / "collect.json").exists():
         collection = voff(run_dir, run, "collect", job, "--dest", str(run_dir / "collected"))

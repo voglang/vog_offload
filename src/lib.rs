@@ -545,6 +545,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-discard-failed-snapshot"
                     | "__check-proof-room"
                     | "__check-proof-runtime-extraction"
+                    | "__check-proof-tool-text-results"
             ) =>
         {
             return Ok(())
@@ -984,6 +985,7 @@ mod tests {
         };
         assert!(run_args(&["__check-proof-room"]).is_ok());
         assert!(run_args(&["__check-proof-room", "extra"]).is_err());
+        assert!(run_args(&["__check-proof-tool-text-results"]).is_ok());
         for option in ["--proof-room", "--proof-room-qualification"] {
             let mut args = vec!["exec", id, "--mode", "llm", "--provider", "claude", option];
             assert!(run_args(&args)

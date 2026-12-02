@@ -2673,6 +2673,14 @@ fn worker_upgrades_a_0_1_40_controller_without_the_runtime_extraction_fix() {
     );
 }
 
+#[test]
+fn worker_upgrades_a_0_1_41_controller_without_proof_tool_text_results() {
+    assert_controller_upgrade(
+        "__check-proof-tool-text-results",
+        "proof-room tool text results",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

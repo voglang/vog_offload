@@ -102,8 +102,13 @@ fn call(id: u32, name: &str, arguments: Value) -> Value {
     )
 }
 
-fn text(result: &Value) -> &str {
-    result["content"][0]["text"].as_str().unwrap()
+fn text(result: &Value, is_error: bool) -> &str {
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        *result,
+        json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+    );
+    text
 }
 
 #[test]
@@ -134,8 +139,10 @@ fn proof_tools_negotiate_and_advertise_only_the_explicit_tools() {
     assert_eq!(names, ["read", "write", "edit", "bash"]);
     assert_eq!(frames[4]["error"]["code"], -32601);
     assert_eq!(frames[5]["error"]["code"], -32602);
-    assert_eq!(frames[6]["result"]["isError"], true);
-    assert!(frames[6]["result"].get("structuredContent").is_none());
+    assert_eq!(
+        text(&frames[6]["result"], true),
+        "Open file failed: No such file or directory"
+    );
 
     let frames = room.request(&initialize("2099-01-01"));
     assert_eq!(frames[0]["result"]["protocolVersion"], "2025-11-25");
@@ -154,33 +161,56 @@ fn proof_tools_write_edit_read_and_run_a_pinned_command() {
     .unwrap();
     fs::set_permissions(&lean, fs::Permissions::from_mode(0o700)).unwrap();
 
+    let original = "theorem proof : True := by\n  exact ?_\n-- α\n";
     let mut messages = initialize("2025-11-25").to_vec();
     messages.extend([
-        call(1, "write", json!({"path": "Proof.lean", "content": "theorem proof : True := by\n  exact ?_\n-- α\n"})),
-        call(2, "edit", json!({"path": "Proof.lean", "old_string": "?_", "new_string": "True.intro"})),
-        call(3, "edit", json!({"path": "Proof.lean", "old_string": "e", "new_string": "_"})),
+        call(
+            1,
+            "write",
+            json!({"path": "Proof.lean", "content": original}),
+        ),
+        call(
+            2,
+            "edit",
+            json!({"path": "Proof.lean", "old_string": "?_", "new_string": "True.intro"}),
+        ),
+        call(
+            3,
+            "edit",
+            json!({"path": "Proof.lean", "old_string": "e", "new_string": "_"}),
+        ),
         call(4, "read", json!({"path": room.0.join("Proof.lean")})),
-        call(5, "bash", json!({"command": "if read -r line; then exit 12; fi; lean Proof.lean"})),
+        call(
+            5,
+            "bash",
+            json!({"command": "if read -r line; then exit 12; fi; lean Proof.lean"}),
+        ),
         request(6, "ping", json!({})),
     ]);
     let frames = room.request(&messages);
     assert_eq!(frames.len(), 7);
-    assert_eq!(frames[1]["result"]["isError"], false);
-    assert_eq!(frames[2]["result"]["isError"], false);
-    assert_eq!(
-        frames[3]["result"]["structuredContent"]["code"],
-        "multiple_matches"
-    );
     let expected = "theorem proof : True := by\n  exact True.intro\n-- α\n";
-    assert_eq!(text(&frames[4]["result"]), expected);
+    assert_eq!(
+        text(&frames[1]["result"], false),
+        format!("Wrote {} bytes.", original.len())
+    );
+    assert_eq!(
+        text(&frames[2]["result"], false),
+        format!("Wrote {} bytes.", expected.len())
+    );
+    assert_eq!(
+        text(&frames[3]["result"], true),
+        "old_string occurs more than once in the file."
+    );
+    assert_eq!(text(&frames[4]["result"], false), expected);
     assert_eq!(
         fs::read_to_string(room.0.join("Proof.lean")).unwrap(),
         expected
     );
-    let bash = &frames[5]["result"];
-    assert_eq!(bash["isError"], false);
-    assert_eq!(bash["structuredContent"]["exit_code"], 0);
-    assert_eq!(text(bash), format!("checked Proof.lean\n{expected}"));
+    assert_eq!(
+        text(&frames[5]["result"], false),
+        format!("checked Proof.lean\n{expected}")
+    );
     assert_eq!(frames[6]["result"], json!({}));
 }
 
@@ -206,38 +236,44 @@ fn proof_tools_distinguish_permissions_and_bound_files_and_commands() {
             "bash",
             json!({"command": "exec 1>&- 2>&-; exec /bin/sleep 5", "timeout_ms": 30}),
         ),
+        call(6, "bash", json!({"command": "kill -TERM $$"})),
     ]);
     // DAC permissions do not deny root; the nono probe covers its own policy.
     let unprivileged = unsafe { libc::geteuid() } != 0;
     if unprivileged {
-        messages.push(call(6, "read", json!({"path": marker})));
+        messages.push(call(7, "read", json!({"path": marker})));
     }
     let start = Instant::now();
     let frames = room.request(&messages);
     assert!(start.elapsed() < Duration::from_secs(4));
-    let missing = &frames[1]["result"]["structuredContent"];
-    assert_eq!(missing["code"], "not_found");
-    assert_eq!(missing["errno"], libc::ENOENT);
     assert_eq!(
-        frames[2]["result"]["structuredContent"]["code"],
-        "file_too_large"
+        text(&frames[1]["result"], true),
+        "Open file failed: No such file or directory"
     );
-    let bounded = &frames[3]["result"];
-    assert_eq!(bounded["structuredContent"]["truncated"], true);
-    assert_eq!(text(bounded).split_once('\n').unwrap().0.len(), 64 * 1024);
-    let failed = &frames[4]["result"];
-    assert_eq!(failed["isError"], true);
-    assert_eq!(failed["structuredContent"]["exit_code"], 7);
-    assert!(text(failed).ends_with("��hello"));
-    let timeout = &frames[5]["result"];
-    assert_eq!(timeout["isError"], true);
-    assert_eq!(timeout["structuredContent"]["code"], "timeout");
-    assert_eq!(timeout["structuredContent"]["exit_code"], Value::Null);
+    assert_eq!(
+        text(&frames[2]["result"], true),
+        "File exceeds the 128 KiB limit."
+    );
+    let (output, truncation) = text(&frames[3]["result"], false).split_once('\n').unwrap();
+    assert_eq!(output, "0".repeat(64 * 1024));
+    assert_eq!(truncation, "[Output truncated after 64 KiB.]");
+    assert_eq!(
+        text(&frames[4]["result"], true),
+        "Command exited with status 7.\n��hello"
+    );
+    assert_eq!(
+        text(&frames[5]["result"], true),
+        "Command exceeded its 30 ms deadline.\n"
+    );
+    assert_eq!(
+        text(&frames[6]["result"], true),
+        format!("Command terminated by signal {}.\n", libc::SIGTERM)
+    );
     if unprivileged {
-        let denied = &frames[6]["result"];
-        assert_eq!(denied["structuredContent"]["code"], "permission_denied");
-        assert_eq!(denied["structuredContent"]["errno"], libc::EACCES);
-        assert!(!text(denied).contains("PRIVATE-MARKER-VALUE"));
+        assert_eq!(
+            text(&frames[7]["result"], true),
+            "Open file failed: Permission denied"
+        );
     }
 }
 

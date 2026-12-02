@@ -4,7 +4,7 @@ use warnings;
 use B qw(svref_2object SVf_POK SVf_IOK SVf_NOK);
 use Cwd qw(realpath);
 use Encode qw(decode encode FB_CROAK LEAVE_SRC);
-use Errno qw(EACCES EAGAIN EINTR ENOENT ENOTDIR EPERM EEXIST);
+use Errno qw(EAGAIN EINTR ENOENT EEXIST);
 use Fcntl qw(O_RDONLY O_WRONLY O_CREAT O_EXCL O_NONBLOCK O_NOCTTY S_ISREG);
 use File::Basename qw(dirname);
 use IO::Select;
@@ -110,24 +110,19 @@ sub clean_text {
 }
 
 sub tool_result {
-    my ($ok, $code, $text, $details) = @_;
-    my $result = {
+    my ($ok, $text) = @_;
+    # Claude Code uses structuredContent when present. Keep the entire
+    # tool result in a single text block so the model sees it.
+    return {
         isError => $ok ? JSON::PP::false : JSON::PP::true,
         content => [{ type => 'text', text => clean_text($text) }],
     };
-    if ($protocol ge '2025-06-18') {
-        $result->{structuredContent} = { code => $code, %{$details // {}} };
-    }
-    return $result;
 }
 
 sub fs_error {
     my ($operation, $errno) = @_;
-    my $code = 'filesystem_error';
-    $code = 'permission_denied' if $errno == EACCES || $errno == EPERM;
-    $code = 'not_found' if $errno == ENOENT || $errno == ENOTDIR;
     local $! = $errno;
-    return tool_result(0, $code, "$operation failed: $!", { errno => $errno });
+    return tool_result(0, "$operation failed: $!");
 }
 
 sub read_file {
@@ -136,7 +131,7 @@ sub read_file {
         or return (undef, fs_error('Open file', 0 + $!));
     my @stat = stat($file);
     return (undef, fs_error('Inspect file', 0 + $!)) unless @stat;
-    return (undef, tool_result(0, 'not_regular', 'Expected a regular file.'))
+    return (undef, tool_result(0, 'Expected a regular file.'))
         unless S_ISREG($stat[2]);
 
     my $bytes = '';
@@ -147,7 +142,7 @@ sub read_file {
         return ($bytes, undef) if $count == 0;
         $bytes .= $chunk;
     }
-    return (undef, tool_result(0, 'file_too_large', 'File exceeds the 128 KiB limit.'));
+    return (undef, tool_result(0, 'File exceeds the 128 KiB limit.'));
 }
 
 sub read_tool {
@@ -155,18 +150,18 @@ sub read_tool {
     my ($bytes, $failure) = read_file($args->{path});
     return $failure if $failure;
     my $text = eval { decode('UTF-8', $bytes, FB_CROAK | LEAVE_SRC) };
-    return tool_result(0, 'invalid_utf8', 'File is not valid UTF-8.') if $@;
-    return tool_result(1, 'ok', $text, { bytes => length($bytes) });
+    return tool_result(0, 'File is not valid UTF-8.') if $@;
+    return tool_result(1, $text);
 }
 
 sub replace_file {
     my ($path, $bytes) = @_;
-    return tool_result(0, 'file_too_large', 'Resulting file exceeds the 128 KiB limit.')
+    return tool_result(0, 'Resulting file exceeds the 128 KiB limit.')
         if length($bytes) > FILE_LIMIT;
 
     my @stat = lstat($path);
     return fs_error('Inspect destination', 0 + $!) if !@stat && $! != ENOENT;
-    return tool_result(0, 'not_regular', 'Destination must be a regular file.')
+    return tool_result(0, 'Destination must be a regular file.')
         if @stat && !S_ISREG($stat[2]);
     my $directory = dirname($path);
     my ($temporary, $file);
@@ -183,7 +178,7 @@ sub replace_file {
         my $count = syswrite $file, $bytes, length($bytes) - $offset, $offset;
         next if !defined($count) && $! == EINTR;
         if (!$count) {
-            $failure = defined($count) ? tool_result(0, 'filesystem_error', 'Short write.')
+            $failure = defined($count) ? tool_result(0, 'Short write.')
                 : fs_error('Write replacement file', 0 + $!);
             last;
         }
@@ -199,7 +194,7 @@ sub replace_file {
         $failure = fs_error('Replace destination', 0 + $!);
     }
     unlink($temporary) if $failure;
-    return $failure // tool_result(1, 'ok', "Wrote $offset bytes.", { bytes => $offset });
+    return $failure // tool_result(1, "Wrote $offset bytes.");
 }
 
 sub write_tool {
@@ -212,11 +207,11 @@ sub edit_tool {
     my ($bytes, $failure) = read_file($args->{path});
     return $failure if $failure;
     eval { decode('UTF-8', $bytes, FB_CROAK | LEAVE_SRC) };
-    return tool_result(0, 'invalid_utf8', 'File is not valid UTF-8.') if $@;
+    return tool_result(0, 'File is not valid UTF-8.') if $@;
     my $old = $args->{old_string};
     my $start = index($bytes, $old);
-    return tool_result(0, 'no_match', 'old_string does not occur in the file.') if $start < 0;
-    return tool_result(0, 'multiple_matches', 'old_string occurs more than once in the file.')
+    return tool_result(0, 'old_string does not occur in the file.') if $start < 0;
+    return tool_result(0, 'old_string occurs more than once in the file.')
         if index($bytes, $old, $start + 1) >= 0;
     substr($bytes, $start, length($old), $args->{new_string});
     return replace_file($args->{path}, $bytes);
@@ -263,7 +258,7 @@ sub bash_tool {
         last if defined($status) && !$ready->count;
         my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
         if ($remaining <= 0) {
-            $failure = ['timeout', "Command exceeded its ${timeout_ms} ms deadline."];
+            $failure = "Command exceeded its ${timeout_ms} ms deadline.";
             last;
         }
         my $interval = $remaining < 0.02 ? $remaining : 0.02;
@@ -275,7 +270,7 @@ sub bash_tool {
         my $count = sysread $capture_read, my $chunk, 8192;
         next if !defined($count) && ($! == EINTR || $! == EAGAIN);
         if (!defined $count) {
-            $failure = ['capture_error', 'Could not read command output.'];
+            $failure = 'Could not read command output.';
             last;
         }
         if (!$count) {
@@ -293,20 +288,15 @@ sub bash_tool {
     }
     my $signal = defined($status) && ($status & 127) ? $status & 127 : undef;
     my $exit = defined($status) && !defined($signal) ? $status >> 8 : undef;
-    my %details = (exit_code => $exit, signal => $signal,
-                   truncated => $truncated ? JSON::PP::true : JSON::PP::false);
     my $text = decode('UTF-8', $output);
     $text =~ s/\r\n/\n/g;
     $text =~ s/\r/\x{fffd}/g;
     $text .= "\n[Output truncated after 64 KiB.]" if $truncated;
-    unless ($shell_stopped) {
-        $details{shell_cleanup_pending} = JSON::PP::true;
-        $text .= "\n[Shell cleanup is pending.]";
-    }
-    $failure //= ['command_signalled', "Command terminated by signal $signal."] if defined $signal;
-    $failure //= ['command_failed', "Command exited with status $exit."] if defined($exit) && $exit != 0;
-    return tool_result(0, $failure->[0], "$failure->[1]\n$text", \%details) if $failure;
-    return tool_result(1, 'ok', $text, \%details);
+    $text .= "\n[Shell cleanup is pending.]" unless $shell_stopped;
+    $failure //= "Command terminated by signal $signal." if defined $signal;
+    $failure //= "Command exited with status $exit." if defined($exit) && $exit != 0;
+    return tool_result(0, "$failure\n$text") if defined $failure;
+    return tool_result(1, $text);
 }
 
 sub stop_bash {
@@ -368,8 +358,8 @@ sub call_tool {
             $value;
         };
         alarm(0);
-        $result //= $expired ? tool_result(0, 'timeout', 'File operation exceeded five seconds.')
-            : tool_result(0, 'internal_error', 'File operation failed.');
+        $result //= $expired ? tool_result(0, 'File operation exceeded five seconds.')
+            : tool_result(0, 'File operation failed.');
     }
     return reply($id, 'result', $result);
 }

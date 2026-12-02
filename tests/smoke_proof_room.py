@@ -183,6 +183,59 @@ class ProofRoomVerification(unittest.TestCase):
                 with self.assertRaises(smoke.Failure):
                     smoke.drive(run_dir, RUN, offline=True)
 
+    def test_terminal_failure_saves_status_before_bounded_logs_and_retains_both(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            run = dict(RUN, host="fixture-worker", config=None)
+            terminal = dict(DISPATCHED, state="completed", exit_code=17, signal=None, invocations=1)
+            logs = b"stdout (0 bytes)\nstderr (27 bytes)\nnative tool summary fixture\n"
+            smoke.save_json(run_dir / "stage.json", STAGED)
+            smoke.save_json(run_dir / "exec.json", DISPATCHED)
+
+            def request(_directory, _run, operation, *args, **_options):
+                self.assertEqual((operation, args), ("status", (JOB,)))
+                return terminal
+
+            def fetch(command, **options):
+                self.assertEqual(smoke.load(run_dir, "terminal"), terminal)
+                self.assertEqual(command, ["voff", "logs", JOB, "--host", "fixture-worker"])
+                self.assertEqual(options["timeout"], smoke.COMMAND_TIMEOUT)
+                return subprocess.CompletedProcess(command, 0, stdout=logs, stderr=b"")
+
+            with patch.object(smoke, "voff", request), patch.object(subprocess, "run", fetch):
+                with self.assertRaisesRegex(smoke.Failure, r"(?s)exit_code=17.*native tool summary fixture"):
+                    smoke.drive(run_dir, run, offline=False)
+            self.assertEqual(smoke.private_file(run_dir / "logs.txt", smoke.LOG_OUTPUT_LIMIT), logs)
+            self.assertEqual(smoke.load(run_dir, "terminal"), terminal)
+            with patch.object(subprocess, "run", side_effect=AssertionError("logs were fetched twice")):
+                with self.assertRaisesRegex(smoke.Failure, "native tool summary fixture"):
+                    smoke.drive(run_dir, run, offline=False)
+
+    def test_failed_log_retrieval_keeps_terminal_outcome_and_prints_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            run = dict(RUN, host="fixture-worker", config="/path with spaces/config.json")
+            terminal = dict(DISPATCHED, state="cancelled", exit_code=None, signal=15, invocations=1)
+            for name, value in (("stage", STAGED), ("exec", DISPATCHED), ("terminal", terminal)):
+                smoke.save_json(run_dir / f"{name}.json", value)
+
+            def fetch(command, **_options):
+                return subprocess.CompletedProcess(command, 1, stdout=b"", stderr=b"fixture disconnect\n")
+
+            with patch.object(subprocess, "run", fetch):
+                with self.assertRaises(smoke.Failure) as caught:
+                    smoke.drive(run_dir, run, offline=False)
+            self.assertIn("state=cancelled, exit_code=none, signal=15", str(caught.exception))
+            self.assertIn(
+                f"voff logs {JOB} --host fixture-worker --config '/path with spaces/config.json'",
+                str(caught.exception),
+            )
+            self.assertEqual(smoke.load(run_dir, "terminal"), terminal)
+            self.assertEqual((run_dir / "logs.stderr").read_bytes(), b"fixture disconnect\n")
+            with patch.object(subprocess, "run", side_effect=AssertionError("offline verification used network")):
+                with self.assertRaisesRegex(smoke.Failure, "signal=15"):
+                    smoke.drive(run_dir, run, offline=True)
+
 
 if __name__ == "__main__":
     unittest.main()
