@@ -370,8 +370,10 @@ process and proof-room tools are ready. The receipt distinguishes setup
 from elapsed prover time. A verified prover cutoff preserves the native
 outcome and attempts to seal the present declared outputs, with explicit
 evidence for missing submissions. Unverified shutdown cannot establish
-the set of files at cutoff. If the cutoff seal fails, preserve that
-record and distinguish a later successful seal in the collection receipt.
+the set of files at cutoff. Preserve failed seal attempts. If collection
+must seal from the retained workspace, record that recovery before
+copying so it remains visible even when the receipt publication is
+interrupted. Reuse any committed seal without opening the workspace.
 The submitter collects the sealed manifest and uses its digest for cleanup.
 
 On successful measured proof-room completion, the prover may submit a

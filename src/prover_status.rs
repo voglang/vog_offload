@@ -6,12 +6,14 @@ use std::num::NonZeroU64;
 pub(crate) const STOP_VERIFIED_MS: &str = "prover_stop_verified_ms";
 pub(crate) const OUTPUTS_SEALED_MS: &str = "prover_outputs_sealed_ms";
 pub(crate) const OUTPUTS_SEAL_FAILED: &str = "prover_outputs_seal_failed";
+pub(crate) const OUTPUTS_RECOVERY_STARTED_MS: &str = "prover_outputs_recovery_started_ms";
 
 pub(crate) fn has_timeout_handback(receipt: &Value) -> bool {
     receipt["stop_reason"] == "prover_timeout"
         || !receipt[STOP_VERIFIED_MS].is_null()
         || !receipt[OUTPUTS_SEALED_MS].is_null()
         || !receipt[OUTPUTS_SEAL_FAILED].is_null()
+        || !receipt[OUTPUTS_RECOVERY_STARTED_MS].is_null()
 }
 
 pub(crate) fn verified_timeout(receipt: &Value) -> bool {
@@ -45,6 +47,8 @@ pub(crate) struct ProverStatus {
     prover_outputs_sealed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prover_outputs_seal_failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prover_outputs_recovery_started_ms: Option<u64>,
 }
 
 impl ProverStatus {

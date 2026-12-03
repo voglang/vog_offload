@@ -7,7 +7,7 @@ use super::{
 use crate::job_deadline;
 use crate::job_timing;
 use crate::proof_room_dispatch::{self, ProofRoom};
-use crate::prover_status::{OUTPUTS_SEALED_MS, OUTPUTS_SEAL_FAILED};
+use crate::prover_status::{OUTPUTS_RECOVERY_STARTED_MS, OUTPUTS_SEALED_MS, OUTPUTS_SEAL_FAILED};
 use crate::snapshot::{
     open_optional_regular, open_regular, open_root, prepare, validate_manifest, validate_paths,
     Entry, Manifest, OutputManifest, COLLECTION_ACK_REQUIRED, COLLECTION_VERIFIED_MS,
@@ -944,17 +944,18 @@ pub(super) fn collect_on(
     )?;
     let (OutputManifest { files, absent }, hash) = output_manifest(&value, route, submitter, id)?;
     let ack_required = collection_ack_required(&value)?;
-    let recovered_seal_ms = match (value.get(OUTPUTS_SEAL_FAILED), value.get(OUTPUTS_SEALED_MS)) {
-        (None, None) => None,
-        (Some(Value::Bool(true)), Some(sealed)) if value["stop_reason"] == "prover_timeout" => {
-            Some(
-                sealed
-                    .as_u64()
-                    .ok_or("invalid recovered prover timeout seal time")?,
-            )
-        }
-        _ => return Err("invalid recovered prover timeout seal evidence".into()),
-    };
+    let recovery = value.get(OUTPUTS_RECOVERY_STARTED_MS);
+    let failure = value.get(OUTPUTS_SEAL_FAILED);
+    let sealed = value.get(OUTPUTS_SEALED_MS);
+    if (recovery.is_some() || failure.is_some() || sealed.is_some())
+        && (value["stop_reason"] != "prover_timeout"
+            || (recovery.is_none() && failure.is_none())
+            || recovery.is_some_and(|value| !value.is_u64())
+            || failure.is_some_and(|value| value != true)
+            || sealed.and_then(Value::as_u64).is_none())
+    {
+        return Err("invalid recovered prover timeout seal evidence".into());
+    }
     let manifest = Manifest { files };
     verify_or_create(
         destination,
@@ -993,9 +994,14 @@ pub(super) fn collect_on(
             view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
         }
     }
-    if let Some(sealed_ms) = recovered_seal_ms {
-        view[OUTPUTS_SEAL_FAILED] = json!(true);
-        view[OUTPUTS_SEALED_MS] = json!(sealed_ms);
+    for (field, evidence) in [
+        (OUTPUTS_RECOVERY_STARTED_MS, recovery),
+        (OUTPUTS_SEAL_FAILED, failure),
+        (OUTPUTS_SEALED_MS, sealed),
+    ] {
+        if let Some(evidence) = evidence {
+            view[field] = evidence.clone();
+        }
     }
     Ok(view)
 }
@@ -1754,6 +1760,19 @@ mod tests {
         assert_eq!(view[OUTPUTS_SEAL_FAILED], true);
         assert_eq!(view[OUTPUTS_SEALED_MS], 123);
         assert_eq!(collect(&handback).unwrap(), view);
+
+        handback
+            .as_object_mut()
+            .unwrap()
+            .remove(OUTPUTS_SEAL_FAILED);
+        handback[OUTPUTS_RECOVERY_STARTED_MS] = json!(122);
+        let view = collect(&handback).unwrap();
+        assert_eq!(view[OUTPUTS_RECOVERY_STARTED_MS], 122);
+        assert_eq!(view[OUTPUTS_SEALED_MS], 123);
+        assert!(view[OUTPUTS_SEAL_FAILED].is_null());
+        assert_eq!(collect(&handback).unwrap(), view);
+        handback[OUTPUTS_RECOVERY_STARTED_MS] = json!("122");
+        assert!(collect(&handback).is_err());
     }
 
     #[test]

@@ -361,12 +361,13 @@ At prover-time expiry the worker stops the job and verifies shutdown
 before sealing the declared files that exist. Use `voff collect` and
 digest-verified `voff clean` on that handback. Check the recorded
 paths in the collection receipt's `absent` list before grading.
-The terminal job retains `stop_reason: "prover_timeout"`. If the cutoff
-seal failed and a later collection succeeds, the receipt retains
-`prover_outputs_seal_failed: true` and gives the seal confirmation time
-in `prover_outputs_sealed_ms`. Treat those files as recovered after
-the failed seal attempt. A collected proof still needs the experiment's
-normal checker, and the trace may end mid-turn.
+The terminal job retains `stop_reason: "prover_timeout"`. If collection
+starts a new seal from the retained workspace, the receipt gives the
+recovery start in `prover_outputs_recovery_started_ms` and the seal
+confirmation time in `prover_outputs_sealed_ms`. Treat those files as
+recovered after cutoff. A failed attempt is recorded separately as
+`prover_outputs_seal_failed: true`. A collected proof still needs the
+experiment's normal checker, and the trace may end mid-turn.
 
 Starting with voff 0.1.45, the same declarations also support a normal
 exit with a report alone. For example, a prover can submit a counterexample

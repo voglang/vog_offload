@@ -8,6 +8,7 @@ use crate::proof_room_dispatch::{self, ProofRoom};
 pub(super) use crate::prover_status::STOP_VERIFIED_MS as PROVER_STOP_VERIFIED_MS;
 use crate::prover_status::{
     self, verified_timeout as verified_prover_timeout,
+    OUTPUTS_RECOVERY_STARTED_MS as PROVER_OUTPUTS_RECOVERY_STARTED_MS,
     OUTPUTS_SEALED_MS as PROVER_OUTPUTS_SEALED_MS,
     OUTPUTS_SEAL_FAILED as PROVER_OUTPUTS_SEAL_FAILED,
 };
@@ -217,6 +218,14 @@ fn open_workspace(config: &Config, submitter: &str, id: &str) -> Result<File, St
     Ok(source)
 }
 
+fn has_recorded_seal(receipt: &Value) -> bool {
+    collected(receipt)
+        || !receipt[PROVER_OUTPUTS_SEALED_MS].is_null()
+        || !receipt[OUTPUT_SEALED_MS].is_null()
+        || !receipt["collected_ms"].is_null()
+        || !receipt[COLLECTION_VERIFIED_MS].is_null()
+}
+
 fn seal(
     config: &Config,
     submitter: &str,
@@ -234,9 +243,7 @@ fn seal(
         }
         Ok((manifest, digest))
     } else {
-        if !receipt["output_manifest_sha256"].is_null()
-            || !receipt[PROVER_OUTPUTS_SEALED_MS].is_null()
-        {
+        if has_recorded_seal(receipt) {
             return Err("sealed snapshot outputs are missing".into());
         }
         let paths = declared_paths(receipt)?;
@@ -294,24 +301,61 @@ pub(super) fn seal_prover_timeout(
     registry(config)?.publish(id, &receipt)
 }
 
+fn seal_for_collection(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    receipt: &mut Value,
+    prover_timeout: bool,
+) -> Result<(OutputManifest, String), String> {
+    if !prover_timeout
+        || has_recorded_seal(receipt)
+        || snapshot::exists(&config.control(id).join(SEALED))?
+    {
+        return seal(config, submitter, id, receipt);
+    }
+
+    // The job lock excludes the controller's cutoff seal. A marker published
+    // before capture still identifies the bytes if capture commits and this
+    // process exits before it can publish the resulting manifest digest.
+    if receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS].is_null() {
+        receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS] = json!(millis());
+        registry(config)?.publish(id, receipt)?;
+    }
+    match seal(config, submitter, id, receipt) {
+        Err(error) if receipt[PROVER_OUTPUTS_SEAL_FAILED] != true => {
+            receipt[PROVER_OUTPUTS_SEAL_FAILED] = json!(true);
+            registry(config)
+                .and_then(|registry| registry.publish(id, receipt))
+                .map_err(|record_error| {
+                    format!("{error}. Cannot record failed output seal: {record_error}")
+                })?;
+            Err(error)
+        }
+        result => result,
+    }
+}
+
 fn collect(
     config: &Config,
     submitter: &str,
     id: &str,
     receipt: &mut Value,
 ) -> Result<Value, String> {
-    let (manifest, digest) = seal(config, submitter, id, receipt).map_err(|error| {
-        if verified_prover_timeout(receipt) {
-            format!("cannot seal prover timeout handback: {error}")
-        } else {
-            error
-        }
-    })?;
+    let prover_timeout = verified_prover_timeout(receipt);
+    let (manifest, digest) = seal_for_collection(config, submitter, id, receipt, prover_timeout)
+        .map_err(|error| {
+            if prover_timeout {
+                format!("cannot seal prover timeout handback: {error}")
+            } else {
+                error
+            }
+        })?;
     if receipt["output_manifest_sha256"].is_null() {
         let registry = registry(config)?;
         receipt["output_manifest_sha256"] = json!(digest);
         receipt[OUTPUT_SEALED_MS] = json!(millis());
-        if verified_prover_timeout(receipt) {
+        if prover_timeout {
             record_handback_seal(receipt);
         }
         registry.publish(id, receipt)?;
@@ -324,11 +368,19 @@ fn collect(
     view["files"] = json!(manifest.files);
     if let Some(absent) = manifest.absent {
         view["absent"] = json!(absent);
-        if verified_prover_timeout(receipt) {
+        if prover_timeout {
             view["stop_reason"] = json!(cancel::StopReason::ProverTimeout);
-            if receipt[PROVER_OUTPUTS_SEAL_FAILED] == true {
-                view[PROVER_OUTPUTS_SEAL_FAILED] = json!(true);
+            let seal_failed = receipt[PROVER_OUTPUTS_SEAL_FAILED] == true;
+            let recovery = receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS].is_u64();
+            if seal_failed || recovery {
                 view[PROVER_OUTPUTS_SEALED_MS] = receipt[PROVER_OUTPUTS_SEALED_MS].clone();
+            }
+            if seal_failed {
+                view[PROVER_OUTPUTS_SEAL_FAILED] = json!(true);
+            }
+            if recovery {
+                view[PROVER_OUTPUTS_RECOVERY_STARTED_MS] =
+                    receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS].clone();
             }
         } else {
             view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
@@ -1638,8 +1690,93 @@ mod tests {
         assert_eq!(handback["manifest_sha256"], digest);
         assert_eq!(handback["files"], json!([]));
         assert_eq!(handback["absent"], json!([proof]));
+        assert!(handback[PROVER_OUTPUTS_RECOVERY_STARTED_MS].is_null());
+        assert!(handback[PROVER_OUTPUTS_SEAL_FAILED].is_null());
         seal_prover_timeout(&config, OWNER, ID).unwrap();
         assert_eq!(dispatch(&config, &collect_request()).unwrap(), handback);
+    }
+
+    #[test]
+    fn collect_records_a_failed_prover_recovery_after_controller_loss() {
+        let (_fixture, config) = Fixture::completed(&[proof_room_dispatch::TRACE_PATH]);
+        let control = config.control(ID);
+        let receipt = timeout_receipt(&config);
+        controlled_file(&control.join("lease.lock"), true).unwrap();
+        let discard = failed_discard_request();
+        assert!(dispatch(&config, &discard).is_err());
+        assert!(receipt[PROVER_OUTPUTS_SEAL_FAILED].is_null());
+        assert!(receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS].is_null());
+        assert!(dispatch(&config, &collect_request())
+            .unwrap_err()
+            .contains("native proof-room trace"));
+        let failed = owned_receipt(&config, OWNER, ID).unwrap();
+        assert_eq!(failed["state"], "cancelled");
+        assert_eq!(failed["signal"], receipt["signal"]);
+        assert_eq!(
+            failed[PROVER_STOP_VERIFIED_MS],
+            receipt[PROVER_STOP_VERIFIED_MS]
+        );
+        assert_eq!(failed[PROVER_OUTPUTS_SEAL_FAILED], true);
+        assert!(failed[PROVER_OUTPUTS_RECOVERY_STARTED_MS].is_u64());
+        assert!(failed[PROVER_OUTPUTS_SEALED_MS].is_null());
+        assert!(!control.join(SEALED).exists());
+        assert!(dispatch(&config, &collect_request()).is_err());
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), failed);
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned["stop_reason"], "prover_timeout");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+    }
+
+    #[test]
+    fn collect_marks_a_fresh_prover_recovery_without_claiming_an_attempt_failed() {
+        let proof = "room/Proof.lean";
+        let (_fixture, config) = Fixture::completed(&[proof]);
+        let workspace = config.workspace(ID);
+        timeout_receipt(&config);
+        fs::create_dir(workspace.join("room")).unwrap();
+        let source = workspace.join(proof);
+        fs::write(&source, b"later workspace contents").unwrap();
+        let handback = dispatch(&config, &collect_request()).unwrap();
+        assert_eq!(
+            handback["files"][0]["sha256"],
+            crate::digest(b"later workspace contents").unwrap()
+        );
+        assert!(handback[PROVER_OUTPUTS_RECOVERY_STARTED_MS].is_u64());
+        assert!(handback[PROVER_OUTPUTS_SEALED_MS].is_u64());
+        assert!(handback[PROVER_OUTPUTS_SEAL_FAILED].is_null());
+        let receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        assert_eq!(
+            receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS],
+            handback[PROVER_OUTPUTS_RECOVERY_STARTED_MS]
+        );
+        assert!(dispatch(&config, &failed_discard_request()).is_err());
+
+        // The original controller can reach its seal step after collection won the lock.
+        fs::write(&source, b"changed again").unwrap();
+        seal_prover_timeout(&config, OWNER, ID).unwrap();
+        assert_eq!(dispatch(&config, &collect_request()).unwrap(), handback);
+    }
+
+    #[test]
+    fn collect_replays_a_committed_prover_recovery_after_receipt_interruption() {
+        let proof = "room/Proof.lean";
+        let (_fixture, config) = Fixture::completed(&[proof]);
+        let workspace = config.workspace(ID);
+        let mut receipt = timeout_receipt(&config);
+        receipt[PROVER_OUTPUTS_RECOVERY_STARTED_MS] = json!(124);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        fs::create_dir(workspace.join("room")).unwrap();
+        let source = workspace.join(proof);
+        fs::write(&source, b"recovered").unwrap();
+        let (_, digest) = seal(&config, OWNER, ID, &receipt).unwrap();
+        fs::write(&source, b"changed again").unwrap();
+
+        let handback = dispatch(&config, &collect_request()).unwrap();
+        assert_eq!(handback["manifest_sha256"], digest);
+        assert_eq!(handback[PROVER_OUTPUTS_RECOVERY_STARTED_MS], 124);
+        assert!(handback[PROVER_OUTPUTS_SEALED_MS].is_u64());
+        assert!(handback[PROVER_OUTPUTS_SEAL_FAILED].is_null());
     }
 
     #[test]
