@@ -209,3 +209,34 @@ no launch marker retains its original recovery semantics.
 The owner can discard a verified `not_started` snapshot with
 `voff discard JOB_ID --failed` and use a fresh job ID for a new attempt.
 The original job ID remains bound to the first dispatch.
+
+## 0.2.1 review brief
+
+Start from `ef5e1e9`. Assume one operator owns the submitter and worker.
+On a single machine the operator offloads to isolate a job from their
+login session and other jobs. On roughly two to four machines they also
+offload to use spare capacity, usually across a LAN or tailnet. Jobs
+can run model-invoked tools. The operator can trust both machines and
+still need the worker to protect credentials, sibling workspaces and
+private proof transcripts.
+
+Follow one job from dispatch through collection and cleanup. Consider
+an ordinary interruption at each operator decision. A laptop sleeps
+after dispatch but before the reply. A prover hits its deadline after
+writing a report. A tool child is still writing when cancellation is
+requested. Two jobs overlap, or the operator reconnects and repeats a
+command. For each case, ask what the operator sees, whether it is safe
+to retry, which bytes can be collected and what can safely be deleted.
+A credible answer of “outcome unknown” is useful when it prevents a
+duplicate run or preserves the only copy of a result.
+
+Prioritize findings by the trigger a real operator could encounter,
+the consequence and the available recovery. Record the receipt or
+source path that supports the claim and a small way to verify it.
+Even an uncommon event deserves attention if one plausible laptop
+failure can expose private data or destroy irreplaceable work.
+Keep a reference backlog for findings that depend on public ingress,
+mutually distrustful machine owners, fleet-scale scheduling, or unusual
+combinations of failures. For each, name the assumption that would
+bring it into scope. Escalate any such finding that also has an
+ordinary self-offload or small-network failure path.
