@@ -350,6 +350,14 @@ route cannot enforce the requested control, report it before dispatch.
 
 ### Job lifecycle
 
+The submitter owns execution deadlines. STANDARD and LLM jobs, including
+proof rooms, default to unlimited runtime. A submitter may set a positive
+duration in seconds at dispatch. This choice is immutable for the job ID.
+The worker measures elapsed time from launch and enforces the requested
+deadline through its cancellation mechanism. Receipts identify timeout as
+the stop reason and preserve the observed native outcome. Qualification
+drivers can choose a finite duration for their own synthetic jobs.
+
 Stage data separately from dispatch. The caller records a job ID before
 upload so a dropped reply can be reconciled with `voff status JOB_ID`.
 Bind the staged job to the authenticated submitter, the snapshot digest

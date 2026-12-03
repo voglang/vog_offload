@@ -39,7 +39,9 @@ HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,119}")
 CLI_VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?")
 MODEL = re.compile(r"(?:opus|claude-opus-[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,90})")
 COMMAND_TIMEOUT = 45
-JOB_WAIT = 360
+DEFAULT_TIMEOUT_SECONDS = 300
+MAX_TIMEOUT_SECONDS = 2**64 - 1
+JOB_WAIT_SLACK = 60
 # voff retains up to 16 KiB per stream and escapes terminal controls.
 LOG_OUTPUT_LIMIT = 256 * 1024
 SHELL_OK = "VOFF_SHELL_PERMISSION_DENIED"
@@ -245,6 +247,7 @@ def prepare(run_dir, args):
         "schema": SCHEMA, "job": uuid.uuid4().hex, "host": args.host,
         "config": str(args.config.resolve()) if args.config else None,
         "nonce": secrets.token_hex(32), "lean_sha256": args.lean_sha256,
+        "timeout_seconds": getattr(args, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
     }
     fixtures = fixture_files(run)
     for path, data in fixtures.items():
@@ -427,6 +430,17 @@ def binding(value, run, anchor, policy):
         and value.get("outputs") == OUTPUTS,
         "Worker status differs from the qualified snapshot or its exact dispatch",
     )
+    timeout = run.get("timeout_seconds")
+    if "timeout_seconds" not in run:
+        # Historical requests had no timeout field. Preserve that dispatch on resume.
+        require(value.get("timeout_seconds") is None, "Worker reported an unexpected deadline")
+    else:
+        matches_timeout = (
+            "timeout_seconds" not in value if timeout is None
+            else type(value.get("timeout_seconds")) is int and value["timeout_seconds"] == timeout
+        )
+        require(value.get("submitter_deadline") is True and matches_timeout,
+                "Worker deadline differs from the exact dispatch")
 
 
 def verify_artifacts(run_dir, run, anchor):
@@ -522,6 +536,21 @@ def failed_terminal(run_dir, run, terminal, offline):
     raise Failure(f"{diagnostic}\n{rendered.rstrip()}")
 
 
+def wait_for_terminal(run_dir, run, anchor, policy):
+    timeout = run.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    deadline = None if timeout is None else time.monotonic() + timeout + JOB_WAIT_SLACK
+    while True:
+        remaining = COMMAND_TIMEOUT if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            raise Failure("Worker did not report a terminal state before the wait deadline")
+        status = voff(run_dir, run, "status", run["job"], timeout=min(COMMAND_TIMEOUT, remaining))
+        binding(status, run, anchor, policy)
+        if status.get("state") not in ("running", "cancelling"):
+            return status
+        pause = 2 if deadline is None else min(2, max(0, deadline - time.monotonic()))
+        time.sleep(pause)
+
+
 def drive(run_dir, run, offline):
     job = run["job"]
     if not offline and not (run_dir / "stage.json").exists():
@@ -540,6 +569,9 @@ def drive(run_dir, run, offline):
 
     if not offline and not (run_dir / "exec.json").exists():
         args = [job, "--mode", "llm", "--provider", "claude", "--proof-room-qualification"]
+        if "timeout_seconds" in run:
+            timeout = run["timeout_seconds"]
+            args.extend(("--timeout-seconds", "none" if timeout is None else str(timeout)))
         for path in OUTPUTS:
             args.extend(("--output", path))
         dispatched = voff(run_dir, run, "exec", *args)
@@ -550,16 +582,7 @@ def drive(run_dir, run, offline):
     binding(dispatched, run, anchor, policy)
 
     if not offline and not (run_dir / "terminal.json").exists():
-        deadline = time.monotonic() + JOB_WAIT
-        while (remaining := deadline - time.monotonic()) > 0:
-            status = voff(run_dir, run, "status", job, timeout=min(COMMAND_TIMEOUT, remaining))
-            binding(status, run, anchor, policy)
-            if status.get("state") not in ("running", "cancelling"):
-                save_json(run_dir / "terminal.json", status)
-                break
-            time.sleep(min(2, max(0, deadline - time.monotonic())))
-        else:
-            raise Failure("Worker did not report a terminal state before the wait deadline")
+        save_json(run_dir / "terminal.json", wait_for_terminal(run_dir, run, anchor, policy))
     terminal = load(run_dir, "terminal")
     binding(terminal, run, anchor, policy)
     if not (
@@ -574,18 +597,22 @@ def drive(run_dir, run, offline):
         save_json(run_dir / "collect.json", collection)
     verified = verify_artifacts(run_dir, run, anchor)
     verified.update(stage_manifest_sha256=run["stage_sha256"], archive_sha256=run["archive_sha256"])
-    if not offline:
-        digest = verified["output_manifest_sha256"]
-        if not (run_dir / "clean.json").exists():
-            cleaned = voff(run_dir, run, "clean", job, "--digest", digest)
-            binding(cleaned, run, anchor, policy)
-            require(cleaned.get("state") == "cleaned" and cleaned.get("output_manifest_sha256") == digest,
-                    "Worker did not confirm verified cleanup")
-            save_json(run_dir / "clean.json", cleaned)
+    if "timeout_seconds" in run:
+        verified["timeout_seconds"] = run["timeout_seconds"]
+    digest = verified["output_manifest_sha256"]
+    cleanup = run_dir / "clean.json"
+    if not offline and not cleanup.exists():
+        cleaned = voff(run_dir, run, "clean", job, "--digest", digest)
+        binding(cleaned, run, anchor, policy)
+        require(cleaned.get("state") == "cleaned" and cleaned.get("output_manifest_sha256") == digest,
+                "Worker did not confirm verified cleanup")
+        save_json(cleanup, cleaned)
+    if not offline or ("timeout_seconds" in run and cleanup.exists()):
         cleaned = load(run_dir, "clean")
         binding(cleaned, run, anchor, policy)
         require(cleaned.get("state") == "cleaned" and cleaned.get("output_manifest_sha256") == digest,
                 "Saved cleanup receipt does not match the verified collection")
+    if not offline:
         save_json(run_dir / "verified.json", verified)
     return verified
 
@@ -601,20 +628,41 @@ def new_directory():
     return Path(tempfile.mkdtemp(prefix="run-", dir=root))
 
 
+def valid_timeout(timeout):
+    return timeout is None or (type(timeout) is int and 0 < timeout <= MAX_TIMEOUT_SECONDS)
+
+
+def parse_timeout(value):
+    if value == "none":
+        return None
+    digits = value.lstrip("0")
+    if re.fullmatch(r"[0-9]+", value) and 0 < len(digits) <= 20:
+        timeout = int(digits)
+        if valid_timeout(timeout):
+            return timeout
+    raise argparse.ArgumentTypeError("expected a positive integer or none")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", help="paired worker for a new job")
     parser.add_argument("--config", type=Path, help="external client configuration for a new job")
     parser.add_argument("--runtime-archive", type=Path, help="packed Lean runtime")
     parser.add_argument("--lean-sha256", help="expected lowercase SHA-256 of runtime bin/lean")
+    parser.add_argument(
+        "--timeout-seconds", metavar="N|none", type=parse_timeout, default=argparse.SUPPRESS,
+        help=f"worker deadline for a new job (default {DEFAULT_TIMEOUT_SECONDS}s). "
+             "Use none to wait for a terminal state without an overall deadline.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", type=Path, metavar="RUN_DIR", help="resume the recorded job")
     mode.add_argument("--verify", type=Path, metavar="RUN_DIR", help="verify saved evidence offline")
     args = parser.parse_args()
     recorded = args.resume or args.verify
     if recorded:
-        if any((args.host, args.config, args.runtime_archive, args.lean_sha256)):
-            parser.error("resuming or verifying uses the original worker and runtime binding")
+        if (any((args.host, args.config, args.runtime_archive, args.lean_sha256))
+                or hasattr(args, "timeout_seconds")):
+            parser.error("resuming or verifying uses the original worker, runtime and deadline")
     elif not (matches(HOST, args.host) and args.runtime_archive and matches(SHA256, args.lean_sha256)):
         parser.error("a new job requires --host, --runtime-archive and --lean-sha256")
 
@@ -638,6 +686,7 @@ def main():
             and matches(re.compile(r"[0-9a-f]{32}"), run.get("job"))
             and all(matches(SHA256, run.get(key)) for key in
                     ("nonce", "lean_sha256", "archive_sha256", "stage_sha256"))
+            and valid_timeout(run.get("timeout_seconds"))
             and (run.get("config") is None or isinstance(run["config"], str)),
             "Invalid qualification run metadata",
         )

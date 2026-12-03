@@ -4,6 +4,7 @@ use super::{
     snapshot::{authenticated_route, authenticated_submitter, control_request, validate_id},
     ssh_command, storage_root, Configured, Route,
 };
+use crate::job_deadline;
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
     prepare, validate_manifest, validate_paths, Entry, Manifest, MAX_MANIFEST_BYTES,
@@ -18,6 +19,7 @@ use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, Read, Write},
+    num::NonZeroU64,
     os::{
         fd::AsRawFd,
         unix::{
@@ -99,16 +101,17 @@ pub(super) fn exec_request(
     outputs: &[&str],
     argv: &[String],
 ) -> Result<Value, String> {
-    exec_request_with_proof_room(id, mode, provider, outputs, argv, None)
+    exec_request_with_options(id, mode, provider, outputs, argv, None, None)
 }
 
-pub(crate) fn exec_request_with_proof_room(
+pub(crate) fn exec_request_with_options(
     id: &str,
     mode: &str,
     provider: Option<&str>,
     outputs: &[&str],
     argv: &[String],
     proof_room: Option<ProofRoom>,
+    timeout: Option<NonZeroU64>,
 ) -> Result<Value, String> {
     validate_id(id)?;
     match (mode, provider) {
@@ -119,11 +122,15 @@ pub(crate) fn exec_request_with_proof_room(
         _ => return Err("--mode must be standard or llm".into()),
     }
     let mut request = json!({"v":1,"op":"exec-snapshot","id":id,"mode":mode,"outputs":outputs});
+    if let Some(timeout) = timeout {
+        request[job_deadline::FIELD] = json!(timeout);
+    }
     if let Some(selection) = proof_room {
         if !argv.is_empty() {
             return Err("proof-room execution takes no program arguments".into());
         }
         request[proof_room_dispatch::FIELD] = selection.wire_value();
+        request[proof_room_dispatch::DEADLINE_CONTRACT] = json!(true);
         request["argv"] = json!([proof_room_dispatch::PROGRAM]);
     } else {
         if argv.first().is_none_or(|program| program.trim().is_empty())
@@ -317,6 +324,8 @@ fn execution_view(
         || view["provider"] != request["provider"]
         || value["argv"] != request["argv"]
         || view.get(proof_room_dispatch::FIELD) != request.get(proof_room_dispatch::FIELD)
+        || view.get(job_deadline::FIELD) != request.get(job_deadline::FIELD)
+        || !proof_room_dispatch::same_deadline_contract(&view, request)
         || value.get(crate::worker::isolation::SIBLING)
             != request.get(crate::worker::isolation::SIBLING)
         || view["outputs"] != request["outputs"]
@@ -1134,6 +1143,46 @@ mod tests {
     }
 
     #[test]
+    fn timeout_request_and_receipt_bind_the_exact_duration() {
+        let route = fixture_route();
+        let argv = ["/bin/true".into()];
+        for (mode, provider) in [
+            ("standard", None),
+            ("llm", Some("claude")),
+            ("llm", Some("glm")),
+            ("llm", Some("codex")),
+        ] {
+            let unlimited = exec_request(ID, mode, provider, &[], &argv).unwrap();
+            assert!(unlimited.get("timeout_seconds").is_none());
+            assert_eq!(job_deadline::parse_cli("none").unwrap(), None);
+            let timeout = job_deadline::parse_cli("18446744073709551615").unwrap();
+            let mut request =
+                exec_request_with_options(ID, mode, provider, &[], &argv, None, timeout).unwrap();
+            assert_eq!(request["timeout_seconds"], u64::MAX);
+            let profile = dispatch_profile(&request).unwrap();
+            request["profile"] = json!(profile.contents);
+            let mut reply = json!({
+                "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+                "kind":"snapshot","state":"running","accepted_ms":0,"mode":mode,
+                "argv":request["argv"],"outputs":request["outputs"],
+                "policy_sha256":crate::digest(profile.contents.as_bytes()).unwrap(),
+            });
+            if let Some(provider) = provider {
+                reply["provider"] = json!(provider);
+            }
+            let view =
+                |reply: &Value| execution_view(reply, &route, "submitter", &request, profile.name);
+            assert!(view(&reply).is_err());
+            for invalid in [Value::Null, json!(0), json!(u64::MAX - 1)] {
+                reply["timeout_seconds"] = invalid;
+                assert!(view(&reply).is_err());
+            }
+            reply["timeout_seconds"] = json!(u64::MAX);
+            assert_eq!(view(&reply).unwrap()["timeout_seconds"], u64::MAX);
+        }
+    }
+
+    #[test]
     fn proof_room_request_and_receipt_bind_the_exact_selection() {
         let route = Route {
             worker: "worker".into(),
@@ -1151,20 +1200,22 @@ mod tests {
                 json!(true),
             ),
         ] {
-            let mut request = exec_request_with_proof_room(
+            let mut request = exec_request_with_options(
                 ID,
                 "llm",
                 Some("claude"),
                 &["room/result.json"],
                 &[],
                 Some(option),
+                None,
             )
             .unwrap();
             assert_eq!(
                 request,
                 json!({
                     "v":1,"op":"exec-snapshot","id":ID,"mode":"llm","provider":"claude",
-                    "proof_room":selection,"argv":["__proof-room"],"outputs":["room/result.json"],
+                    "proof_room":selection,"submitter_deadline":true,
+                    "argv":["__proof-room"],"outputs":["room/result.json"],
                 }),
             );
             request["profile"] = json!(CLAUDE_PROFILE.contents);
@@ -1181,8 +1232,13 @@ mod tests {
             reply["proof_room"] = other;
             assert!(view(&reply).is_err());
             reply["proof_room"] = selection.clone();
+            assert!(view(&reply).unwrap().get("submitter_deadline").is_none());
+            reply["submitter_deadline"] = json!(false);
+            assert!(view(&reply).is_err());
+            reply["submitter_deadline"] = json!(true);
             let view = view(&reply).unwrap();
             assert_eq!(view["proof_room"], selection);
+            assert_eq!(view["submitter_deadline"], true);
             assert!(view.get("argv").is_none());
             assert_eq!(
                 public_job(&view, &route, "submitter", Some(ID)).unwrap()["proof_room"],
@@ -1213,6 +1269,14 @@ mod tests {
             reply["state"] = json!(state);
             assert!(cancellation_view(&reply, &route, "submitter", ID).is_ok());
         }
+        reply["state"] = json!("cancelled");
+        reply["stop_reason"] = json!("timeout");
+        reply["timeout_seconds"] = json!(42);
+        reply["timeout_expired_ms"] = json!(42012);
+        let stopped = cancellation_view(&reply, &route, "submitter", ID).unwrap();
+        assert_eq!(stopped["stop_reason"], "timeout");
+        assert_eq!(stopped["timeout_seconds"], 42);
+        assert_eq!(stopped["timeout_expired_ms"], 42012);
         for field in ["id", "account", "worker", "submitter"] {
             let mut wrong = reply.clone();
             wrong[field] = json!("ffffffffffffffffffffffffffffffff");

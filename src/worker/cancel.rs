@@ -2,9 +2,11 @@ use super::{
     controlled_file, err, millis, owned_receipt, registry, result, stage_lock, Config, Registry,
 };
 use crate::uncertainty::Reason as Uncertainty;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, File, Metadata};
 use std::io;
+use std::num::NonZeroU64;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
@@ -14,9 +16,22 @@ use std::time::{Duration, Instant};
 // may be asked to stop. A previous controller can still be running after
 // the worker entry point has been upgraded.
 pub(super) const CONTROLLER_CAPABILITY: &str = "controller_cancellation";
+pub(super) const STOP_REASON: &str = "stop_reason";
 const POLL: Duration = Duration::from_millis(100);
 const TERM_GRACE: Duration = Duration::from_millis(500);
 const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StopReason {
+    Timeout,
+}
+
+impl StopReason {
+    pub(super) fn read(receipt: &Value) -> Option<Self> {
+        Self::deserialize(&receipt[STOP_REASON]).ok()
+    }
+}
 
 pub(super) fn request(config: &Config, submitter: &str, id: &str) -> Result<Value, String> {
     // A staged snapshot can be discarded under the staging lock. Acquire
@@ -76,12 +91,31 @@ pub(super) struct ObservedExit<'a> {
     pub(super) native: ExitStatus,
 }
 
+pub(super) struct Deadline {
+    started: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    pub(super) fn start(seconds: NonZeroU64) -> Self {
+        Self {
+            started: Instant::now(),
+            limit: Duration::from_secs(seconds.get()),
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+}
+
 pub(super) fn monitor<'a>(
     config: &'a Config,
     id: &str,
     submitter: &str,
     launcher: &mut Child,
     proof_room: bool,
+    deadline: Option<Deadline>,
     logs_drained: impl Fn() -> bool,
 ) -> Result<Option<ObservedExit<'a>>, String> {
     let group = libc::pid_t::try_from(launcher.id())
@@ -187,6 +221,57 @@ pub(super) fn monitor<'a>(
                 }
             }
         }
+        if !cancelling
+            && !(stopped && drained)
+            && proof_cleanup_since.is_none()
+            && deadline
+                .as_ref()
+                .is_some_and(|deadline| deadline.remaining().is_zero())
+        {
+            let registry = registry(config)?;
+            let mut receipt = owned_receipt(config, submitter, id)?;
+            match receipt["state"].as_str() {
+                Some("running") => {
+                    // Time spent acquiring the registry can span the native
+                    // exit. Recheck before committing the deadline stop.
+                    let naturally_done = (|| {
+                        launcher_exited = launcher_exited || exited(group)?;
+                        if launcher_exited && !proof_room && logs_drained() && !stopped {
+                            stopped = group_stopped(group)?;
+                        }
+                        Ok::<_, io::Error>(
+                            launcher_exited && (proof_room || stopped && logs_drained()),
+                        )
+                    })();
+                    match naturally_done {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => {
+                            let reason = if launcher_exited {
+                                Uncertainty::ProcessGroupVerificationFailed
+                            } else {
+                                Uncertainty::LauncherExitObservationFailed
+                            };
+                            registry.uncertain(
+                                id,
+                                &mut receipt,
+                                reason,
+                                Some(&error.to_string()),
+                            )?;
+                            return Ok(None);
+                        }
+                    }
+                    receipt["state"] = json!("cancelling");
+                    receipt[STOP_REASON] = json!(StopReason::Timeout);
+                    receipt["timeout_expired_ms"] = json!(millis());
+                    registry.publish(id, &receipt)?;
+                }
+                Some("cancelling") => {}
+                _ => return Err("execution receipt changed unexpectedly".into()),
+            }
+            cancelling = true;
+            continue;
+        }
         if let Some(started) = cancelling_since {
             if started.elapsed() >= STOP_LIMIT && !(stopped && drained) {
                 let reason = if stopped {
@@ -235,7 +320,13 @@ pub(super) fn monitor<'a>(
                 native,
             }));
         }
-        std::thread::sleep(POLL);
+        let delay = match &deadline {
+            Some(deadline) if !cancelling && proof_cleanup_since.is_none() => {
+                POLL.min(deadline.remaining())
+            }
+            _ => POLL,
+        };
+        std::thread::sleep(delay);
     }
 }
 

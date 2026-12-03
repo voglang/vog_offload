@@ -650,7 +650,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
     let prepared =
         (before["state"] == "running" && before["claimed"] != true && before["kind"] == "snapshot")
             .then(|| execution::command(config, id, &before));
-    let (submitter, mut launcher, invocations, stdout, stderr, fixtures) = {
+    let (submitter, mut launcher, invocations, stdout, stderr, fixtures, deadline) = {
         let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
         let mut receipt = read_receipt(config, id)?;
@@ -663,6 +663,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         if receipt != before {
             return Err("execution receipt changed before claim".into());
         }
+        let timeout_seconds = crate::job_deadline::parse(&receipt)?;
         private_dir(&workspace, false)?;
         let submitter = field(&receipt, "submitter")?.to_owned();
         let mut command = if let Some(prepared) = prepared {
@@ -708,6 +709,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let deadline = timeout_seconds.map(cancel::Deadline::start);
         let mut launcher = match cancel::spawn(&mut command) {
             Ok(child) => child,
             Err(error) => {
@@ -733,12 +735,26 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         let invocations = mark_invocation(&control);
         receipt["invocations"] = json!(invocations.as_ref().ok());
         registry.publish(id, &receipt)?;
-        (submitter, launcher, invocations, stdout, stderr, fixtures)
+        (
+            submitter,
+            launcher,
+            invocations,
+            stdout,
+            stderr,
+            fixtures,
+            deadline,
+        )
     };
     let proof_room = before.get(crate::proof_room_dispatch::FIELD).is_some();
-    let ready = cancel::monitor(config, id, &submitter, &mut launcher, proof_room, || {
-        stdout.is_finished() && stderr.is_finished()
-    })?;
+    let ready = cancel::monitor(
+        config,
+        id,
+        &submitter,
+        &mut launcher,
+        proof_room,
+        deadline,
+        || stdout.is_finished() && stderr.is_finished(),
+    )?;
     let Some(cancel::ObservedExit {
         registry,
         mut receipt,
@@ -1372,7 +1388,7 @@ exec "$@"
 
     #[test]
     fn proof_room_dispatch_pins_the_choice_and_cannot_replay_as_legacy_claude() {
-        use crate::proof_room_dispatch::{ProofRoom, FIELD, PROGRAM};
+        use crate::proof_room_dispatch::{ProofRoom, DEADLINE_CONTRACT, FIELD, PROGRAM};
 
         for (selection, operation, other) in [
             (ProofRoom::Run, "run", ProofRoom::Qualification),
@@ -1415,6 +1431,10 @@ exec "$@"
                 "profile":include_str!("../scripts/claude-profile.json"),
             });
             dispatch[FIELD] = selection.wire_value();
+            if selection == ProofRoom::Qualification {
+                dispatch[DEADLINE_CONTRACT] = json!(true);
+                dispatch["timeout_seconds"] = json!(30);
+            }
             assert!(execution::launch(&config, &basic, ID, &dispatch)
                 .unwrap_err()
                 .contains("administrator must grant llm mode"));
@@ -1431,6 +1451,14 @@ exec "$@"
             assert_eq!(read_receipt(&config, ID).unwrap()["state"], "staged");
             let accepted = execution::launch(&config, &granted, ID, &dispatch).unwrap();
             assert_eq!(accepted[FIELD], dispatch[FIELD]);
+            assert_eq!(
+                accepted.get(DEADLINE_CONTRACT),
+                dispatch.get(DEADLINE_CONTRACT)
+            );
+            assert_eq!(
+                accepted.get("timeout_seconds"),
+                dispatch.get("timeout_seconds")
+            );
             let stored = read_receipt(&config, ID).unwrap();
             let command = execution::command(&config, ID, &stored).unwrap();
             let args: Vec<_> = command.get_args().collect();
@@ -1450,8 +1478,39 @@ exec "$@"
             let retry = execution::launch(&config, &granted, ID, &dispatch).unwrap();
             assert_eq!(retry[FIELD], dispatch[FIELD]);
             assert_eq!(retry["accepted_ms"], accepted["accepted_ms"]);
+            let mut switched_contract = dispatch.clone();
+            if selection == ProofRoom::Run {
+                switched_contract[DEADLINE_CONTRACT] = json!(true);
+                let historical_retry =
+                    execution::launch(&config, &granted, ID, &switched_contract).unwrap();
+                assert_eq!(historical_retry["accepted_ms"], accepted["accepted_ms"]);
+                assert!(historical_retry.get(DEADLINE_CONTRACT).is_none());
+                assert!(historical_retry.get("timeout_seconds").is_none());
+                switched_contract["timeout_seconds"] = json!(30);
+                assert_eq!(
+                    execution::launch(&config, &granted, ID, &switched_contract).unwrap_err(),
+                    "conflict: snapshot execution timeout changed"
+                );
+            } else {
+                switched_contract
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(DEADLINE_CONTRACT);
+                assert_eq!(
+                    execution::launch(&config, &granted, ID, &switched_contract).unwrap_err(),
+                    "conflict: snapshot proof-room deadline contract changed"
+                );
+            }
             let status = super::dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
             assert_eq!(status[FIELD], dispatch[FIELD]);
+            assert_eq!(
+                status.get(DEADLINE_CONTRACT),
+                dispatch.get(DEADLINE_CONTRACT)
+            );
+            assert_eq!(
+                status.get("timeout_seconds"),
+                dispatch.get("timeout_seconds")
+            );
             let mut changed = dispatch.clone();
             changed[FIELD] = other.wire_value();
             assert_eq!(
@@ -1459,6 +1518,7 @@ exec "$@"
                 "conflict: snapshot proof-room option changed"
             );
             changed.as_object_mut().unwrap().remove(FIELD);
+            changed.as_object_mut().unwrap().remove(DEADLINE_CONTRACT);
             changed["argv"] = json!(["/bin/true"]);
             assert!(execution::launch(&config, &granted, ID, &changed)
                 .unwrap_err()
@@ -2877,6 +2937,118 @@ printf 'voff-claude-profile-v1\n'
         );
     }
 
+    fn accept_runtime_fixture(
+        fixture: &Fixture,
+        script: &str,
+        timeout_seconds: u64,
+    ) -> (Config, File) {
+        let config = fixture.stage();
+        fs::write(&config.launcher, script).unwrap();
+        let control = config.control(ID);
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        lock(&lease, false).unwrap();
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["state"] = json!("running");
+        receipt["launcher"] = json!(config.launcher);
+        receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
+        receipt[crate::job_deadline::FIELD] = json!(timeout_seconds);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        (config, lease)
+    }
+
+    #[test]
+    fn runtime_deadline_stops_descendants_after_the_launcher_exits() {
+        let fixture = Fixture::new();
+        let (config, lease) = accept_runtime_fixture(
+            &fixture,
+            r#"#!/bin/sh
+trap '' TERM
+(
+    /bin/sleep 4
+    printf orphan > orphan.txt
+) >/dev/null 2>&1 &
+printf 'work began\n'
+exit 17
+"#,
+            1,
+        );
+
+        execute_accepted(&config, ID, lease).unwrap();
+
+        let request = json!({"v":1,"op":"status","id":ID});
+        let outcome = dispatch(&config, &request).unwrap();
+        assert_eq!(outcome["state"], "cancelled");
+        assert_eq!(outcome["stop_reason"], "timeout");
+        assert_eq!(outcome["timeout_seconds"], 1);
+        assert!(outcome["timeout_expired_ms"].is_number());
+        assert!(outcome.get("cancel_requested_ms").is_none());
+        assert_eq!(outcome["exit_code"], 17);
+        assert!(outcome["signal"].is_null());
+        assert_eq!(outcome["stdout_bytes"], 11);
+        assert!(!config.workspace(ID).join("orphan.txt").exists());
+        assert!(status::report(&config, None).contains("Execution time limit reached (1s)"));
+
+        let watched = dispatch(&config, &json!({"v": 1, "op": "watch"})).unwrap();
+        let events = watched["events"].as_array().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[1]["state"], "running");
+        assert!(events[1].get("stop_reason").is_none());
+        assert_eq!(events[2]["state"], "cancelling");
+        assert_eq!(events[2]["stop_reason"], "timeout");
+        assert_eq!(events[3]["state"], "cancelled");
+        assert_eq!(events[3]["stop_reason"], "timeout");
+        assert_eq!(events[3]["timeout_seconds"], 1);
+        assert_eq!(events[3]["exit_code"], 17);
+    }
+
+    #[test]
+    fn native_exit_124_remains_completed_with_the_maximum_runtime_limit() {
+        let fixture = Fixture::new();
+        let (config, lease) = accept_runtime_fixture(&fixture, "#!/bin/sh\nexit 124\n", u64::MAX);
+
+        execute_accepted(&config, ID, lease).unwrap();
+
+        let outcome = read_receipt(&config, ID).unwrap();
+        assert_eq!(outcome["state"], "completed");
+        assert_eq!(outcome["exit_code"], 124);
+        assert_eq!(outcome["timeout_seconds"], u64::MAX);
+        assert!(outcome.get("stop_reason").is_none());
+        assert!(outcome.get("timeout_expired_ms").is_none());
+    }
+
+    #[test]
+    fn runtime_deadline_keeps_the_outcome_uncertain_if_logs_stay_open() {
+        let fixture = Fixture::new();
+        let (config, _lease) =
+            accept_runtime_fixture(&fixture, "#!/bin/sh\nexec /bin/sleep 8\n", 1);
+        let receipt = read_receipt(&config, ID).unwrap();
+        let timeout = crate::job_deadline::parse(&receipt).unwrap().unwrap();
+        let deadline = cancel::Deadline::start(timeout);
+        let mut launcher = cancel::spawn(&mut Command::new(&config.launcher)).unwrap();
+
+        // Simulate a log pipe that outlives the launcher and its group.
+        let outcome = cancel::monitor(
+            &config,
+            ID,
+            "fixture-user",
+            &mut launcher,
+            false,
+            Some(deadline),
+            || false,
+        )
+        .unwrap();
+        let native = launcher.wait().unwrap();
+        assert_eq!(native.signal(), Some(libc::SIGTERM));
+        assert!(outcome.is_none());
+
+        let status = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        assert_eq!(status["state"], "uncertain");
+        assert_eq!(status["stop_reason"], "timeout");
+        assert_eq!(status["uncertainty_reason"], "cancellation_logs_open");
+        assert!(status["exit_code"].is_null());
+        assert!(status["signal"].is_null());
+    }
+
     #[test]
     fn cancellation_before_the_controller_claim_prevents_launch() {
         let fixture = Fixture::new();
@@ -2887,6 +3059,7 @@ printf 'voff-claude-profile-v1\n'
         let mut receipt = read_receipt(&config, ID).unwrap();
         receipt["state"] = json!("running");
         receipt["launcher"] = json!(config.launcher);
+        receipt[crate::job_deadline::FIELD] = json!(1);
         receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
         registry(&config).unwrap().publish(ID, &receipt).unwrap();
 
@@ -2905,6 +3078,7 @@ printf 'voff-claude-profile-v1\n'
         );
         assert!(cancelled["started_ms"].is_null());
         assert!(cancelled["finished_ms"].is_number());
+        assert!(cancelled.get("stop_reason").is_none());
         assert_eq!(cancelled["invocations"], 0);
         assert!(!control.join("invocations.log").exists());
     }

@@ -361,6 +361,7 @@ fn replay_llm_dispatch(
         .join(HOST)
         .join("dispatches");
     let selection = proof_room.as_ref().map(|(_, selection)| selection);
+    let timeout = (selection.and_then(Value::as_str) == Some("qualification")).then_some(300);
     let relay = thread::spawn({
         let policy_sha256 = policy_sha256.clone();
         let selection = selection.cloned();
@@ -399,9 +400,16 @@ fn replay_llm_dispatch(
                         assert_eq!(request["mode"], "llm");
                         assert_eq!(request["provider"], provider);
                         assert_eq!(request.get("proof_room"), selection.as_ref());
+                        assert_eq!(
+                            request.get("timeout_seconds"),
+                            timeout.map(|seconds| json!(seconds)).as_ref()
+                        );
                         if selection.is_some() {
+                            assert_eq!(request["submitter_deadline"], true);
                             assert_eq!(request["argv"], json!(["__proof-room"]));
                             assert_eq!(request["outputs"], json!(["room/result.txt"]));
+                        } else {
+                            assert!(request.get("submitter_deadline").is_none());
                         }
                         if attempt == 0 {
                             accepted = Some(request.clone());
@@ -417,8 +425,10 @@ fn replay_llm_dispatch(
                         for field in ["mode", "provider", "argv", "outputs"] {
                             result[field] = request[field].clone();
                         }
-                        if let Some(selection) = &selection {
-                            result["proof_room"] = selection.clone();
+                        for field in ["proof_room", "submitter_deadline", "timeout_seconds"] {
+                            if let Some(value) = request.get(field) {
+                                result[field] = value.clone();
+                            }
                         }
                     }
                     write_frame(
@@ -434,7 +444,14 @@ fn replay_llm_dispatch(
         let mut command = client(&fixture, &socket, "exec");
         command.args([JOB, "--host", HOST, "--mode", "llm", "--provider", provider]);
         if let Some((flag, _)) = &proof_room {
-            command.args([*flag, "--output", "room/result.txt"]);
+            let timeout = timeout.map_or_else(|| "none".to_owned(), |seconds| seconds.to_string());
+            command.args([
+                *flag,
+                "--output",
+                "room/result.txt",
+                "--timeout-seconds",
+                &timeout,
+            ]);
         } else {
             command.args(["--", "/bin/true"]);
         }
@@ -445,6 +462,10 @@ fn replay_llm_dispatch(
     assert_eq!(receipt["policy_sha256"], policy_sha256);
     assert_eq!(receipt["provider"], provider);
     assert_eq!(receipt.get("proof_room"), selection);
+    assert_eq!(
+        receipt.get("timeout_seconds"),
+        timeout.map(|seconds| json!(seconds)).as_ref()
+    );
     assert_eq!(receipt["invocations"], 1);
     relay.join().unwrap();
 }
@@ -553,6 +574,8 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
     let execution = parse_output(
         invoke("exec", job)
             .args([
+                "--timeout-seconds",
+                "600",
                 "--output",
                 "result.bin",
                 "--",
@@ -564,9 +587,11 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
             .unwrap(),
     );
     assert_eq!(execution["mode"], "standard");
+    assert_eq!(execution["timeout_seconds"], 600);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let job = parse_output(invoke("status", job).output().unwrap());
+        assert_eq!(job["timeout_seconds"], 600);
         if job["state"] == "completed" {
             assert_eq!(job["exit_code"], 0);
             break;

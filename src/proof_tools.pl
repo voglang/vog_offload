@@ -18,9 +18,8 @@ use constant {
     OUTPUT_LIMIT => 64 * 1024,
     COMMAND_LIMIT => 16 * 1024,
     PATH_LIMIT => 4096,
-    MAX_NUMERIC_ID => 9_007_199_254_740_991,
-    DEFAULT_TIMEOUT_MS => 30_000,
-    MAX_TIMEOUT_MS => 60_000,
+    # JSON numbers in this range retain exact integer values on both sides.
+    MAX_SAFE_INTEGER => 9_007_199_254_740_991,
     LATEST_PROTOCOL => '2025-11-25',
 };
 
@@ -54,8 +53,9 @@ my @tools = (
           new_string => $text_schema }, [qw(path old_string new_string)], \&edit_tool),
     define_tool('bash', 'Run Bash in the offline proof room. The pinned Lean bin is on PATH.',
         { command => { type => 'string', minLength => 1, maxLength => COMMAND_LIMIT },
-          timeout_ms => { type => 'integer', minimum => 1, maximum => MAX_TIMEOUT_MS,
-                          default => DEFAULT_TIMEOUT_MS } }, [qw(command)], \&bash_tool),
+          timeout_ms => { type => 'integer', minimum => 0, maximum => MAX_SAFE_INTEGER,
+                          default => 0, description => 'Command deadline in milliseconds. Zero disables it.' }
+        }, [qw(command)], \&bash_tool),
 );
 my %tool_by_name = map { $_->[0]{name} => $_ } @tools;
 
@@ -219,8 +219,8 @@ sub edit_tool {
 
 sub bash_tool {
     my ($args) = @_;
-    my $timeout_ms = $args->{timeout_ms} // DEFAULT_TIMEOUT_MS;
-    my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout_ms / 1000;
+    my $timeout_ms = $args->{timeout_ms} // 0;
+    my $deadline = $timeout_ms ? clock_gettime(CLOCK_MONOTONIC) + $timeout_ms / 1000 : undef;
     pipe(my $capture_read, my $capture_write)
         or return fs_error('Create command output pipe', 0 + $!);
     pipe(my $empty_read, my $empty_write)
@@ -256,12 +256,15 @@ sub bash_tool {
             }
         }
         last if defined($status) && !$ready->count;
-        my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
-        if ($remaining <= 0) {
-            $failure = "Command exceeded its ${timeout_ms} ms deadline.";
-            last;
+        my $interval = 0.02;
+        if (defined $deadline) {
+            my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            if ($remaining <= 0) {
+                $failure = "Command exceeded its ${timeout_ms} ms deadline.";
+                last;
+            }
+            $interval = $remaining if $remaining < $interval;
         }
-        my $interval = $remaining < 0.02 ? $remaining : 0.02;
         if (!$ready->count) {
             select(undef, undef, undef, $interval);
             next;
@@ -379,7 +382,7 @@ sub request {
     my $id = $message->{id};
     return rpc_error(undef, -32600, 'Invalid request ID')
         unless (is_string($id) && length(encode('UTF-8', $id)) <= 128)
-        || (is_integer($id) && $id >= -MAX_NUMERIC_ID && $id <= MAX_NUMERIC_ID);
+        || (is_integer($id) && $id >= -MAX_SAFE_INTEGER && $id <= MAX_SAFE_INTEGER);
     $id = $id->numify() if ref($id);
     return rpc_error($id, -32602, 'Parameters must be an object')
         if exists($message->{params}) && ref($message->{params}) ne 'HASH';

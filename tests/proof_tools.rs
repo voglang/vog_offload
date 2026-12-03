@@ -137,6 +137,10 @@ fn proof_tools_negotiate_and_advertise_only_the_explicit_tools() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["read", "write", "edit", "bash"]);
+    let timeout = &tools[3]["inputSchema"]["properties"]["timeout_ms"];
+    assert_eq!(timeout["default"], 0);
+    assert_eq!(timeout["minimum"], 0);
+    assert_eq!(timeout["maximum"], 9_007_199_254_740_991_u64);
     assert_eq!(frames[4]["error"]["code"], -32601);
     assert_eq!(frames[5]["error"]["code"], -32602);
     assert_eq!(
@@ -274,6 +278,38 @@ fn proof_tools_distinguish_permissions_and_bound_files_and_commands() {
             text(&frames[7]["result"], true),
             "Open file failed: Permission denied"
         );
+    }
+}
+
+#[test]
+fn proof_bash_accepts_optional_deadlines_and_rejects_invalid_numbers() {
+    let room = Room::new();
+    let timeouts = [
+        json!(0),
+        json!(60_001),
+        json!(9_007_199_254_740_991_u64),
+        json!(-1),
+        json!(0.5),
+        json!("30000"),
+        json!(null),
+        json!(false),
+        json!(9_007_199_254_740_992_u64),
+    ];
+    let mut messages = initialize("2025-11-25").to_vec();
+    messages.extend(timeouts.into_iter().enumerate().map(|(index, timeout)| {
+        call(
+            index as u32,
+            "bash",
+            json!({"command": "printf ready", "timeout_ms": timeout}),
+        )
+    }));
+    let frames = room.request(&messages);
+    for frame in &frames[1..=3] {
+        assert_eq!(text(&frame["result"], false), "ready");
+    }
+    for frame in &frames[4..] {
+        assert_eq!(frame["error"]["code"], -32602);
+        assert_eq!(frame["error"]["message"], "Invalid timeout_ms");
     }
 }
 

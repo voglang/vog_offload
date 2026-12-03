@@ -1388,6 +1388,7 @@ fn public_job(
         return Err("worker returned a different job ID".into());
     }
     crate::proof_room_dispatch::ProofRoom::selection(value)?;
+    crate::job_deadline::parse(value)?;
     let mut view = serde_json::Map::new();
     for field in [
         "id",
@@ -1414,6 +1415,8 @@ fn public_job(
         "mode",
         "provider",
         crate::proof_room_dispatch::FIELD,
+        crate::proof_room_dispatch::DEADLINE_CONTRACT,
+        crate::job_deadline::FIELD,
         "policy_sha256",
         crate::worker::isolation::SIBLING,
         crate::worker::isolation::EVIDENCE,
@@ -1430,6 +1433,12 @@ fn public_job(
         && value["discarded_failed"] == true
     {
         view.insert("discarded_failed".into(), Value::Bool(true));
+    }
+    if value["stop_reason"] == "timeout" {
+        view.insert("stop_reason".into(), json!("timeout"));
+        if let Some(expired_ms) = value["timeout_expired_ms"].as_u64() {
+            view.insert("timeout_expired_ms".into(), json!(expired_ms));
+        }
     }
     view.insert("activity".into(), status::public_activity(value)?);
     let mut view = Value::Object(view);

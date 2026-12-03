@@ -5,6 +5,7 @@ mod enrollment_client;
 mod enrollment_interface;
 mod enrollment_network;
 mod enrollment_server;
+mod job_deadline;
 mod local_address;
 mod nono_ssh;
 mod proof_room;
@@ -40,8 +41,8 @@ On the submitter
   voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
-  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm|codex] [--output RELPATH]... -- PROGRAM [ARG...]
-  voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude (--proof-room | --proof-room-qualification) --output RELPATH [--output RELPATH]...
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm|codex] [--timeout-seconds N|none] [--output RELPATH]... -- PROGRAM [ARG...]
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude (--proof-room | --proof-room-qualification) [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
@@ -140,15 +141,18 @@ Use a new job ID to stage another snapshot.
 
 const EXEC_USAGE: &str = "\
 Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
-                 [--mode standard|llm] [--provider claude|glm|codex] [--output RELPATH]... -- PROGRAM [ARG...]
+                 [--mode standard|llm] [--provider claude|glm|codex]
+                 [--timeout-seconds N|none] [--output RELPATH]... -- PROGRAM [ARG...]
        voff exec JOB_ID [--host NAME] [--config CLIENT.json]
                  --mode llm --provider claude (--proof-room | --proof-room-qualification)
-                 --output RELPATH [--output RELPATH]...
+                 [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
 
 Run a staged snapshot and print the worker's accepted job receipt. Standard mode
 is the default. Use --mode llm with --provider claude, glm or codex to select
 that worker broker.
 LLM execution requires worker support and an explicit grant.
+By default jobs run without a deadline, equivalent to --timeout-seconds none.
+Specify a positive integer to give the worker a job deadline in seconds.
 --proof-room runs the worker's fixed Claude proof-room launcher. Supply at
 least one --output in room/ or harness/events.jsonl and omit program arguments
 and the -- separator.
@@ -416,6 +420,7 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     };
     let (mut config, mut host, mut mode, mut provider) = (None, None, None, None);
     let mut proof_room = None;
+    let mut timeout = None;
     let mut outputs = Vec::new();
     let mut options = options.iter();
     while let Some(flag) = options.next() {
@@ -440,6 +445,7 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
             "--host" => once(&mut host, value()?, flag)?,
             "--mode" => once(&mut mode, value()?, flag)?,
             "--provider" => once(&mut provider, value()?, flag)?,
+            "--timeout-seconds" => once(&mut timeout, value()?, flag)?,
             "--output" => outputs.push(value()?.as_str()),
             _ if !separator && !flag.starts_with("--") => {
                 return Err(format!("separate the command with --\n{EXEC_USAGE}"));
@@ -454,13 +460,15 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
         (None, false) => return Err(format!("separate the command with --\n{EXEC_USAGE}")),
         _ => {}
     }
-    let request = client::execution::exec_request_with_proof_room(
+    let timeout = timeout.map(job_deadline::parse_cli).transpose()?.flatten();
+    let request = client::execution::exec_request_with_options(
         id,
         mode.unwrap_or("standard"),
         provider,
         &outputs,
         argv,
         proof_room,
+        timeout,
     )?;
     client::execution::execute(config.map(Path::new), host, request)
 }
@@ -546,6 +554,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-proof-room"
                     | "__check-proof-runtime-extraction"
                     | "__check-proof-tool-text-results"
+                    | "__check-job-deadline"
             ) =>
         {
             return Ok(())
@@ -910,6 +919,8 @@ mod tests {
         assert!(run_args(&["__check-job-cancel", "extra"]).is_err());
         assert!(run_args(&["__check-job-lifecycle-recovery"]).is_ok());
         assert!(run_args(&["__check-job-lifecycle-recovery", "extra"]).is_err());
+        assert!(run_args(&["__check-job-deadline"]).is_ok());
+        assert!(run_args(&["__check-job-deadline", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
         assert!(run_args(&["__check-glm-broker"]).is_ok());
@@ -974,6 +985,51 @@ mod tests {
             let error = run_args(&args).unwrap_err();
             assert!(error.contains(message), "{args:?}: {error}");
         }
+    }
+
+    #[test]
+    fn exec_cli_rejects_invalid_missing_and_repeated_timeouts() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args)
+        };
+        for value in [
+            "0",
+            "-1",
+            "+1",
+            "1.5",
+            "1e3",
+            "None",
+            "18446744073709551616",
+        ] {
+            let error =
+                run_args(&["exec", id, "--timeout-seconds", value, "--", "/bin/true"]).unwrap_err();
+            assert!(
+                error.contains("must be a positive integer or none"),
+                "{error}"
+            );
+        }
+        let missing = run_args(&["exec", id, "--timeout-seconds", "--", "/bin/true"]).unwrap_err();
+        assert!(
+            missing.contains("--timeout-seconds needs a value"),
+            "{missing}"
+        );
+        let repeated = run_args(&[
+            "exec",
+            id,
+            "--timeout-seconds",
+            "none",
+            "--timeout-seconds",
+            "30",
+            "--",
+            "/bin/true",
+        ])
+        .unwrap_err();
+        assert!(
+            repeated.contains("repeated --timeout-seconds"),
+            "{repeated}"
+        );
     }
 
     #[test]

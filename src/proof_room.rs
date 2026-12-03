@@ -9,12 +9,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PROMPT_LIMIT: u64 = 128 * 1024;
-const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
-const QUALIFICATION_LIMIT: Duration = Duration::from_secs(5 * 60);
-const READY_LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(25);
 const MCP_TOOLS: [&str; 4] = [
     "mcp__proof_room__read",
@@ -385,10 +382,8 @@ impl Drop for ManagedChild {
 fn supervise(
     mut claude: ManagedChild,
     mut tools: ManagedChild,
-    limit: Duration,
     mut observe: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    let expires = Instant::now() + limit;
     let stopped = |error| format!("cannot observe proof-room child: {error}");
     loop {
         observe()?;
@@ -404,11 +399,7 @@ fn supervise(
                 Err(format!("proof-room Claude exited with {status}"))
             };
         }
-        let remaining = expires.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("proof-room timed out".into());
-        }
-        std::thread::sleep(remaining.min(POLL));
+        std::thread::sleep(POLL);
     }
 }
 
@@ -839,20 +830,11 @@ fn run_session(
     let command = claude_command(launcher, profile, workspace, &harness, prompt)?;
     let mut trace = Trace::open(harness.join("events.jsonl"), diagnostic)?;
     let claude = ManagedChild::spawn(command, "Claude launcher")?;
-    let startup_deadline = Instant::now() + READY_LIMIT;
-    let limit = if qualification.is_some() {
-        QUALIFICATION_LIMIT
-    } else {
-        RUN_LIMIT
-    };
     let mut trace_failed = false;
-    let outcome = supervise(claude, tools, limit, || {
+    let outcome = supervise(claude, tools, || {
         if let Err(error) = trace.observe(&harness) {
             trace_failed = true;
             return Err(error);
-        }
-        if trace.session.is_none() && Instant::now() >= startup_deadline {
-            return Err("Claude did not initialize the proof-room MCP tools in time".into());
         }
         if let Some(qualification) = &mut qualification {
             qualification.observe()?;
@@ -1203,7 +1185,7 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
     }
 
     #[test]
-    fn child_exit_and_timeout_stop_the_other_child() {
+    fn child_exit_and_observation_failure_stop_the_other_children() {
         let sleeper = || {
             let mut command = Command::new("/bin/sh");
             command
@@ -1222,7 +1204,6 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
         let error = supervise(
             claude,
             ManagedChild::spawn(tools, "test tool").unwrap(),
-            Duration::from_secs(3),
             || Ok(()),
         )
         .unwrap_err();
@@ -1234,8 +1215,8 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
 
         let (claude, mut claude_output) = sleeper();
         let (tools, mut tools_output) = sleeper();
-        let error = supervise(claude, tools, Duration::from_millis(100), || Ok(())).unwrap_err();
-        assert_eq!(error, "proof-room timed out");
+        let error = supervise(claude, tools, || Err("invalid trace".into())).unwrap_err();
+        assert_eq!(error, "invalid trace");
         assert_eq!(claude_output.read(&mut [0]).unwrap(), 0);
         assert_eq!(tools_output.read(&mut [0]).unwrap(), 0);
     }

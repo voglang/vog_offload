@@ -102,6 +102,13 @@ checks the profile against its permission limits before it starts the job.
 The receipt's `policy_sha256` identifies the accepted bytes. Retries use the
 saved profile even if a newer submitter has a different default.
 
+With voff 0.1.43 on the submitter and worker, `voff exec` runs until the
+job finishes or you cancel it. To set a deadline on any STANDARD or LLM
+job, pass `--timeout-seconds 7200` for two hours, for example. Omit the
+flag or pass `--timeout-seconds none` for unlimited runtime. The duration
+starts at launch and is bound to the job ID. On expiry the worker stops
+the managed process group and records `stop_reason: "timeout"`.
+
 The STANDARD default and the Claude LLM profile both use nono's
 `homebrew_macos` group. On Apple Silicon this gives jobs read access to
 the whole `/opt/homebrew` installation, including tools, libraries and
@@ -278,11 +285,17 @@ with the same job ID. The receipt identifies the accepted profile by
 ## Run an isolated Claude proof room
 
 Experiments that prohibit access to Claude's own project store can select
-`--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.42
+`--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.43
 or later and authorize the submitter for Claude. Stage the prompt as
 `prompt.txt`, proof sources under `room/`, and the pinned toolchain as
 `lean-runtime/` or `lean-runtime.tar.gz` at the snapshot root. The room
 is the working directory for model tools.
+
+Proof-room Bash calls also default to unlimited runtime. A tool call can
+request a positive `timeout_ms` for that command or use zero for unlimited.
+The qualification smoke requests five minutes by default. Pass
+`--timeout-seconds N` or `--timeout-seconds none` to the smoke script
+to choose a different duration or run it without a deadline.
 
 ```sh
 voff exec "$job" --host "$worker" --mode llm --provider claude \

@@ -1,11 +1,13 @@
+import argparse
+import hashlib
 import importlib.machinery
 import importlib.util
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -231,12 +233,50 @@ class ProofRoomVerification(unittest.TestCase):
                 self.assertEqual(denied.returncode, 0)
                 self.assertEqual(denied.stdout, (smoke.SHELL_OK + "\n").encode("ascii"))
 
+    def test_new_qualification_records_its_worker_deadline(self):
+        for options, expected in (({}, 300), ({"timeout_seconds": 900}, 900), ({"timeout_seconds": None}, None)):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                run_dir = Path(directory)
+                archive = run_dir / "archive.tar.gz"
+                archive.write_bytes(b"synthetic archive")
+                args = SimpleNamespace(host="fixture-worker", config=None, runtime_archive=archive,
+                                       lean_sha256=RUN["lean_sha256"], **options)
+                run = smoke.prepare(run_dir, args)
+                self.assertEqual(run["timeout_seconds"], expected)
+                self.assertEqual(smoke.load(run_dir, "run"), run)
+
+    def test_parses_deadline_using_the_worker_cli_range(self):
+        self.assertEqual(smoke.parse_timeout("000900"), 900)
+        self.assertEqual(smoke.parse_timeout("18446744073709551615"), 2**64 - 1)
+        self.assertIsNone(smoke.parse_timeout("none"))
+        for invalid in ("", "0", "-1", "+1", "1.0", "١", "18446744073709551616", "None"):
+            with self.subTest(invalid=invalid), self.assertRaises(argparse.ArgumentTypeError):
+                smoke.parse_timeout(invalid)
+        for mode in ("--resume", "--verify"):
+            result = subprocess.run(
+                [smoke.__file__, mode, "/unused", "--timeout-seconds", "none"], capture_output=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"uses the original worker, runtime and deadline", result.stderr)
+
     def test_resume_retries_the_same_dispatch_and_verifies_without_contact(self):
+        for options in ({}, {"timeout_seconds": 300}, {"timeout_seconds": 900}, {"timeout_seconds": None}):
+            with self.subTest(options=options):
+                self.check_resume(options)
+
+    def check_resume(self, options):
         with tempfile.TemporaryDirectory() as directory:
             run_dir = Path(directory)
             operations = []
             dispatch_arguments = []
             digest = None
+            run = dict(RUN, **options)
+            dispatch = dict(DISPATCHED)
+            timeout = run.get("timeout_seconds")
+            if options:
+                dispatch["submitter_deadline"] = True
+                if timeout is not None:
+                    dispatch["timeout_seconds"] = timeout
 
             def simulated_voff(_directory, run, operation, *arguments, **_options):
                 nonlocal digest
@@ -248,9 +288,9 @@ class ProofRoomVerification(unittest.TestCase):
                     dispatch_arguments.append(arguments)
                     if len(dispatch_arguments) == 1:
                         raise smoke.Failure("synthetic lost dispatch reply")
-                    return DISPATCHED
+                    return dispatch
                 if operation == "status":
-                    return dict(DISPATCHED, state="completed", exit_code=0, signal=None, invocations=1)
+                    return dict(dispatch, state="completed", exit_code=0, signal=None, invocations=1)
                 if operation == "collect":
                     destination = run_dir / "collected"
                     data = {smoke.REPORT: json.dumps(REPORT).encode(), smoke.TRACE: jsonl(trace()),
@@ -266,22 +306,67 @@ class ProofRoomVerification(unittest.TestCase):
                     return dict(IDENTITY, destination=str(destination), files=entries, manifest_sha256=digest)
                 if operation == "clean":
                     self.assertEqual(arguments, (JOB, "--digest", digest))
-                    return dict(DISPATCHED, state="cleaned", output_manifest_sha256=digest)
+                    return dict(dispatch, state="cleaned", output_manifest_sha256=digest)
                 self.fail(f"unexpected worker call {operation}")
 
             with patch.object(smoke, "voff", simulated_voff):
                 with self.assertRaisesRegex(smoke.Failure, "lost dispatch"):
-                    smoke.drive(run_dir, RUN, offline=False)
+                    smoke.drive(run_dir, run, offline=False)
                 self.assertEqual(operations, ["stage", "exec"])
-                verified = smoke.drive(run_dir, RUN, offline=False)
+                verified = smoke.drive(run_dir, run, offline=False)
                 self.assertEqual(operations, ["stage", "exec", "exec", "status", "collect", "clean"])
                 self.assertEqual(dispatch_arguments[0], dispatch_arguments[1])
                 self.assertIn("--proof-room-qualification", dispatch_arguments[1])
+                if not options:
+                    self.assertNotIn("--timeout-seconds", dispatch_arguments[1])
+                else:
+                    index = dispatch_arguments[1].index("--timeout-seconds")
+                    self.assertEqual(dispatch_arguments[1][index + 1], "none" if timeout is None else str(timeout))
+                    self.assertEqual(verified["timeout_seconds"], timeout)
             with patch.object(smoke, "voff", side_effect=AssertionError("offline verification used network")):
-                self.assertEqual(smoke.drive(run_dir, RUN, offline=True), verified)
+                self.assertEqual(smoke.drive(run_dir, run, offline=True), verified)
+                if options:
+                    for name in ("exec", "terminal", "clean"):
+                        receipt = smoke.load(run_dir, name)
+                        for changes in ({"timeout_seconds": None}, {"timeout_seconds": 299},
+                                        {"timeout_seconds": 300.0}, {"submitter_deadline": False}):
+                            smoke.save_json(run_dir / f"{name}.json", dict(receipt, **changes))
+                            with self.assertRaisesRegex(smoke.Failure, "deadline differs"):
+                                smoke.drive(run_dir, run, offline=True)
+                        smoke.save_json(run_dir / f"{name}.json", receipt)
                 (run_dir / "collected" / smoke.PROOF).write_bytes(b"changed")
                 with self.assertRaises(smoke.Failure):
-                    smoke.drive(run_dir, RUN, offline=True)
+                    smoke.drive(run_dir, run, offline=True)
+
+    def test_custom_timeout_bounds_terminal_polling_with_slack(self):
+        run = dict(RUN, timeout_seconds=75)
+        running = dict(DISPATCHED, submitter_deadline=True, timeout_seconds=75)
+        terminal = dict(running, state="completed")
+        anchor = smoke.base_receipt(STAGED, run)
+        with patch.object(smoke, "voff", side_effect=[running, terminal]) as voff, \
+             patch.object(smoke.time, "monotonic", side_effect=[100, 100, 101, 220]), \
+             patch.object(smoke.time, "sleep") as sleep:
+            self.assertEqual(smoke.wait_for_terminal(Path("/unused"), run, anchor, running["policy_sha256"]),
+                             terminal)
+            self.assertEqual([call.kwargs["timeout"] for call in voff.call_args_list], [45, 15])
+            sleep.assert_called_once_with(2)
+        with patch.object(smoke.time, "monotonic", side_effect=[100, 235]), \
+             patch.object(smoke, "voff", side_effect=AssertionError("polled past the deadline")):
+            with self.assertRaisesRegex(smoke.Failure, "before the wait deadline"):
+                smoke.wait_for_terminal(Path("/unused"), run, anchor, running["policy_sha256"])
+
+    def test_unlimited_timeout_preserves_per_command_poll_timeout(self):
+        run = dict(RUN, timeout_seconds=None)
+        running = dict(DISPATCHED, submitter_deadline=True)
+        terminal = dict(running, state="completed")
+        anchor = smoke.base_receipt(STAGED, run)
+        with patch.object(smoke, "voff", side_effect=[running, terminal]) as voff, \
+             patch.object(smoke.time, "monotonic", side_effect=AssertionError("armed an overall deadline")), \
+             patch.object(smoke.time, "sleep") as sleep:
+            self.assertEqual(smoke.wait_for_terminal(Path("/unused"), run, anchor, running["policy_sha256"]),
+                             terminal)
+            self.assertEqual([call.kwargs["timeout"] for call in voff.call_args_list], [45, 45])
+            sleep.assert_called_once_with(2)
 
     def test_terminal_failure_saves_status_before_bounded_logs_and_retains_both(self):
         with tempfile.TemporaryDirectory() as directory:

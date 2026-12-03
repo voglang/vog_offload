@@ -3,11 +3,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 const DIRECTORY: &str = "lean-runtime";
 const ARCHIVE: &str = "lean-runtime.tar.gz";
-const EXTRACTION_LIMIT: Duration = Duration::from_secs(180);
 const PROFILE: &str = include_str!("proof_runtime_profile.json");
 const UNPACK: &str = include_str!("proof_runtime_unpack.pl");
 
@@ -120,28 +118,14 @@ pub(crate) fn prepare(workspace: &Path, harness: &Path, nono: &Path) -> Result<P
         .map_err(|error| format!("cannot start isolated proof-room runtime setup: {error}"))?;
 
     // Keep the extraction in the worker job's process group. The parser
-    // opens no subprocesses. The worker stops the group on cancellation.
-    let deadline = Instant::now() + EXTRACTION_LIMIT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(status)) => {
-                return Err(format!("proof-room runtime extraction failed ({status})"));
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            result => {
-                let _ = child.kill();
-                // The worker will reap or stop the remaining group after
-                // this supervisor exits, including an unresponsive child.
-                let _ = child.try_wait();
-                return Err(match result {
-                    Err(error) => format!("cannot observe proof-room runtime extraction: {error}"),
-                    _ => "proof-room runtime extraction exceeded 180 seconds".into(),
-                });
-            }
-        }
+    // opens no subprocesses. The worker owns cancellation and deadlines.
+    let status = child.wait().map_err(|error| {
+        let _ = child.kill();
+        let _ = child.try_wait();
+        format!("cannot observe proof-room runtime extraction: {error}")
+    })?;
+    if !status.success() {
+        return Err(format!("proof-room runtime extraction failed ({status})"));
     }
     check_runtime(&runtime)?;
     Ok(runtime)

@@ -308,6 +308,8 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             "outputs",
             "profile",
             crate::proof_room_dispatch::FIELD,
+            crate::proof_room_dispatch::DEADLINE_CONTRACT,
+            crate::job_deadline::FIELD,
         ],
         "read-output" => &["id", "path", "offset", "limit"],
         "clean-snapshot" => &["id", "manifest_sha256"],
@@ -326,6 +328,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
     }
     if op == "exec-snapshot" {
         crate::proof_room_dispatch::ProofRoom::parse(request)?;
+        crate::job_deadline::parse(request)?;
     }
     Ok(op)
 }
@@ -919,6 +922,9 @@ mod tests {
         );
         qualification_report["proof_room"] = json!(true);
         assert!(request_fields(&qualification_report).is_err());
+        request["submitter_deadline"] = json!(true);
+        request["timeout_seconds"] = json!(30);
+        assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
         for (field, invalid_value) in [
             ("proof_room", json!(false)),
             ("proof_room", json!(null)),
@@ -928,6 +934,8 @@ mod tests {
             ("mode", json!("standard")),
             ("outputs", json!([])),
             ("outputs", json!(["harness/private"])),
+            ("submitter_deadline", json!(false)),
+            ("submitter_deadline", json!("true")),
         ] {
             let mut invalid = request.clone();
             invalid[field] = invalid_value;
@@ -935,6 +943,32 @@ mod tests {
         }
         request.as_object_mut().unwrap().remove("proof_room");
         assert!(request_fields(&request).is_err());
+    }
+
+    #[test]
+    fn relay_forwards_only_positive_integer_job_timeouts() {
+        let mut request = json!({"v":1,"op":"exec-snapshot"});
+        assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
+        request["timeout_seconds"] = json!(u64::MAX);
+        assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
+        for invalid in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(true),
+        ] {
+            request["timeout_seconds"] = invalid;
+            assert!(request_fields(&request)
+                .unwrap_err()
+                .contains("timeout_seconds"));
+        }
+        request["op"] = json!("status");
+        request["timeout_seconds"] = json!(30);
+        assert!(request_fields(&request)
+            .unwrap_err()
+            .contains("unexpected field"));
     }
 
     #[test]

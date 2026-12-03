@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 
 pub(crate) const FIELD: &str = "proof_room";
+pub(crate) const DEADLINE_CONTRACT: &str = "submitter_deadline";
 pub(crate) const PROGRAM: &str = "__proof-room";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +19,13 @@ impl ProofRoom {
     }
 
     pub(crate) fn selection(dispatch: &Value) -> Result<Option<Self>, String> {
+        if let Some(value) = dispatch.get(DEADLINE_CONTRACT) {
+            if value != true || dispatch.get(FIELD).is_none() {
+                return Err(format!(
+                    "{DEADLINE_CONTRACT} must be true on a proof-room execution"
+                ));
+            }
+        }
         let selection = match dispatch.get(FIELD) {
             None => return Ok(None),
             Some(Value::Bool(true)) => Self::Run,
@@ -58,4 +66,13 @@ impl ProofRoom {
         }
         Ok(Some(selection))
     }
+}
+
+pub(crate) fn same_deadline_contract(receipt: &Value, request: &Value) -> bool {
+    receipt.get(DEADLINE_CONTRACT) == request.get(DEADLINE_CONTRACT)
+        // A new submitter may retry a proof room admitted before the contract existed.
+        || (receipt.get(DEADLINE_CONTRACT).is_none()
+            && request.get(DEADLINE_CONTRACT) == Some(&Value::Bool(true))
+            && receipt.get(FIELD).is_some()
+            && receipt.get(crate::job_deadline::FIELD).is_none())
 }

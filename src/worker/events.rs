@@ -1,7 +1,9 @@
 use super::{
-    collected, controlled_file, display, err, field, hex, millis, private_dir, publish_json,
-    read_receipt, read_stored_receipt, reconcile, snapshot, write_receipt, Config, Registry,
+    cancel, collected, controlled_file, display, err, field, hex, millis, private_dir,
+    publish_json, read_receipt, read_stored_receipt, reconcile, snapshot, write_receipt, Config,
+    Registry,
 };
+use crate::job_deadline;
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde::{Deserialize, Serialize};
@@ -204,6 +206,8 @@ impl Stream {
             started_ms: state.cancellation_start(receipt),
             exit_code: outcome(receipt, "exit_code"),
             signal: outcome(receipt, "signal"),
+            timeout_seconds: receipt[job_deadline::FIELD].as_u64(),
+            stop_reason: cancel::StopReason::read(receipt),
             uncertainty_reason: Uncertainty::read(receipt),
             collected: collected(receipt),
         });
@@ -272,6 +276,10 @@ struct Event {
     exit_code: Option<i32>,
     signal: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_reason: Option<cancel::StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     uncertainty_reason: Option<Uncertainty>,
     collected: bool,
 }
@@ -281,6 +289,8 @@ impl Event {
         State::read(receipt).is_ok_and(|state| self.state == state)
             && self.collected == collected(receipt)
             && self.started_ms == self.state.cancellation_start(receipt)
+            && self.timeout_seconds == receipt[job_deadline::FIELD].as_u64()
+            && self.stop_reason == cancel::StopReason::read(receipt)
             && (self.state == State::Uncertain
                 || (self.exit_code == outcome(receipt, "exit_code")
                     && self.signal == outcome(receipt, "signal")))
@@ -306,6 +316,12 @@ impl Event {
         });
         if let Some(started_ms) = self.started_ms {
             view["started_ms"] = json!(started_ms);
+        }
+        if let Some(timeout_seconds) = self.timeout_seconds {
+            view[job_deadline::FIELD] = json!(timeout_seconds);
+        }
+        if let Some(stop_reason) = self.stop_reason {
+            view[cancel::STOP_REASON] = json!(stop_reason);
         }
         if self.state == State::Uncertain {
             self.uncertainty_reason

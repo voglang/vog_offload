@@ -1,7 +1,8 @@
 use super::{
-    controlled_file, display, err, field, hex, lease_is_live, logs, millis, private_dir,
+    cancel, controlled_file, display, err, field, hex, lease_is_live, logs, millis, private_dir,
     read_receipt, Config,
 };
+use crate::job_deadline;
 use crate::uncertainty::Reason as Uncertainty;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -132,6 +133,8 @@ struct Job {
     reason: String,
     state: &'static str,
     activity: Activity,
+    timeout_seconds: Option<u64>,
+    stop_reason: Option<cancel::StopReason>,
     uncertainty_reason: Option<Uncertainty>,
     control_kib: Result<u64, String>,
     workspace_kib: Result<Option<u64>, String>,
@@ -211,6 +214,8 @@ fn read_job(
         reason,
         state,
         activity,
+        timeout_seconds: receipt[job_deadline::FIELD].as_u64(),
+        stop_reason: cancel::StopReason::read(&receipt),
         uncertainty_reason: Uncertainty::read(&receipt),
         control_kib: allocated_kib(&config.control(id)),
         workspace_kib,
@@ -327,6 +332,15 @@ pub(super) fn report(config: &Config, install: Option<&Path>) -> String {
                 writeln!(output, "    Requested by {requested_by:?}").unwrap();
             }
             writeln!(output, "    Reason {:?}", job.reason).unwrap();
+            match (job.timeout_seconds, job.stop_reason) {
+                (Some(seconds), Some(cancel::StopReason::Timeout)) => {
+                    writeln!(output, "    Execution time limit reached ({seconds}s)").unwrap();
+                }
+                (Some(seconds), None) => {
+                    writeln!(output, "    Execution time limit ({seconds}s)").unwrap();
+                }
+                (None, _) => {}
+            }
             if let Some(reason) = job.uncertainty_reason {
                 writeln!(output, "    {}", reason.description()).unwrap();
             }

@@ -208,6 +208,23 @@ printf 'verified stderr\n' >&2
         endpoint(&config, &invalid_paths, false).unwrap()["ok"],
         false
     );
+    for timeout in [
+        Value::Null,
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("600"),
+        json!(true),
+    ] {
+        let mut invalid = execute.clone();
+        invalid["timeout_seconds"] = timeout;
+        let reply = endpoint(&config, &invalid, false).unwrap();
+        assert_eq!(reply["ok"], false, "{invalid}: {reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("timeout_seconds"),
+            "{reply}"
+        );
+    }
     fs::set_permissions(&standard_launcher, Permissions::from_mode(0o722)).unwrap();
     assert_eq!(endpoint(&config, &execute, false).unwrap()["ok"], false);
     fs::set_permissions(&standard_launcher, Permissions::from_mode(0o700)).unwrap();
@@ -216,10 +233,14 @@ printf 'verified stderr\n' >&2
         "staged"
     );
 
+    let unlimited = execute.clone();
+    let mut execute = execute;
+    execute["timeout_seconds"] = json!(600);
     endpoint(&config, &execute, true);
     let replay = rpc(&config, execute.clone());
     assert_eq!(replay["argv"], argv);
     assert_eq!(replay["outputs"], outputs);
+    assert_eq!(replay["timeout_seconds"], 600);
     let mut complete = wait_exit(&config, FIRST);
     let activity = complete
         .as_object_mut()
@@ -232,12 +253,23 @@ printf 'verified stderr\n' >&2
         complete["finished_ms"].as_u64().unwrap() - complete["started_ms"].as_u64().unwrap()
     );
     assert_eq!(complete["mode"], "standard");
+    assert_eq!(complete["timeout_seconds"], 600);
     assert!(complete.get("provider").is_none());
     assert_eq!(
         complete["policy_sha256"],
         format!("{:x}", Sha256::digest(profile.as_bytes()))
     );
     assert_eq!(rpc(&config, execute.clone()), complete);
+    let mut changed_timeout = execute.clone();
+    changed_timeout["timeout_seconds"] = json!(601);
+    for changed in [unlimited, changed_timeout] {
+        let reply = endpoint(&config, &changed, false).unwrap();
+        assert_eq!(reply["code"], "conflict", "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains("timeout changed"),
+            "{reply}"
+        );
+    }
     assert_eq!(endpoint(&config, &llm, false).unwrap()["code"], "conflict");
     assert_eq!(
         fs::read(

@@ -3,6 +3,7 @@ use super::{
     isolation, owned_receipt, pinned_profile::PinnedProfile, registry, result, snapshot,
     stage_lock, standard_profile, sync_dir, Config,
 };
+use crate::job_deadline;
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::uncertainty::Reason as Uncertainty;
 use crate::{access::Submitter, snapshot::validate_paths};
@@ -479,6 +480,8 @@ pub(super) fn launch(
         "profile",
         isolation::SIBLING,
         proof_room_dispatch::FIELD,
+        proof_room_dispatch::DEADLINE_CONTRACT,
+        job_deadline::FIELD,
     ];
     if request
         .as_object()
@@ -494,6 +497,7 @@ pub(super) fn launch(
         ));
     }
     let proof_room = ProofRoom::parse(request)?;
+    let timeout = job_deadline::parse(request)?;
     if proof_room.is_some() && request.get(isolation::SIBLING).is_some() {
         return Err("proof-room execution cannot use isolation-smoke fixtures".into());
     }
@@ -519,6 +523,12 @@ pub(super) fn launch(
         }
         if receipt.get(proof_room_dispatch::FIELD) != request.get(proof_room_dispatch::FIELD) {
             return Err("conflict: snapshot proof-room option changed".into());
+        }
+        if job_deadline::parse(&receipt)? != timeout {
+            return Err("conflict: snapshot execution timeout changed".into());
+        }
+        if !proof_room_dispatch::same_deadline_contract(&receipt, request) {
+            return Err("conflict: snapshot proof-room deadline contract changed".into());
         }
         let pinned = Route::parse(&receipt)?.pinned();
         match (receipt.get(pinned.receipt_field), request.get("profile")) {
@@ -578,6 +588,12 @@ pub(super) fn launch(
     }
     if let Some(selection) = proof_room {
         receipt[proof_room_dispatch::FIELD] = selection.wire_value();
+    }
+    if let Some(contract) = request.get(proof_room_dispatch::DEADLINE_CONTRACT) {
+        receipt[proof_room_dispatch::DEADLINE_CONTRACT] = contract.clone();
+    }
+    if let Some(timeout) = timeout {
+        receipt[job_deadline::FIELD] = json!(timeout);
     }
     receipt["mode"] = json!(mode);
     receipt["argv"] = json!(spec.argv);
