@@ -483,6 +483,7 @@ pub(super) fn launch(
         proof_room_dispatch::DEADLINE_CONTRACT,
         proof_room_dispatch::PROVER_TIMEOUT,
         job_deadline::FIELD,
+        crate::job_timing::FIELD,
     ];
     if request
         .as_object()
@@ -499,6 +500,7 @@ pub(super) fn launch(
     }
     let proof_room = ProofRoom::parse(request)?;
     let timeout = job_deadline::parse(request)?;
+    let timing_sensitive = crate::job_timing::requested(request)?;
     let prover_timeout = proof_room_dispatch::prover_timeout(request)?;
     if proof_room.is_some() && request.get(isolation::SIBLING).is_some() {
         return Err("proof-room execution cannot use isolation-smoke fixtures".into());
@@ -528,6 +530,9 @@ pub(super) fn launch(
         }
         if job_deadline::parse(&receipt)? != timeout {
             return Err("conflict: snapshot execution timeout changed".into());
+        }
+        if crate::job_timing::requested(&receipt)? != timing_sensitive {
+            return Err("conflict: snapshot timing-sensitive setting changed".into());
         }
         if proof_room_dispatch::prover_timeout(&receipt)? != prover_timeout {
             return Err("conflict: snapshot prover timeout changed".into());
@@ -599,6 +604,9 @@ pub(super) fn launch(
     }
     if let Some(timeout) = timeout {
         receipt[job_deadline::FIELD] = json!(timeout);
+    }
+    if timing_sensitive {
+        receipt[crate::job_timing::FIELD] = json!(true);
     }
     if let Some(timeout) = prover_timeout {
         receipt[proof_room_dispatch::PROVER_TIMEOUT] = json!(timeout);

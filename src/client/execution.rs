@@ -5,6 +5,7 @@ use super::{
     ssh_command, storage_root, Configured, Route,
 };
 use crate::job_deadline;
+use crate::job_timing;
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
     open_optional_regular, open_root, prepare, validate_manifest, validate_paths, Entry, Manifest,
@@ -109,6 +110,7 @@ pub(crate) struct ExecOptions {
     pub(crate) proof_room: Option<ProofRoom>,
     pub(crate) timeout: Option<NonZeroU64>,
     pub(crate) prover_timeout: Option<NonZeroU64>,
+    pub(crate) timing_sensitive: bool,
 }
 
 pub(crate) fn exec_request_with_options(
@@ -128,6 +130,9 @@ pub(crate) fn exec_request_with_options(
         _ => return Err("--mode must be standard or llm".into()),
     }
     let mut request = json!({"v":1,"op":"exec-snapshot","id":id,"mode":mode,"outputs":outputs});
+    if options.timing_sensitive {
+        request[job_timing::FIELD] = json!(true);
+    }
     if let Some(timeout) = options.timeout {
         request[job_deadline::FIELD] = json!(timeout);
     }
@@ -332,6 +337,7 @@ fn execution_view(
     if view["kind"] != "snapshot"
         || view["mode"] != request["mode"]
         || view["provider"] != request["provider"]
+        || job_timing::requested(&view)? != job_timing::requested(request)?
         || value["argv"] != request["argv"]
         || view.get(proof_room_dispatch::FIELD) != request.get(proof_room_dispatch::FIELD)
         || view.get(job_deadline::FIELD) != request.get(job_deadline::FIELD)
@@ -960,7 +966,7 @@ fn retrieved_chunk(
     decode_output_chunk(value, length)
 }
 
-fn retrieve_on(
+pub(super) fn retrieve_on(
     route: &Route,
     submitter: &str,
     id: &str,
@@ -1616,6 +1622,54 @@ mod tests {
             }
             reply["timeout_seconds"] = json!(u64::MAX);
             assert_eq!(view(&reply).unwrap()["timeout_seconds"], u64::MAX);
+        }
+    }
+
+    #[test]
+    fn timing_flag_requires_matching_worker_acknowledgment_for_each_route() {
+        let route = fixture_route();
+        for (mode, provider, proof_room) in [
+            ("standard", None, None),
+            ("llm", Some("claude"), None),
+            ("llm", Some("glm"), None),
+            ("llm", Some("codex"), None),
+            ("llm", Some("claude"), Some(ProofRoom::Run)),
+            ("llm", Some("claude"), Some(ProofRoom::Qualification)),
+        ] {
+            let argv = ["/bin/true".into()];
+            let mut request = exec_request_with_options(
+                ID,
+                mode,
+                provider,
+                &["room/result.json"],
+                if proof_room.is_some() { &[] } else { &argv },
+                ExecOptions {
+                    proof_room,
+                    timing_sensitive: true,
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap();
+            let profile = dispatch_profile(&request).unwrap();
+            request["profile"] = json!(profile.contents);
+            let mut reply = request.clone();
+            let fields = reply.as_object_mut().unwrap();
+            fields.remove("profile");
+            fields.remove(job_timing::FIELD);
+            reply["worker"] = json!("worker");
+            reply["account"] = json!("account");
+            reply["submitter"] = json!("submitter");
+            reply["kind"] = json!("snapshot");
+            reply["state"] = json!("running");
+            reply["accepted_ms"] = json!(0);
+            reply["policy_sha256"] = json!(crate::digest(profile.contents.as_bytes()).unwrap());
+            let view =
+                |reply: &Value| execution_view(reply, &route, "submitter", &request, profile.name);
+            assert!(view(&reply).is_err());
+            reply[job_timing::FIELD] = json!(true);
+            assert_eq!(view(&reply).unwrap()[job_timing::FIELD], true);
+            reply[job_timing::EVIDENCE] = json!({"later_overlap":"false"});
+            assert!(view(&reply).is_err());
         }
     }
 

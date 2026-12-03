@@ -15,6 +15,9 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod macos_session;
+
 // Only a controller from an accepting binary that understands cancelling
 // may be asked to stop. A previous controller can still be running after
 // the worker entry point has been upgraded.
@@ -76,7 +79,7 @@ pub(super) fn publish_cancelled(
 
 pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {
     // An independent session permits only the launcher's descendants to
-    // join the job group. The controller remains outside it.
+    // join the job's groups. The controller remains outside it.
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() < 0 {
@@ -92,6 +95,7 @@ pub(super) struct ObservedExit<'a> {
     pub(super) registry: Registry<'a>,
     pub(super) receipt: Value,
     pub(super) finished: u64,
+    pub(super) finished_ns: Option<u64>,
     pub(super) native: ExitStatus,
 }
 
@@ -272,7 +276,7 @@ pub(super) fn monitor<'a>(
                 timer.stop();
             } else if !cancelling {
                 if let Err(error) = timer.arm() {
-                    let _ = request_stop(group, libc::SIGKILL);
+                    let _ = stop_job_processes(group, libc::SIGKILL);
                     return record_uncertain(
                         Uncertainty::ExecutionPreparationFailed,
                         Some(&format!("proof-room timing handshake failed: {error}")),
@@ -300,7 +304,8 @@ pub(super) fn monitor<'a>(
                 // the registry lock so other job operations cannot delay it.
                 timer.expired_ms = Some(millis());
                 timer.stop();
-                if let Err(error) = request_stop(group, libc::SIGKILL) {
+                stopped = false;
+                if let Err(error) = stop_job_processes(group, libc::SIGKILL) {
                     return record_uncertain(
                         Uncertainty::ProcessGroupStopFailed,
                         Some(&format!(
@@ -333,7 +338,8 @@ pub(super) fn monitor<'a>(
             let started = match cancelling_since {
                 Some(started) => started,
                 None => {
-                    if let Err(error) = request_stop(group, libc::SIGTERM) {
+                    stopped = false;
+                    if let Err(error) = stop_job_processes(group, libc::SIGTERM) {
                         return record_uncertain(
                             Uncertainty::ProcessGroupStopFailed,
                             Some(&format!("could not stop job process group: {error}")),
@@ -344,7 +350,7 @@ pub(super) fn monitor<'a>(
                 }
             };
             if !forced && started.elapsed() >= TERM_GRACE {
-                if let Err(error) = request_stop(group, libc::SIGKILL) {
+                if let Err(error) = stop_job_processes(group, libc::SIGKILL) {
                     return record_uncertain(
                         Uncertainty::ProcessGroupStopFailed,
                         Some(&format!(
@@ -359,7 +365,8 @@ pub(super) fn monitor<'a>(
         if proof_room && launcher_exited && !cancelling && proof_cleanup_since.is_none() {
             // The managed proof supervisor's exit completes the workload.
             // Its tool descendants must stop before we publish or collect.
-            if let Err(error) = request_stop(group, libc::SIGKILL) {
+            stopped = false;
+            if let Err(error) = stop_job_processes(group, libc::SIGKILL) {
                 return record_uncertain(
                     Uncertainty::ProcessGroupStopFailed,
                     Some(&format!("could not stop proof-room descendants: {error}")),
@@ -377,7 +384,12 @@ pub(super) fn monitor<'a>(
             drained || proof_cleanup_since.is_some()
         };
         if launcher_exited && !stopped && ready_to_check_group {
-            match group_stopped(group) {
+            let result = if cancelling || proof_cleanup_since.is_some() {
+                job_processes_stopped(group)
+            } else {
+                group_stopped(group)
+            };
+            match result {
                 Ok(confirmed) => stopped = confirmed,
                 Err(error) => {
                     return record_uncertain(
@@ -463,8 +475,14 @@ pub(super) fn monitor<'a>(
 
         if stopped && drained {
             let finished = millis();
+            let finished_ns = super::timing::monotonic_ns();
             let registry = registry(config)?;
             let mut receipt = owned_receipt(config, submitter, id)?;
+            if receipt["state"] == "cancelling" && !cancelling {
+                // Cancellation was accepted after the last observation.
+                // Finish stopping its session before reaping the launcher.
+                continue;
+            }
             if let Some(timer) = &prover {
                 timer.record(&mut receipt);
             }
@@ -488,6 +506,7 @@ pub(super) fn monitor<'a>(
                 registry,
                 receipt,
                 finished,
+                finished_ns,
                 native,
             }));
         }
@@ -541,6 +560,24 @@ pub(super) fn request_stop(group: libc::pid_t, code: libc::c_int) -> io::Result<
         Ok(_) => Ok(()),
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+fn stop_job_processes(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    request_stop(group, signal)?;
+    #[cfg(target_os = "macos")]
+    macos_session::signal_other_groups(group, signal)?;
+    Ok(())
+}
+
+fn job_processes_stopped(group: libc::pid_t) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_session::force_until_stopped(group)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        group_stopped(group)
     }
 }
 

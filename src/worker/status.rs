@@ -1,8 +1,9 @@
 use super::{
     cancel, controlled_file, display, err, field, hex, lease_is_live, logs, millis, private_dir,
-    read_receipt, Config,
+    read_receipt, timing, Config,
 };
 use crate::job_deadline;
+use crate::job_timing::Evidence;
 use crate::proof_room_dispatch;
 use crate::uncertainty::Reason as Uncertainty;
 use serde_json::{json, Value};
@@ -135,6 +136,7 @@ struct Job {
     state: &'static str,
     activity: Activity,
     timeout_seconds: Option<u64>,
+    timing: Option<Evidence>,
     prover_timeout_seconds: Option<u64>,
     stop_reason: Option<cancel::StopReason>,
     uncertainty_reason: Option<Uncertainty>,
@@ -217,6 +219,7 @@ fn read_job(
         state,
         activity,
         timeout_seconds: receipt[job_deadline::FIELD].as_u64(),
+        timing: timing::evidence(&receipt),
         prover_timeout_seconds: receipt[proof_room_dispatch::PROVER_TIMEOUT].as_u64(),
         stop_reason: cancel::StopReason::read(&receipt),
         uncertainty_reason: Uncertainty::read(&receipt),
@@ -335,6 +338,29 @@ pub(super) fn report(config: &Config, install: Option<&Path>) -> String {
                 writeln!(output, "    Requested by {requested_by:?}").unwrap();
             }
             writeln!(output, "    Reason {:?}", job.reason).unwrap();
+            if let Some(timing) = job.timing {
+                let number = |value: Option<u64>| {
+                    value.map_or_else(|| "unknown".into(), |value| value.to_string())
+                };
+                let overlap =
+                    timing.later_overlap.map_or(
+                        "unknown",
+                        |overlap| {
+                            if overlap {
+                                "yes"
+                            } else {
+                                "no"
+                            }
+                        },
+                    );
+                writeln!(
+                    output,
+                    "    Timing-sensitive (admission wait ms {}, execution ms {}, other executions at start {}, later overlap {overlap})",
+                    number(timing.admission_wait_ms),
+                    number(timing.execution_ms),
+                    number(timing.other_executions_at_start),
+                ).unwrap();
+            }
             if let Some(seconds) = job.timeout_seconds {
                 if job.stop_reason == Some(cancel::StopReason::Timeout) {
                     writeln!(output, "    Execution time limit reached ({seconds}s)").unwrap();

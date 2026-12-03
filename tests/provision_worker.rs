@@ -2704,6 +2704,11 @@ fn worker_upgrades_a_0_1_45_controller_without_individual_output_retrieval() {
     assert_controller_upgrade("__check-retrieve-output", "individual output retrieval");
 }
 
+#[test]
+fn worker_upgrades_a_0_1_46_controller_without_contention_measurements() {
+    assert_controller_upgrade("__check-timing-sensitive", "timing-sensitive job receipts");
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

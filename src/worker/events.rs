@@ -1,9 +1,10 @@
 use super::{
     cancel, collected, controlled_file, display, err, field, hex, millis, private_dir,
-    publish_json, read_receipt, read_stored_receipt, reconcile, snapshot, write_receipt, Config,
-    Registry,
+    publish_json, read_receipt, read_stored_receipt, reconcile, snapshot, timing, write_receipt,
+    Config, Registry,
 };
 use crate::job_deadline;
+use crate::job_timing;
 use crate::prover_status::ProverStatus;
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
@@ -209,6 +210,7 @@ impl Stream {
             signal: outcome(receipt, "signal"),
             timeout_seconds: receipt[job_deadline::FIELD].as_u64(),
             prover: ProverStatus::read(receipt)?,
+            timing: timing::evidence(receipt),
             stop_reason: cancel::StopReason::read(receipt),
             uncertainty_reason: Uncertainty::read(receipt),
             collected: collected(receipt),
@@ -282,6 +284,8 @@ struct Event {
     #[serde(flatten)]
     prover: ProverStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    timing: Option<job_timing::Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_reason: Option<cancel::StopReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uncertainty_reason: Option<Uncertainty>,
@@ -295,6 +299,7 @@ impl Event {
             && self.started_ms == self.state.cancellation_start(receipt)
             && self.timeout_seconds == receipt[job_deadline::FIELD].as_u64()
             && ProverStatus::read(receipt).is_ok_and(|prover| self.prover == prover)
+            && self.timing == timing::evidence(receipt)
             && self.stop_reason == cancel::StopReason::read(receipt)
             && (self.state == State::Uncertain
                 || (self.exit_code == outcome(receipt, "exit_code")
@@ -326,6 +331,7 @@ impl Event {
             view[job_deadline::FIELD] = json!(timeout_seconds);
         }
         self.prover.expose(&mut view);
+        job_timing::expose(self.timing, &mut view);
         if let Some(stop_reason) = self.stop_reason {
             view[cancel::STOP_REASON] = json!(stop_reason);
         }

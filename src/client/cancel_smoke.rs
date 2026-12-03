@@ -1,7 +1,9 @@
 use super::{
     atomic_write, create_run,
-    execution::{self, Destination, VIEW_LIMIT},
-    io_error, job_command, logs, prepare_artifacts, public_job, random_id, read_record, save,
+    execution::{self, Destination, ExecOptions, VIEW_LIMIT},
+    io_error, job_command, logs, prepare_artifacts,
+    provider_smoke::{self, Provider},
+    public_job, random_id, read_record, save,
     snapshot::{self, StageRequest},
     ssh_command, storage_root, watch, Configured, Route, DEADLINE,
 };
@@ -10,6 +12,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Write},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -19,6 +22,7 @@ use std::{
 const TOPIC: &str = "cancel-smoke";
 const REQUESTED_BY: &str = "cancel smoke";
 const OUTPUT: &str = "result.txt";
+const PROGRESS: &str = "progress.txt";
 const READY: &str = "voff cancellation child ready\n";
 const DIAGNOSTIC: &str = "voff cancellation child diagnostic\n";
 const LATE: &str = "voff cancellation child reached its deadline\n";
@@ -93,20 +97,37 @@ impl Job {
     }
 
     fn verify_binding(&self, value: &Value) -> Result<(), String> {
-        let staged = self.staged.as_ref().expect("staged cancellation fixture");
         let dispatch = self
             .dispatch
             .as_ref()
             .expect("dispatched cancellation fixture");
-        if ["kind", "mode", "policy_sha256", "outputs"]
-            .iter()
-            .any(|field| value[*field] != dispatch[*field])
-            || ["manifest_sha256", "topic", "reason", "requested_by"]
-                .iter()
-                .any(|field| value[*field] != staged[*field])
+        if [
+            "kind",
+            "mode",
+            "provider",
+            "policy_sha256",
+            "outputs",
+            crate::job_deadline::FIELD,
+        ]
+        .iter()
+        .any(|field| value[*field] != dispatch[*field])
         {
             return Err(format!(
                 "Cancellation job {} changed its dispatch binding: {value}",
+                self.id
+            ));
+        }
+        self.verify_staging(value)
+    }
+
+    fn verify_staging(&self, value: &Value) -> Result<(), String> {
+        let staged = self.staged.as_ref().expect("staged cancellation fixture");
+        if ["manifest_sha256", "topic", "reason", "requested_by"]
+            .iter()
+            .any(|field| value[*field] != staged[*field])
+        {
+            return Err(format!(
+                "Cancellation job {} changed its staging binding: {value}",
                 self.id
             ));
         }
@@ -118,6 +139,14 @@ impl Job {
 struct Receipt {
     v: u8,
     selection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_child: Option<ProviderChild>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_progress: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_recovery_error: Option<String>,
     host: String,
     route: Route,
     submitter: Option<String>,
@@ -142,6 +171,12 @@ struct CancelAttempt {
     retryable: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ProviderChild {
+    pid: u32,
+    ready_ms: u64,
+}
+
 impl CancelAttempt {
     fn into_reply(self) -> Result<Value, String> {
         match self.reply {
@@ -152,7 +187,7 @@ impl CancelAttempt {
 }
 
 pub(super) fn smoke(settings: Configured, config: Option<&Path>) -> Result<(), String> {
-    let (path, artifacts) = run_with(settings, config, MARKER_DELAY, ssh_command)?;
+    let (path, artifacts) = run_with(settings, config, MARKER_DELAY, None, ssh_command)?;
     println!(
         "Cancellation smoke passed. The cancelled child stopped, the sibling finished, and both cleanup receipts were verified. Receipt saved at {}",
         path.display()
@@ -161,10 +196,41 @@ pub(super) fn smoke(settings: Configured, config: Option<&Path>) -> Result<(), S
     Ok(())
 }
 
+pub(super) fn smoke_provider(
+    provider: Provider,
+    settings: Configured,
+    config: Option<&Path>,
+    requested: bool,
+) -> Result<(), String> {
+    let Some(submitter) =
+        provider_smoke::check_available(provider, &settings.route, requested, &mut ssh_command)?
+    else {
+        println!(
+            "{} cancellation smoke skipped. This submitter has no configured route on the selected worker.",
+            provider.name
+        );
+        return Ok(());
+    };
+    let (path, artifacts) = run_with(
+        settings,
+        config,
+        MARKER_DELAY,
+        Some((provider, submitter)),
+        ssh_command,
+    )?;
+    println!(
+        "{} cancellation smoke passed. The model-invoked child stopped, the sibling finished, and both cleanup receipts were verified. Receipt saved at {}",
+        provider.name, path.display()
+    );
+    println!("Verified artifacts saved at {}", artifacts.display());
+    Ok(())
+}
+
 fn run_with(
     settings: Configured,
     config: Option<&Path>,
     marker_delay: Duration,
+    target: Option<(Provider, String)>,
     mut command: impl FnMut(&Route) -> Command,
 ) -> Result<(PathBuf, PathBuf), String> {
     let start = Instant::now();
@@ -175,12 +241,20 @@ fn run_with(
     create_run(&state)?;
     let path = state.join("receipt.json");
     let artifacts = settings.artifact_dir.join("artifacts").join(run_id);
+    let (provider, submitter) = match target {
+        Some((provider, submitter)) => (Some(provider), Some(submitter)),
+        None => (None, None),
+    };
     let mut receipt = Receipt {
         v: 2,
         selection: "cancel".into(),
+        provider: provider.map(|provider| provider.id.to_owned()),
+        provider_child: None,
+        provider_progress: None,
+        provider_recovery_error: None,
         host: settings.host,
         route: settings.route,
-        submitter: None,
+        submitter,
         artifact_dir: artifacts.clone(),
         started_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -213,7 +287,15 @@ fn run_with(
     let result = io::stdout()
         .flush()
         .map_err(|error| io_error("publish cancellation receipt path", error))
-        .and_then(|()| receipt.run(&settings.state_dir, &path, marker_delay, &mut command));
+        .and_then(|()| {
+            receipt.run(
+                &settings.state_dir,
+                &path,
+                marker_delay,
+                provider,
+                &mut command,
+            )
+        });
     receipt.elapsed_ms = Some(start.elapsed().as_millis());
     receipt.outcome = if result.is_ok() { "passed" } else { "failed" }.into();
     if let Err(error) = result {
@@ -224,13 +306,29 @@ fn run_with(
                 path.display()
             )
         })?;
+        if provider.is_some() {
+            let stop = receipt.stop_failed_target(&path, &mut command);
+            let discard = receipt.discard_staged_sibling(&path, &mut command);
+            let recovery_errors: Vec<_> = [stop, discard]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect();
+            if !recovery_errors.is_empty() {
+                receipt.provider_recovery_error = Some(recovery_errors.join("\n"));
+            }
+        }
         let diagnostic = receipt.diagnose(config, &mut command);
+        let recovery_diagnostic = receipt
+            .provider_recovery_error
+            .as_ref()
+            .map(|error| format!("Could not settle the failed provider fixture: {error}\n"))
+            .unwrap_or_default();
         let save_error = save(&path, &receipt)
             .err()
             .map(|error| format!("\nCould not save cancellation diagnosis: {error}"))
             .unwrap_or_default();
         return Err(format!(
-            "{error}\n{diagnostic}Cancel receipt at {}{save_error}",
+            "{error}\n{recovery_diagnostic}{diagnostic}Cancel receipt at {}{save_error}",
             path.display()
         ));
     }
@@ -244,9 +342,13 @@ impl Receipt {
         state_dir: &Path,
         path: &Path,
         marker_delay: Duration,
+        provider: Option<Provider>,
         command: &mut impl FnMut(&Route) -> Command,
     ) -> Result<(), String> {
-        let submitter = snapshot::authenticated_submitter(&self.route, command)?;
+        let submitter = match &self.submitter {
+            Some(submitter) => submitter.clone(),
+            None => snapshot::authenticated_submitter(&self.route, command)?,
+        };
         self.submitter = Some(submitter.clone());
         let state = path.parent().expect("cancellation receipt directory");
         prepare_artifacts(&self.artifact_dir, state, true)?;
@@ -255,6 +357,22 @@ impl Receipt {
             let source = state.join(&job.id);
             create_run(&source)?;
             atomic_write(&source.join("input.txt"), job.expected_output().as_bytes())?;
+            if let Some(provider) = provider.filter(|_| index == 0) {
+                atomic_write(
+                    &source.join("job.sh"),
+                    provider_smoke::cancellation_script(provider).as_bytes(),
+                )?;
+                atomic_write(
+                    &source.join("child.sh"),
+                    provider_smoke::CANCELLATION_CHILD.as_bytes(),
+                )?;
+                if provider.id == "codex" {
+                    atomic_write(
+                        &source.join("codex-tool.pl"),
+                        provider_smoke::CANCELLATION_CODEX_TOOL.as_bytes(),
+                    )?;
+                }
+            }
             let stage = StageRequest {
                 id: &job.id,
                 topic: TOPIC,
@@ -284,8 +402,32 @@ impl Receipt {
         // Observe the target's child before launching the sibling. The sibling's
         // late marker then provides a lower bound on how long we observed the target.
         for index in 0..self.jobs.len() {
-            let request =
-                execution::exec_request(&self.jobs[index].id, "standard", None, &[OUTPUT], &argv)?;
+            let id = &self.jobs[index].id;
+            let target_provider = provider.filter(|_| index == 0);
+            let request = if let Some(provider) = target_provider {
+                let argv = [
+                    "/bin/sh".into(),
+                    "job.sh".into(),
+                    id.clone(),
+                    marker_delay.as_secs().to_string(),
+                ];
+                // Bound recovery even if the submitter disappears before cancellation.
+                let timeout =
+                    NonZeroU64::new(provider.deadline.as_secs() + marker_delay.as_secs() + 30);
+                execution::exec_request_with_options(
+                    id,
+                    "llm",
+                    Some(provider.id),
+                    &[PROGRESS],
+                    &argv,
+                    ExecOptions {
+                        timeout,
+                        ..ExecOptions::default()
+                    },
+                )?
+            } else {
+                execution::exec_request(id, "standard", None, &[OUTPUT], &argv)?
+            };
             self.jobs[index].dispatch = Some(execution::execute_on(
                 &self.route,
                 &submitter,
@@ -294,16 +436,10 @@ impl Receipt {
                 command,
             )?);
             save(path, self)?;
-            self.wait_for_ready(index, &submitter, path, command)?;
+            self.wait_for_ready(index, target_provider, &submitter, path, command)?;
         }
 
-        let first = self.request_cancel(&submitter, path, command)?;
-        let accepted = if first.retryable {
-            self.request_cancel(&submitter, path, command)?
-                .into_reply()?
-        } else {
-            first.into_reply()?
-        };
+        let accepted = self.cancel_with_retry(&submitter, path, command)?;
         if !matches!(accepted["state"].as_str(), Some("cancelling" | "cancelled")) {
             return Err(format!("Worker did not accept cancellation: {accepted}"));
         }
@@ -332,16 +468,24 @@ impl Receipt {
         for index in 0..self.jobs.len() {
             self.jobs[index].terminal_logs = Some(self.fetch_logs(index, &submitter, command)?);
             save(path, self)?;
+            let logs = self.jobs[index].terminal_logs.as_ref().unwrap();
+            if index == 0 && provider.is_some() {
+                let ready = self.jobs[index]
+                    .live_logs
+                    .as_ref()
+                    .expect("provider readiness");
+                self.verify_provider_log(logs, ready["stdout"]["text"].as_str().unwrap())?;
+                continue;
+            }
             let expected = if index == 0 {
                 READY.to_owned()
             } else {
                 format!("{READY}{LATE}")
             };
-            self.verify_logs(
-                index,
-                self.jobs[index].terminal_logs.as_ref().unwrap(),
-                &expected,
-            )?;
+            self.verify_logs(index, logs, &expected)?;
+        }
+        if provider.is_some() {
+            self.verify_provider_progress(&submitter, path, command)?;
         }
 
         let saved: Self = read_record(path)?;
@@ -417,19 +561,120 @@ impl Receipt {
         Ok(attempt)
     }
 
+    fn cancel_with_retry(
+        &mut self,
+        submitter: &str,
+        path: &Path,
+        command: &mut impl FnMut(&Route) -> Command,
+    ) -> Result<Value, String> {
+        let first = self.request_cancel(submitter, path, command)?;
+        if first.retryable {
+            self.request_cancel(submitter, path, command)?.into_reply()
+        } else {
+            first.into_reply()
+        }
+    }
+
+    fn stop_failed_target(
+        &mut self,
+        path: &Path,
+        command: &mut impl FnMut(&Route) -> Command,
+    ) -> Result<(), String> {
+        let target = &self.jobs[0];
+        if target.dispatch.is_none()
+            || target.terminal.as_ref().is_some_and(|view| {
+                matches!(
+                    view["state"].as_str(),
+                    Some("cancelled" | "completed" | "uncertain")
+                )
+            })
+        {
+            return Ok(());
+        }
+        let submitter = self
+            .submitter
+            .as_ref()
+            .expect("dispatched provider job")
+            .clone();
+        let view = self.job_request(0, &submitter, "status", command)?;
+        if matches!(view["state"].as_str(), Some("running" | "cancelling")) {
+            let accepted = self.cancel_with_retry(&submitter, path, command)?;
+            match accepted["state"].as_str() {
+                Some("cancelling") => {
+                    return self.wait_for_exit(0, "cancelled", &submitter, path, command);
+                }
+                Some("cancelled" | "completed" | "uncertain") => {
+                    self.jobs[0].terminal = Some(accepted);
+                }
+                _ => {
+                    return Err(format!(
+                        "Worker did not stop the failed cancellation fixture: {accepted}"
+                    ))
+                }
+            }
+        } else {
+            self.jobs[0].terminal = Some(view);
+        }
+        save(path, self)
+    }
+
+    fn discard_staged_sibling(
+        &mut self,
+        path: &Path,
+        command: &mut impl FnMut(&Route) -> Command,
+    ) -> Result<(), String> {
+        let sibling = &self.jobs[1];
+        if sibling.staged.is_none() || sibling.dispatch.is_some() {
+            return Ok(());
+        }
+        let submitter = self.submitter.as_deref().expect("staged sibling");
+        let mut request = |op| {
+            let value = execution::control(
+                &self.route,
+                json!({"v": 1, "op": op, "id": sibling.id}),
+                VIEW_LIMIT,
+                command,
+            )?;
+            let view = public_job(&value, &self.route, submitter, Some(&sibling.id))?;
+            sibling.verify_staging(&view)?;
+            Ok::<_, String>(view)
+        };
+        let staged = request("status")?;
+        if staged["state"] != "staged" {
+            return Ok(());
+        }
+        let discarded = request("discard-snapshot")?;
+        let status = request("status")?;
+        self.jobs[1].cleaned = Some(discarded.clone());
+        self.jobs[1].cleaned_status = Some(status.clone());
+        save(path, self)?;
+        if discarded["state"] != "cleaned"
+            || discarded["cleaned_ms"].as_u64().is_none()
+            || discarded["invocations"] != 0
+            || stable_receipt(discarded) != stable_receipt(status)
+        {
+            return Err(
+                "Could not verify the unlaunched cancellation sibling was discarded".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn wait_for_ready(
         &mut self,
         index: usize,
+        provider: Option<Provider>,
         submitter: &str,
         path: &Path,
         command: &mut impl FnMut(&Route) -> Command,
     ) -> Result<(), String> {
         let start = Instant::now();
+        let deadline = provider.map_or(DEADLINE, |provider| provider.deadline);
         loop {
             let view = self.job_request(index, submitter, "status", command)?;
             let job = &mut self.jobs[index];
             let activity = &view["activity"];
-            if view["state"] != "running" || start.elapsed() >= DEADLINE {
+            if view["state"] != "running" || start.elapsed() >= deadline {
                 job.terminal = Some(view.clone());
                 return Err(format!(
                     "Cancellation job {} did not reach child readiness: {view}",
@@ -442,6 +687,25 @@ impl Receipt {
                     "Cannot observe live activity for cancellation job {}: {view}",
                     job.id
                 ));
+            }
+            if provider.is_some() {
+                if activity["stdout_bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > 0)
+                    && view["invocations"] == 1
+                {
+                    job.live = Some(view);
+                    let logs = self.fetch_logs(index, submitter, command)?;
+                    self.jobs[index].live_logs = Some(logs);
+                    save(path, self)?;
+                    let logs = self.jobs[index].live_logs.as_ref().unwrap();
+                    let line = logs["stdout"]["text"].as_str().unwrap();
+                    self.verify_provider_log(logs, line)?;
+                    self.provider_child = Some(parse_provider_child(line, &self.jobs[index].id)?);
+                    return save(path, self);
+                }
+                thread::sleep(POLL);
+                continue;
             }
             if activity["stdout_bytes"] == READY.len()
                 && activity["stderr_bytes"] == DIAGNOSTIC.len()
@@ -518,7 +782,19 @@ impl Receipt {
         else {
             return Err("Cancellation smoke is missing a fixture execution time".into());
         };
-        let earliest_marker = started.saturating_add(self.marker_delay_ms);
+        let earliest_marker = if let Some(child) = &self.provider_child {
+            if !(started <= child.ready_ms && child.ready_ms <= ready)
+                || !cancelled["stop_reason"].is_null()
+                || !has_native_outcome(cancelled)
+            {
+                return Err(format!(
+                    "Provider cancellation did not record a live child and a native cancellation outcome: {cancelled}"
+                ));
+            }
+            child.ready_ms.saturating_add(self.marker_delay_ms)
+        } else {
+            started.saturating_add(self.marker_delay_ms)
+        };
         let marker_deadline = ready.saturating_add(self.marker_delay_ms);
         if cancelled["started_ms"] != target_live["started_ms"]
             || completed["started_ms"] != sibling_live["started_ms"]
@@ -568,6 +844,57 @@ impl Receipt {
                     self.jobs[index].id
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn verify_provider_log(&self, value: &Value, ready: &str) -> Result<(), String> {
+        let stream = &value["stdout"];
+        if stream["text"] != ready
+            || stream["bytes"] != ready.len()
+            || stream["total_bytes"] != ready.len()
+            || stream["available"] != true
+        {
+            return Err(format!(
+                "Cancellation job {} returned unexpected provider child output: {stream}",
+                self.jobs[0].id
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_provider_progress(
+        &mut self,
+        submitter: &str,
+        path: &Path,
+        command: &mut impl FnMut(&Route) -> Command,
+    ) -> Result<(), String> {
+        let target = &self.jobs[0];
+        let artifact_path = self.artifact_dir.join(&target.id);
+        let destination = Destination::open(&artifact_path)?;
+        let retrieved = execution::retrieve_on(
+            &self.route,
+            submitter,
+            &target.id,
+            PROGRESS,
+            &destination,
+            command,
+        )?;
+        self.provider_progress = Some(retrieved);
+        save(path, self)?;
+        let retrieval = self.provider_progress.as_ref().unwrap();
+        let terminal = target.terminal.as_ref().expect("verified cancellation");
+        let ready = target.live_logs.as_ref().expect("provider readiness")["stdout"]["text"]
+            .as_str()
+            .unwrap();
+        let progress = fs::read(artifact_path.join(PROGRESS))
+            .map_err(|error| io_error("read verified provider child progress", error))?;
+        if !verified_provider_progress(retrieval, terminal, &progress, ready) {
+            return Err(format!(
+                "Cancellation job {} did not retain exactly its readiness marker after the child deadline. Inspect {}.",
+                target.id,
+                artifact_path.join(PROGRESS).display()
+            ));
         }
         Ok(())
     }
@@ -635,6 +962,7 @@ impl Receipt {
             let last = events.last().expect("terminal watch event");
             if last["exit_code"] != terminal["exit_code"]
                 || last["signal"] != terminal["signal"]
+                || last["stop_reason"] != terminal["stop_reason"]
                 || last["observed_ms"].as_u64() < terminal["finished_ms"].as_u64()
                 || (terminal["state"] == "cancelled"
                     && events[1..]
@@ -709,6 +1037,7 @@ impl Receipt {
                     "invocations",
                     "exit_code",
                     "signal",
+                    "stop_reason",
                 ]
                 .iter()
                 .any(|field| cleaned[*field] != terminal[*field])
@@ -794,6 +1123,51 @@ fn lost_cancel_reply(error: &str) -> bool {
     .any(|prefix| error.starts_with(prefix))
 }
 
+fn parse_provider_child(line: &str, expected_id: &str) -> Result<ProviderChild, String> {
+    let invalid = || format!("Cancellation job {expected_id} returned invalid child readiness");
+    let fields: Vec<_> = line
+        .strip_suffix('\n')
+        .ok_or_else(invalid)?
+        .split(' ')
+        .collect();
+    let ["ready", id, pid, ready_ms] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    let pid = pid
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or_else(invalid)?;
+    let ready_ms = ready_ms.parse::<u64>().map_err(|_| invalid())?;
+    if *id != expected_id || line != format!("ready {id} {pid} {ready_ms}\n") {
+        return Err(invalid());
+    }
+    Ok(ProviderChild { pid, ready_ms })
+}
+
+fn has_native_outcome(receipt: &Value) -> bool {
+    match (&receipt["exit_code"], &receipt["signal"]) {
+        (code, Value::Null) => code.as_u64().is_some_and(|code| code <= 255),
+        (Value::Null, signal) => signal
+            .as_u64()
+            .is_some_and(|signal| (1..=127).contains(&signal)),
+        _ => false,
+    }
+}
+
+fn verified_provider_progress(
+    retrieval: &Value,
+    terminal: &Value,
+    progress: &[u8],
+    ready: &str,
+) -> bool {
+    retrieval["state"] == "cancelled"
+        && retrieval["stop_reason"].is_null()
+        && retrieval["exit_code"] == terminal["exit_code"]
+        && retrieval["signal"] == terminal["signal"]
+        && progress == ready.as_bytes()
+}
+
 fn stable_receipt(mut value: Value) -> Value {
     // Status samples activity anew at each request. Compare the durable fields.
     value
@@ -826,6 +1200,52 @@ mod tests {
         ] {
             assert!(!lost_cancel_reply(error), "{error}");
         }
+    }
+
+    #[test]
+    fn provider_child_evidence_binds_readiness_to_the_job_and_rejects_survival() {
+        let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ready = format!("ready {id} 23 1000\n");
+        let child = parse_provider_child(&ready, id).unwrap();
+        assert_eq!(child.pid, 23);
+        assert_eq!(child.ready_ms, 1000);
+        assert!(parse_provider_child(&ready, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").is_err());
+        for invalid in [
+            format!("ready {id} 1 1000\n"),
+            format!("ready {id} 023 1000\n"),
+            format!("ready {id} 23 1000\nready {id} 24 1001\n"),
+        ] {
+            assert!(parse_provider_child(&invalid, id).is_err());
+        }
+        let terminal = json!({"state":"cancelled", "signal":15, "exit_code":null});
+        assert!(verified_provider_progress(
+            &terminal,
+            &terminal,
+            ready.as_bytes(),
+            &ready
+        ));
+        let survived = format!("{ready}late {id} 23 13000\n");
+        assert!(!verified_provider_progress(
+            &terminal,
+            &terminal,
+            survived.as_bytes(),
+            &ready
+        ));
+        let timeout =
+            json!({"state":"cancelled", "signal":15, "exit_code":null, "stop_reason":"timeout"});
+        assert!(!verified_provider_progress(
+            &timeout,
+            &terminal,
+            ready.as_bytes(),
+            &ready
+        ));
+        let changed = json!({"state":"cancelled", "signal":9, "exit_code":null});
+        assert!(!verified_provider_progress(
+            &changed,
+            &terminal,
+            ready.as_bytes(),
+            &ready
+        ));
     }
 
     #[test]
@@ -916,7 +1336,8 @@ esac
         )
         .unwrap();
 
-        let (path, artifacts) = run_with(settings, None, Duration::from_secs(6), command).unwrap();
+        let (path, artifacts) =
+            run_with(settings, None, Duration::from_secs(6), None, &mut command).unwrap();
         let mut receipt: Receipt = read_record(&path).unwrap();
         assert_eq!(receipt.selection, "cancel");
         assert_eq!(receipt.outcome, "passed");
@@ -928,7 +1349,7 @@ esac
             .as_deref()
             .unwrap()
             .contains("fixture transport lost the first cancellation reply"));
-        let lost: Value = serde_json::from_slice(&fs::read(dropped_reply).unwrap()).unwrap();
+        let lost: Value = serde_json::from_slice(&fs::read(&dropped_reply).unwrap()).unwrap();
         assert_eq!(lost["ok"], true);
         assert_eq!(lost["result"]["state"], "cancelling");
         let [target, sibling] = &receipt.jobs;
@@ -958,5 +1379,36 @@ esac
         let early_finish = receipt.marker_deadline_ms.unwrap() - 1;
         receipt.jobs[1].terminal.as_mut().unwrap()["finished_ms"] = json!(early_finish);
         assert!(receipt.verify_timing().is_err());
+
+        let mut unlaunched =
+            Job::new("Verify an undispatched sibling is discarded on failure").unwrap();
+        unlaunched.staged = Some(
+            snapshot::stage_on(
+                &route,
+                submitter,
+                &unrelated_source,
+                &StageRequest {
+                    id: &unlaunched.id,
+                    topic: TOPIC,
+                    reason: &unlaunched.reason,
+                    requested_by: REQUESTED_BY,
+                },
+                &mut command,
+            )
+            .unwrap(),
+        );
+        receipt.jobs[1] = unlaunched;
+        receipt.provider = Some("claude".into());
+        receipt.outcome = "failed".into();
+        let failure = path.with_file_name("failed-receipt.json");
+        receipt
+            .discard_staged_sibling(&failure, &mut command)
+            .unwrap();
+        let saved: Receipt = read_record(&failure).unwrap();
+        let sibling = &saved.jobs[1];
+        assert_eq!(sibling.cleaned_status.as_ref().unwrap()["state"], "cleaned");
+        assert_eq!(sibling.cleaned.as_ref().unwrap()["invocations"], 0);
+        assert!(!workspaces.join(&sibling.id).exists());
+        assert!(workspaces.join(unrelated).join("untouched.txt").exists());
     }
 }

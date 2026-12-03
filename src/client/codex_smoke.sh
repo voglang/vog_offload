@@ -31,26 +31,7 @@ run_codex() {
 
 # The job shim uses the CLI's bundled catalog. This lookup is offline.
 catalog="$(run_codex 15 codex debug models </dev/null)" || exit 26
-model="$(printf '%s' "$catalog" | /usr/bin/perl -MJSON::PP -e '
-    local $/;
-    my $catalog = eval { decode_json(<STDIN>) };
-    exit 1 unless ref($catalog) eq "HASH" && ref($catalog->{models}) eq "ARRAY";
-    my ($model, $priority, $tied);
-    for my $entry (@{$catalog->{models}}) {
-        next unless ref($entry) eq "HASH";
-        my $slug = $entry->{slug} // "";
-        next unless length($slug) <= 48 && $slug =~ /\Agpt-[0-9]+(?:\.[0-9]+)*-astra\z/;
-        my $rank = $entry->{priority} // "";
-        exit 1 unless $rank =~ /\A[0-9]+\z/;
-        if (!defined($priority) || $rank < $priority) {
-            ($model, $priority, $tied) = ($slug, $rank, 0);
-        } elsif ($rank == $priority && $slug ne $model) {
-            $tied = 1;
-        }
-    }
-    exit 1 unless defined($model) && !$tied;
-    print $model;
-')" || exit 26
+model="$(printf '%s' "$catalog" | resolve_codex_smoke_model)" || exit 26
 unset catalog
 
 classify_codex_failure() {

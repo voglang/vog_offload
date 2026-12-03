@@ -24,6 +24,7 @@ mod pinned_profile;
 mod snapshot;
 mod standard_profile;
 mod status;
+mod timing;
 pub(crate) use status::local_status;
 
 const REQUEST_LIMIT: u64 = crate::WORKER_REQUEST_LIMIT as u64;
@@ -394,6 +395,11 @@ fn result(receipt: &Value) -> Value {
         glm_profile::PINNED.receipt_field,
         codex_profile::PINNED.receipt_field,
         cancel::CONTROLLER_CAPABILITY,
+        timing::CAPABILITY,
+        timing::ADMITTED_NS,
+        timing::TRACKING,
+        crate::job_timing::FIELD,
+        crate::job_timing::EVIDENCE,
         events::HISTORY,
     ] {
         fields.remove(private);
@@ -403,6 +409,7 @@ fn result(receipt: &Value) -> Value {
     } else if let Some(diagnostic) = uncertainty::diagnostic(receipt) {
         visible["diagnostic"] = json!(diagnostic);
     }
+    crate::job_timing::expose(timing::evidence(receipt), &mut visible);
     visible
 }
 
@@ -561,6 +568,7 @@ fn accept_launch(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Resul
     receipt["state"] = json!("running");
     receipt["accepted_ms"] = json!(millis());
     receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
+    timing::admit(&mut receipt);
     registry.publish(id, &receipt)?;
 
     let mut child = Command::new(binary);
@@ -663,7 +671,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
     let prepared =
         (before["state"] == "running" && before["claimed"] != true && before["kind"] == "snapshot")
             .then(|| execution::command(config, id, &before));
-    let (submitter, mut launcher, invocations, stdout, stderr, fixtures, deadline) = {
+    let (submitter, mut launcher, invocations, stdout, stderr, fixtures, deadline, timing) = {
         let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
         let mut receipt = read_receipt(config, id)?;
@@ -713,6 +721,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         };
         receipt["claimed"] = json!(true);
         receipt["claimed_ms"] = json!(millis());
+        timing::claim(&registry, &mut receipt);
         registry.publish(id, &receipt)?;
         let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
         let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
@@ -723,10 +732,12 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let mut measurement = timing::Measurement::before_spawn(&registry, id, &receipt);
         let deadline = match prover_timeout_seconds {
             Some(limit) => match cancel::ProverTimer::attach(&mut command, limit) {
                 Ok(timer) => Some(cancel::ExecutionDeadline::Prover(timer)),
                 Err(error) => {
+                    timing::reject(&mut receipt);
                     return registry.uncertain(
                         id,
                         &mut receipt,
@@ -743,6 +754,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         let mut launcher = match cancel::spawn(&mut command) {
             Ok(child) => child,
             Err(error) => {
+                timing::reject(&mut receipt);
                 return registry.uncertain(
                     id,
                     &mut receipt,
@@ -751,6 +763,8 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
                 );
             }
         };
+        let started_ns = timing::monotonic_ns();
+        timing::started(&mut receipt, measurement.as_mut(), started_ns);
         receipt["started_ms"] = json!(millis());
         let stdout = launcher
             .stdout
@@ -773,6 +787,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             stderr,
             fixtures,
             deadline,
+            (measurement, started_ns),
         )
     };
     let proof_room = before.get(crate::proof_room_dispatch::FIELD).is_some();
@@ -789,6 +804,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         registry,
         mut receipt,
         finished,
+        finished_ns,
         native,
     }) = ready
     else {
@@ -797,6 +813,11 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         let _ = launcher.try_wait();
         return Ok(());
     };
+    let (measurement, started_ns) = timing;
+    timing::stopped(&mut receipt, started_ns);
+    if let Some(measurement) = measurement {
+        measurement.finish(&registry, id, &mut receipt, started_ns, finished_ns);
+    }
     let counts = [
         stdout.join().ok().and_then(Result::ok),
         stderr.join().ok().and_then(Result::ok),
@@ -1343,8 +1364,16 @@ exec "$@"
 
         let exact = format!("{default}\n");
         execute["profile"] = json!(exact);
+        execute["timing_sensitive"] = json!("true");
+        assert_eq!(
+            dispatch(&config, &execute).unwrap_err(),
+            "timing_sensitive must be a boolean"
+        );
+        execute["timing_sensitive"] = json!(true);
         let accepted = dispatch(&config, &execute).unwrap();
         assert_eq!(accepted["state"], "running");
+        assert_eq!(accepted["timing_sensitive"], true);
+        assert!(accepted["timing"]["admission_wait_ms"].is_null());
         assert_eq!(
             accepted["policy_sha256"],
             crate::digest(exact.as_bytes()).unwrap()
@@ -1379,6 +1408,12 @@ exec "$@"
             b"two words\n"
         );
         assert_eq!(dispatch(&config, &execute).unwrap(), completed);
+        execute.as_object_mut().unwrap().remove("timing_sensitive");
+        assert_eq!(
+            dispatch(&config, &execute).unwrap_err(),
+            "conflict: snapshot timing-sensitive setting changed"
+        );
+        execute["timing_sensitive"] = json!(true);
         execute["profile"] = json!(default);
         assert_eq!(
             dispatch(&config, &execute).unwrap_err(),
@@ -1393,6 +1428,16 @@ exec "$@"
             fs::read(config.workspace(ID).join(".launches")).unwrap(),
             b"standard launched\n"
         );
+        let collected = dispatch(&config, &json!({"v":1,"op":"collect-snapshot","id":ID})).unwrap();
+        let cleaned = dispatch(
+            &config,
+            &json!({
+                "v":1,"op":"clean-snapshot","id":ID,"manifest_sha256":collected["manifest_sha256"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned["timing"], completed["timing"]);
     }
 
     #[test]
@@ -1414,6 +1459,14 @@ exec "$@"
         receipt["state"] = json!("completed");
         write_receipt(&config.control(ID), &receipt).unwrap();
         assert_eq!(dispatch(&config, &execute).unwrap(), result(&receipt));
+        execute["timing_sensitive"] = json!(false);
+        assert_eq!(dispatch(&config, &execute).unwrap(), result(&receipt));
+        execute["timing_sensitive"] = json!(true);
+        assert_eq!(
+            dispatch(&config, &execute).unwrap_err(),
+            "conflict: snapshot timing-sensitive setting changed"
+        );
+        execute.as_object_mut().unwrap().remove("timing_sensitive");
         execute["profile"] = json!(default);
         assert_eq!(
             dispatch(&config, &execute).unwrap_err(),
@@ -3027,6 +3080,7 @@ printf 'voff-claude-profile-v1\n'
         fixture: &Fixture,
         script: &str,
         timeout_seconds: u64,
+        timing_sensitive: bool,
     ) -> (Config, File) {
         let config = fixture.stage();
         fs::write(&config.launcher, script).unwrap();
@@ -3038,8 +3092,204 @@ printf 'voff-claude-profile-v1\n'
         receipt["launcher"] = json!(config.launcher);
         receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
         receipt[crate::job_deadline::FIELD] = json!(timeout_seconds);
+        if timing_sensitive {
+            receipt[crate::job_timing::FIELD] = json!(true);
+            timing::admit(&mut receipt);
+        }
         registry(&config).unwrap().publish(ID, &receipt).unwrap();
         (config, lease)
+    }
+
+    fn accept_timing_fixture(config: &Config, id: &str, owner: &str, marked: bool) -> File {
+        stage(
+            config,
+            owner,
+            id,
+            &json!({"topic":"sample timing","reason":"fixture","input":"alpha\n"}),
+        )
+        .unwrap();
+        let lease = controlled_file(&config.control(id).join("lease.lock"), true).unwrap();
+        lock(&lease, false).unwrap();
+        let mut receipt = read_receipt(config, id).unwrap();
+        receipt["state"] = json!("running");
+        receipt["launcher"] = json!(config.launcher);
+        receipt["accepted_ms"] = json!(millis());
+        receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
+        receipt[crate::job_deadline::FIELD] = json!(5);
+        if marked {
+            receipt[crate::job_timing::FIELD] = json!(true);
+        }
+        timing::admit(&mut receipt);
+        registry(config).unwrap().publish(id, &receipt).unwrap();
+        lease
+    }
+
+    #[test]
+    fn marked_jobs_observe_unmarked_launches_and_keep_receipts_private() {
+        use std::time::{Duration, Instant};
+
+        const PEER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const LAST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const HISTORY: &str = "cccccccccccccccccccccccccccccccc";
+        const LATER: &str = "dddddddddddddddddddddddddddddddd";
+        const OWNER: &str = "fixture-user";
+        const PEER_OWNER: &str = "private-peer-owner";
+
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        fs::write(
+            &config.launcher,
+            "#!/bin/sh\n: > began\nif [ -f block ]; then until [ -f release ]; do /bin/sleep .02; done; fi\n",
+        ).unwrap();
+        stage(
+            &config,
+            PEER_OWNER,
+            HISTORY,
+            &json!({"topic":"historical","reason":"fixture","input":"beta\n"}),
+        )
+        .unwrap();
+        let mut old = read_receipt(&config, HISTORY).unwrap();
+        old["state"] = json!("cleaned");
+        write_receipt(&config.control(HISTORY), &old).unwrap();
+
+        let marked = accept_timing_fixture(&config, ID, OWNER, true);
+        let peer = accept_timing_fixture(&config, PEER, PEER_OWNER, false);
+        let later = accept_timing_fixture(&config, LATER, PEER_OWNER, false);
+        let last = accept_timing_fixture(&config, LAST, OWNER, true);
+        for id in [ID, PEER] {
+            fs::write(config.workspace(id).join("block"), []).unwrap();
+        }
+        let await_start = |id| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while !config.workspace(id).join("began").exists() {
+                assert!(Instant::now() < until, "fixture did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        std::thread::scope(|scope| {
+            let peer_run = scope.spawn(|| execute_accepted(&config, PEER, peer));
+            await_start(PEER);
+            let first_run = scope.spawn(|| execute_accepted(&config, ID, marked));
+            await_start(ID);
+            // A retained receipt from a now-disjoint job still proves that
+            // an unmarked peer started during the first measured job.
+            fs::write(config.workspace(PEER).join("release"), []).unwrap();
+            peer_run.join().unwrap().unwrap();
+            execute_accepted(&config, LATER, later).unwrap();
+            fs::write(config.workspace(ID).join("release"), []).unwrap();
+            first_run.join().unwrap().unwrap();
+            execute_accepted(&config, LAST, last).unwrap();
+        });
+
+        let state = |id| dispatch(&config, &json!({"v":1,"op":"status","id":id})).unwrap();
+        let first = state(ID);
+        assert_eq!(first["timing_sensitive"], true);
+        assert_eq!(first["timing"]["other_executions_at_start"], 1);
+        assert_eq!(first["timing"]["later_overlap"], true);
+        assert!(first["timing"]["admission_wait_ms"].is_u64());
+        assert!(first["timing"]["execution_ms"].is_u64());
+        assert!(first.get(timing::TRACKING).is_none());
+        assert!(!first.to_string().contains(PEER_OWNER));
+        assert!(!first.to_string().contains(PEER));
+        let last = state(LAST);
+        assert_eq!(last["timing"]["other_executions_at_start"], 0);
+        assert_eq!(last["timing"]["later_overlap"], false);
+        assert!(result(&read_receipt(&config, PEER).unwrap())
+            .get("timing")
+            .is_none());
+        let listed = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
+        assert_eq!(listed["jobs"].as_array().unwrap().len(), 2);
+        assert!(!listed.to_string().contains(PEER_OWNER));
+        let page = watch(&config, None);
+        assert!(!page.to_string().contains(PEER_OWNER));
+        let terminal_event = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["job_id"] == ID && event["kind"] == "completed")
+            .unwrap();
+        assert_eq!(terminal_event["timing"], first["timing"]);
+    }
+
+    #[test]
+    fn legacy_live_and_interrupted_launches_leave_timing_coverage_unknown() {
+        const LEGACY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const INTERRUPTED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const OWNER: &str = "fixture-user";
+        let fixture = Fixture::new();
+        let config = fixture.config();
+        let legacy_lease = accept_timing_fixture(&config, LEGACY, OWNER, false);
+        let mut legacy = read_receipt(&config, LEGACY).unwrap();
+        legacy.as_object_mut().unwrap().remove(timing::CAPABILITY);
+        legacy["started_ms"] = json!(millis());
+        write_receipt(&config.control(LEGACY), &legacy).unwrap();
+
+        let interrupted_lease = accept_timing_fixture(&config, INTERRUPTED, OWNER, true);
+        let mut interrupted = read_receipt(&config, INTERRUPTED).unwrap();
+        interrupted["claimed"] = json!(true);
+        let registry_lock = registry(&config).unwrap();
+        timing::claim(&registry_lock, &mut interrupted);
+        registry_lock.publish(INTERRUPTED, &interrupted).unwrap();
+        drop(registry_lock);
+        drop(interrupted_lease);
+
+        let measured = accept_timing_fixture(&config, ID, OWNER, true);
+        execute_accepted(&config, ID, measured).unwrap();
+        let state = |id| dispatch(&config, &json!({"v":1,"op":"status","id":id})).unwrap();
+        assert_eq!(state(INTERRUPTED)["state"], "uncertain");
+        assert_eq!(state(INTERRUPTED)["timing_sensitive"], true);
+        assert!(state(INTERRUPTED)["timing"]["execution_ms"].is_null());
+        let finished = state(ID);
+        assert_eq!(finished["state"], "completed");
+        assert_eq!(finished["exit_code"], 9);
+        assert!(finished["timing"]["other_executions_at_start"].is_null());
+        assert!(finished["timing"]["later_overlap"].is_null());
+        assert!(finished["timing"]["execution_ms"].is_u64());
+        drop(legacy_lease);
+    }
+
+    #[test]
+    fn later_timing_distinguishes_a_post_stop_launch_from_an_unresolved_claim() {
+        const PEER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const OWNER: &str = "fixture-user";
+        for (started_ns, expected_overlap) in
+            [(Some(40_000_000), json!(false)), (None, Value::Null)]
+        {
+            let fixture = Fixture::new();
+            let config = fixture.config();
+            let _measurement_lease = accept_timing_fixture(&config, ID, OWNER, true);
+            let _peer_lease = accept_timing_fixture(&config, PEER, OWNER, false);
+            let locked = registry(&config).unwrap();
+            let claim = |id| {
+                let mut receipt = read_receipt(&config, id).unwrap();
+                receipt["claimed"] = json!(true);
+                timing::claim(&locked, &mut receipt);
+                locked.publish(id, &receipt).unwrap();
+                receipt
+            };
+            let mut receipt = claim(ID);
+            let mut measurement = timing::Measurement::before_spawn(&locked, ID, &receipt).unwrap();
+            timing::started(&mut receipt, Some(&mut measurement), Some(10_000_000));
+            receipt["started_ms"] = json!(10);
+            locked.publish(ID, &receipt).unwrap();
+
+            let mut peer = claim(PEER);
+            if let Some(started) = started_ns {
+                timing::started(&mut peer, None, Some(started));
+                peer["started_ms"] = json!(40);
+                locked.publish(PEER, &peer).unwrap();
+            }
+            measurement.finish(
+                &locked,
+                ID,
+                &mut receipt,
+                Some(10_000_000),
+                Some(30_000_000),
+            );
+            assert_eq!(receipt["timing"]["other_executions_at_start"], 0);
+            assert_eq!(receipt["timing"]["execution_ms"], 20);
+            assert_eq!(receipt["timing"]["later_overlap"], expected_overlap);
+        }
     }
 
     #[test]
@@ -3072,6 +3322,7 @@ select(undef, undef, undef, 0.65);
 write_marker('past-cutoff');
 "#,
             1,
+            false,
         );
         let mut receipt = read_receipt(&config, ID).unwrap();
         receipt
@@ -3126,6 +3377,7 @@ printf 'work began\n'
 exit 17
 "#,
             1,
+            true,
         );
 
         execute_accepted(&config, ID, lease).unwrap();
@@ -3140,11 +3392,19 @@ exit 17
         assert_eq!(outcome["exit_code"], 17);
         assert!(outcome["signal"].is_null());
         assert_eq!(outcome["stdout_bytes"], 11);
+        assert_eq!(outcome["timing"]["other_executions_at_start"], 0);
+        assert_eq!(outcome["timing"]["later_overlap"], false);
+        assert!(outcome["timing"]["execution_ms"].as_u64().unwrap() > 0);
         assert!(!config.workspace(ID).join("orphan.txt").exists());
         assert!(status::report(&config, None).contains("Execution time limit reached (1s)"));
 
         let watched = dispatch(&config, &json!({"v": 1, "op": "watch"})).unwrap();
-        let events = watched["events"].as_array().unwrap();
+        let events: Vec<_> = watched["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] != "baseline")
+            .collect();
         assert_eq!(events.len(), 4);
         assert_eq!(events[1]["state"], "running");
         assert!(events[1].get("stop_reason").is_none());
@@ -3154,12 +3414,14 @@ exit 17
         assert_eq!(events[3]["stop_reason"], "timeout");
         assert_eq!(events[3]["timeout_seconds"], 1);
         assert_eq!(events[3]["exit_code"], 17);
+        assert_eq!(events[3]["timing"], outcome["timing"]);
     }
 
     #[test]
     fn native_exit_124_remains_completed_with_the_maximum_runtime_limit() {
         let fixture = Fixture::new();
-        let (config, lease) = accept_runtime_fixture(&fixture, "#!/bin/sh\nexit 124\n", u64::MAX);
+        let (config, lease) =
+            accept_runtime_fixture(&fixture, "#!/bin/sh\nexit 124\n", u64::MAX, false);
 
         execute_accepted(&config, ID, lease).unwrap();
 
@@ -3175,7 +3437,7 @@ exit 17
     fn runtime_deadline_keeps_the_outcome_uncertain_if_logs_stay_open() {
         let fixture = Fixture::new();
         let (config, _lease) =
-            accept_runtime_fixture(&fixture, "#!/bin/sh\nexec /bin/sleep 8\n", 1);
+            accept_runtime_fixture(&fixture, "#!/bin/sh\nexec /bin/sleep 8\n", 1, false);
         let receipt = read_receipt(&config, ID).unwrap();
         let timeout = crate::job_deadline::parse(&receipt).unwrap().unwrap();
         let deadline = cancel::Deadline::start(timeout);
@@ -3216,6 +3478,8 @@ exit 17
         receipt["launcher"] = json!(config.launcher);
         receipt[crate::job_deadline::FIELD] = json!(1);
         receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
+        receipt[crate::job_timing::FIELD] = json!(true);
+        timing::admit(&mut receipt);
         registry(&config).unwrap().publish(ID, &receipt).unwrap();
 
         let request = json!({"v":1,"op":"cancel","id":ID});
@@ -3234,6 +3498,12 @@ exit 17
         assert!(cancelled["started_ms"].is_null());
         assert!(cancelled["finished_ms"].is_number());
         assert!(cancelled.get("stop_reason").is_none());
+        assert_eq!(cancelled["timing_sensitive"], true);
+        assert!(cancelled["timing"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(Value::is_null));
         assert_eq!(cancelled["invocations"], 0);
         assert!(!control.join("invocations.log").exists());
     }

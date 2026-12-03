@@ -25,14 +25,7 @@ run_pi() {
 
 # Resolve the current main line from the installed catalog without contacting Z.AI.
 catalog="$(run_pi --list-models glm)" || exit 26
-model="$(printf '%s\n' "$catalog" | /usr/bin/perl -ane '
-    next unless @F >= 2 && $F[0] eq "zai" && $F[1] =~ /\Aglm-([0-9]{1,8})\.([0-9]{1,8})\z/;
-    my ($major, $minor) = ($1, $2);
-    if (!defined $model || $major > $max_major || ($major == $max_major && $minor > $max_minor)) {
-        ($model, $max_major, $max_minor) = ($F[1], $major, $minor);
-    }
-    END { exit 1 unless defined $model; print $model }
-')" || exit 26
+model="$(printf '%s\n' "$catalog" | resolve_glm_smoke_model)" || exit 26
 
 printf '%s\n' '{"retry":{"enabled":false,"provider":{"maxRetries":0,"timeoutMs":60000}}}' \
     >"$PI_CODING_AGENT_DIR/settings.json" || exit 24

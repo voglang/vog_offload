@@ -146,6 +146,12 @@ from execution time, the number of other tracked executions at start,
 and whether another execution overlapped later. Mark unknown coverage
 explicitly. A zero count covers the worker's own registry only.
 
+The start count includes already executing peers. The later-overlap field
+records whether another tracked execution started while the marked job
+was active. Preserve these observations on the job receipt after cleanup.
+Expose aggregate measurements and keep peer identifiers, owners and
+topics private.
+
 ### Deferred quiet-start queue
 
 Revisit a bounded wait for quiet if the receipts show that contention
@@ -398,8 +404,10 @@ jobs before using this approach in a paid run.
 
 - In v1, the authenticated submitter can explicitly cancel a job it
   submitted. A staged job terminates without dispatch. For a running job,
-  the worker records `cancelling` before its controller stops the job's
-  process group. Status and cursor-based watch expose the resulting
+  the worker records `cancelling` before its controller stops the job.
+  On macOS, the controller covers all process groups in the launch
+  session. On Linux, it covers the launcher's process group.
+  Status and cursor-based watch expose the resulting
   terminal state. A retry returns the recorded outcome. Cancellation
   preserves diagnostic evidence and the workspace until explicit cleanup.
 - The owner can explicitly discard a completed, failed snapshot's
@@ -643,6 +651,9 @@ voff smoke lifecycle --host FGX
 voff smoke isolation --host FGX
 voff smoke watch --host FGX
 voff smoke cancel --host FGX
+voff smoke cancel --provider claude --host FGX
+voff smoke cancel --provider glm --host FGX
+voff smoke cancel --provider codex --host FGX
 voff smoke claude --host FGX
 voff smoke glm --host FGX
 voff smoke codex --host FGX

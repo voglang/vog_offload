@@ -53,6 +53,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff smoke lifecycle` | Run the lifecycle check on its own. |
 | Submitter | `voff smoke watch` | Check live job activity and recover both a success and a failure on reconnect. |
 | Submitter | `voff smoke cancel` | Cancel a running STANDARD job and verify its child stops while a sibling finishes. |
+| Submitter | `voff smoke cancel --provider claude` | Test cancellation through a configured LLM broker. Select `claude`, `glm`, or `codex`. |
 | Submitter | `voff smoke claude` | Send a small Claude request through the worker broker and verify its response. |
 | Submitter | `voff smoke codex` | Qualify the worker’s Codex subscription route with a focused request. |
 | Submitter | `voff smoke glm` | Send one request through the Pi/Z.ai broker and verify the response and model. |
@@ -93,6 +94,27 @@ The stage command returns a JSON receipt. To remove an unlaunched snapshot, run
 
 ## Execute and collect
 
+With voff 0.2.0 on the submitter and worker, use
+`voff exec "$job" --timing-sensitive -- PROGRAM ARG...` to record
+contention during a benchmark. The flag records an observation of the
+worker's own jobs. It starts the job without waiting for the machine
+to go quiet. External activity, including jobs from other offload tools,
+falls outside that observation.
+
+For a marked job, status and watch receipts include `timing_sensitive: true`
+and a `timing` object:
+
+| Field | Meaning |
+|---|---|
+| `admission_wait_ms` | Elapsed time from acceptance to launcher start. |
+| `execution_ms` | Elapsed time from launch until the worker observed execution stop. |
+| `other_executions_at_start` | Number of other tracked jobs executing at launch, including unmarked jobs. |
+| `later_overlap` | Whether another tracked job started during this execution. |
+
+A field is `null` while its result is pending or when the worker lacks
+enough evidence. For a run with no observed overlap, look for both a
+start count of zero and `later_overlap: false`.
+
 With voff 0.1.46 on the submitter and worker, you can retrieve a single
 file when a job exits before writing all its outputs. For example, to
 inspect a failed proof-room run:
@@ -120,8 +142,8 @@ With voff 0.1.43 on the submitter and worker, `voff exec` runs until the
 job finishes or you cancel it. To set a deadline on any STANDARD or LLM
 job, pass `--timeout-seconds 7200` for two hours, for example. Omit the
 flag or pass `--timeout-seconds none` for unlimited runtime. The duration
-starts at launch and is bound to the job ID. On expiry the worker stops
-the managed process group and records `stop_reason: "timeout"`.
+starts at launch and is bound to the job ID. On expiry the worker uses
+its cancellation mechanism and records `stop_reason: "timeout"`.
 
 The STANDARD default and the Claude LLM profile both use nono's
 `homebrew_macos` group. On Apple Silicon this gives jobs read access to
@@ -149,9 +171,10 @@ A staged job becomes `cancelled` immediately. For a running job,
 saved cursor. If completion won the race, the receipt shows `completed`.
 After a disconnect you can safely repeat the cancellation.
 
-The controller stops the launcher and children in its process group.
-A child that starts another process group can survive cancellation. This
-can happen with a timeout wrapper as well as a daemon.
+On macOS, the 0.2.0 worker stops processes in the job's launch session,
+including tool children that create a separate process group inside it.
+A daemon that creates a new session can survive. On Linux, the controller
+stops the launcher's process group.
 If the controller cannot verify shutdown or the job's output pipes stay
 open after shutdown, the worker reports `uncertain`.
 
@@ -272,8 +295,8 @@ voff smoke claude --host FGX
 
 The smoke expects `PONG` and records the model reported by Claude.
 A full `voff smoke` also exercises Claude when the worker advertises
-the route to that submitter. A focused lifecycle, isolation, watch, or cancellation
-check makes zero model requests.
+the route to that submitter. Lifecycle, isolation, watch and the default
+STANDARD cancellation check make zero model requests.
 
 For a staged job, specify the provider at dispatch. The job can invoke
 the native `claude` CLI from its staged script.
@@ -612,8 +635,9 @@ to itself, run:
 voff smoke
 ```
 
-The suite runs lifecycle, isolation, watch and cancellation. It also makes one live request for each configured Claude, GLM or Codex
-route available to this submitter.
+The suite runs lifecycle, isolation, watch and STANDARD cancellation.
+For each configured Claude, GLM or Codex route available to this submitter,
+it also runs a live provider check and a separate live cancellation check.
 Select one check with `voff smoke lifecycle`, `voff smoke isolation`,
 `voff smoke watch`, `voff smoke cancel`, `voff smoke claude`, `voff smoke glm`, or `voff smoke codex`.
 With multiple paired workers, add `--host NAME`.
@@ -627,6 +651,15 @@ The cancellation check starts two STANDARD jobs. After a child reports
 that it is running, the submitter cancels its job and retries over a fresh
 connection. The check verifies the cancelled job's logs and the sibling's
 output, then discards the cancelled workspace and cleans the sibling.
+
+To check a broker, run `voff smoke cancel --provider claude --host FGX`,
+substituting `glm` or `codex` for the other routes. This makes a real
+model request. Claude and GLM invoke a shell tool. Codex invokes a local
+MCP tool with no arguments that starts the same test child. The child
+writes its job ID and readiness time to a
+declared file. After cancellation, the submitter retrieves that file
+and checks that the child never wrote its delayed second marker. The
+sibling must finish, and a reconnect must recover the cancellation.
 
 The isolation check stages two disposable STANDARD jobs. Each job and a
 child process read an allowed workspace marker, then attempt reads of a

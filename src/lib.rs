@@ -6,6 +6,7 @@ mod enrollment_interface;
 mod enrollment_network;
 mod enrollment_server;
 mod job_deadline;
+mod job_timing;
 mod local_address;
 mod nono_ssh;
 mod proof_room;
@@ -50,6 +51,7 @@ On the submitter
   voff retrieve JOB_ID RELPATH --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+  voff smoke cancel --provider claude|glm|codex [--host NAME] [--config CLIENT.json]
 
 On the worker as administrator
   sudo voff worker provision [--name NAME] [--nono PATH] [--claude | --claude-token-file FILE] [--glm | --glm-key-file FILE] [--codex] [--preview]
@@ -87,12 +89,14 @@ Internal worker endpoint
 
 const SMOKE_USAGE: &str = "\
 Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
+       voff smoke cancel --provider claude|glm|codex [--host NAME] [--config CLIENT.json]
 
 Omit the group to run the full suite. Lifecycle runs two synthetic builds
 and checks reconnect, collection and cleanup. Isolation runs two synthetic
 STANDARD jobs that check workspace access and denial of protected reads by a job and its child.
 Watch checks live activity and recovers two jobs' exits from a saved cursor.
 Cancel checks cancellation of a running job, retry, watch, and discard.
+Use --provider with cancel to stop a running child invoked through a model route.
 Claude, GLM and Codex each send a small request through the selected broker
 and verify the reply and credential isolation. The full suite checks each
 route the worker offers you.
@@ -145,14 +149,15 @@ Use a new job ID to stage another snapshot.
 const EXEC_USAGE: &str = "\
 Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
                  [--mode standard|llm] [--provider claude|glm|codex]
+                 [--timing-sensitive]
                  [--timeout-seconds N|none] [--output RELPATH]... -- PROGRAM [ARG...]
        voff exec JOB_ID [--host NAME] [--config CLIENT.json]
                  --mode llm --provider claude --proof-room
-                 [--timeout-seconds N|none] [--prover-timeout-seconds N]
+                 [--timing-sensitive] [--timeout-seconds N|none] [--prover-timeout-seconds N]
                  --output RELPATH [--output RELPATH]...
        voff exec JOB_ID [--host NAME] [--config CLIENT.json]
                  --mode llm --provider claude --proof-room-qualification
-                 [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
+                 [--timing-sensitive] [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
 
 Run a staged snapshot and print the worker's accepted job receipt. Standard mode
 is the default. Use --mode llm with --provider claude, glm or codex to select
@@ -160,6 +165,7 @@ that worker broker.
 LLM execution requires worker support and an explicit grant.
 By default jobs run without a deadline, equivalent to --timeout-seconds none.
 Specify a positive integer to give the worker a job deadline in seconds.
+--timing-sensitive records contention observed among jobs tracked by the worker.
 --proof-room runs the worker's fixed Claude proof-room launcher. Supply at
 least one --output in room/ or harness/events.jsonl and omit program arguments
 and the -- separator.
@@ -169,7 +175,7 @@ It starts when Claude is ready for the prompt. Omit --timeout-seconds or use
 --proof-room-qualification selects the worker's synthetic qualification run.
 It can also collect harness/qualification.json.
 Repeat the same job ID and request after a lost reply. The worker rejects a
-different route, proof-room option, deadline, command or output list for the same execution.
+different route, proof-room option, deadline, timing intent, command or output list for the same execution.
 
   voff exec 0123456789abcdef0123456789abcdef --output result.txt -- /bin/cp input.txt result.txt";
 
@@ -322,10 +328,11 @@ struct Options<'a> {
     config: Option<&'a Path>,
     host: Option<&'a str>,
     resume: Option<&'a Path>,
+    provider: Option<&'a str>,
 }
 
 fn options(args: &[String], allow_resume: bool) -> Result<Options<'_>, String> {
-    let (mut config, mut host, mut resume) = (None, None, None);
+    let (mut config, mut host, mut resume, mut provider) = (None, None, None, None);
     let usage = if allow_resume { SMOKE_USAGE } else { USAGE };
     let (pairs, remainder) = args.as_chunks::<2>();
     if !remainder.is_empty() {
@@ -336,6 +343,7 @@ fn options(args: &[String], allow_resume: bool) -> Result<Options<'_>, String> {
             "--config" => once(&mut config, value, flag)?,
             "--host" => once(&mut host, value, flag)?,
             "--resume" if allow_resume => once(&mut resume, value, flag)?,
+            "--provider" if allow_resume => once(&mut provider, value, flag)?,
             _ => return Err(format!("unknown option {flag}\n{usage}")),
         }
     }
@@ -343,6 +351,7 @@ fn options(args: &[String], allow_resume: bool) -> Result<Options<'_>, String> {
         config: config.map(Path::new),
         host,
         resume: resume.map(Path::new),
+        provider,
     })
 }
 
@@ -443,9 +452,16 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     let mut proof_room = None;
     let mut timeout = None;
     let mut prover_timeout = None;
+    let mut timing_sensitive = false;
     let mut outputs = Vec::new();
     let mut options = options.iter();
     while let Some(flag) = options.next() {
+        if flag == "--timing-sensitive" {
+            if std::mem::replace(&mut timing_sensitive, true) {
+                return Err("specify --timing-sensitive only once".into());
+            }
+            continue;
+        }
         if matches!(flag.as_str(), "--proof-room" | "--proof-room-qualification") {
             let selection = if flag == "--proof-room" {
                 ProofRoom::Run
@@ -497,6 +513,7 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
             proof_room,
             timeout,
             prover_timeout,
+            timing_sensitive,
         },
     )?;
     client::execution::execute(config.map(Path::new), host, request)
@@ -582,6 +599,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-prover-timeout"
                     | "__check-proof-room-handback"
                     | "__check-retrieve-output"
+                    | "__check-timing-sensitive"
             ) =>
         {
             return Ok(())
@@ -686,7 +704,15 @@ fn run(args: &[String]) -> Result<(), String> {
                 if group.is_some_and(|group| group != "lifecycle") && args.resume.is_some() {
                     return Err("--resume is only available for lifecycle smoke".into());
                 }
-                return client::smoke(args.config, args.host, args.resume, group);
+                if let Some(provider) = args.provider {
+                    if group != Some("cancel") {
+                        return Err("--provider is only available for cancellation smoke".into());
+                    }
+                    if !matches!(provider, "claude" | "glm" | "codex") {
+                        return Err("--provider must be claude, glm or codex".into());
+                    }
+                }
+                return client::smoke(args.config, args.host, args.resume, group, args.provider);
             }
         }
         [cmd, arg] if (cmd == "jobs" || cmd == "status") && is_help(arg) => {
@@ -993,6 +1019,17 @@ mod tests {
                 "separate the command with --",
             ),
             (vec!["exec", id, "--"], "supply a program"),
+            (
+                vec![
+                    "exec",
+                    id,
+                    "--timing-sensitive",
+                    "--timing-sensitive",
+                    "--",
+                    "/bin/true",
+                ],
+                "specify --timing-sensitive only once",
+            ),
             (vec!["cancel"], "missing JOB_ID"),
             (
                 vec!["cancel", "invalid", "--config", "/missing"],

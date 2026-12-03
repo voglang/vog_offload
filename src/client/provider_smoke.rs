@@ -36,6 +36,7 @@ pub(super) const GLM: Provider = Provider {
     deadline: DEADLINE,
     script: concat!(
         include_str!("provider_smoke_capture.sh"),
+        include_str!("provider_smoke_models.sh"),
         include_str!("glm_smoke.sh"),
     ),
 };
@@ -50,17 +51,44 @@ pub(super) const CODEX: Provider = Provider {
     credential_option: None,
     // Includes the trusted refresh, the offline catalog lookup and inference.
     deadline: Duration::from_secs(240),
-    script: include_str!("codex_smoke.sh"),
+    script: concat!(
+        include_str!("provider_smoke_models.sh"),
+        include_str!("codex_smoke.sh"),
+    ),
 };
 
 #[derive(Clone, Copy)]
 pub(super) struct Provider {
-    id: &'static str,
-    name: &'static str,
+    pub(super) id: &'static str,
+    pub(super) name: &'static str,
     credentials: &'static [&'static str],
     credential_option: Option<&'static str>,
-    deadline: Duration,
+    pub(super) deadline: Duration,
     script: &'static str,
+}
+
+pub(super) const CANCELLATION_CHILD: &str = include_str!("provider_cancel_child.sh");
+pub(super) const CANCELLATION_CODEX_TOOL: &str = include_str!("provider_cancel_codex_tool.pl");
+
+pub(super) fn cancellation_script(provider: Provider) -> &'static str {
+    match provider.id {
+        "claude" => concat!(
+            "provider=claude\n",
+            include_str!("provider_smoke_models.sh"),
+            include_str!("provider_cancel.sh"),
+        ),
+        "glm" => concat!(
+            "provider=glm\n",
+            include_str!("provider_smoke_models.sh"),
+            include_str!("provider_cancel.sh"),
+        ),
+        "codex" => concat!(
+            "provider=codex\n",
+            include_str!("provider_smoke_models.sh"),
+            include_str!("provider_cancel.sh"),
+        ),
+        _ => unreachable!("unsupported provider smoke fixture"),
+    }
 }
 
 const CLAUDE_SCRIPT: &str = concat!(
@@ -227,25 +255,20 @@ fn available(identity: &Value, provider: Provider) -> Result<bool, String> {
     Ok(providers.iter().any(|value| value == provider.id))
 }
 
-fn run_with(
+pub(super) fn check_available(
     provider: Provider,
-    settings: Configured,
-    config: Option<&Path>,
+    route: &Route,
     requested: bool,
-    mut command: impl FnMut(&Route) -> Command,
-) -> Result<Option<(PathBuf, String)>, String> {
-    let start = Instant::now();
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Option<String>, String> {
     let name = provider.name;
-    let identity = execution::control(
-        &settings.route,
-        json!({"v":1, "op":"check"}),
-        VIEW_LIMIT,
-        &mut command,
-    )
-    .map_err(|_| {
-        format!("Could not check {name} availability on the selected worker. Check voff status.")
-    })?;
-    check_identity(&identity, &settings.route, None)?;
+    let identity = execution::control(route, json!({"v":1, "op":"check"}), VIEW_LIMIT, command)
+        .map_err(|_| {
+            format!(
+                "Could not check {name} availability on the selected worker. Check voff status."
+            )
+        })?;
+    check_identity(&identity, route, None)?;
     if !available(&identity, provider)? {
         return if requested {
             let import = provider
@@ -263,6 +286,22 @@ fn run_with(
             Ok(None)
         };
     }
+    Ok(identity["submitter"].as_str().map(str::to_owned))
+}
+
+fn run_with(
+    provider: Provider,
+    settings: Configured,
+    config: Option<&Path>,
+    requested: bool,
+    mut command: impl FnMut(&Route) -> Command,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let start = Instant::now();
+    let name = provider.name;
+    let Some(submitter) = check_available(provider, &settings.route, requested, &mut command)?
+    else {
+        return Ok(None);
+    };
     let state = storage_root(&settings.state_dir, "smoke", true)?
         .ok_or("configured smoke state directory is missing")?
         .join(random_id()?);
@@ -273,10 +312,7 @@ fn run_with(
         selection: provider.id,
         host: settings.host,
         route: settings.route,
-        submitter: identity["submitter"]
-            .as_str()
-            .expect("validated submitter")
-            .to_owned(),
+        submitter,
         started_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -703,6 +739,123 @@ mod tests {
         assert!(error.contains("--mode llm"), "{error}");
         assert_eq!(checks, 6);
         assert!(!temp.0.join("state").exists());
+    }
+
+    #[test]
+    fn cancellation_fixture_requires_a_live_tool_child_and_keeps_provider_streams_private() {
+        const ID: &str = "b0123456789abcdef0123456789abcde";
+        for provider in [CLAUDE, GLM, CODEX] {
+            let temp = Temp::new();
+            fs::write(temp.0.join("job.sh"), cancellation_script(provider)).unwrap();
+            fs::write(temp.0.join("child.sh"), CANCELLATION_CHILD).unwrap();
+            if provider.id == "codex" {
+                fs::write(temp.0.join("codex-tool.pl"), CANCELLATION_CODEX_TOOL).unwrap();
+            }
+            fs::create_dir(temp.0.join("agent")).unwrap();
+            let cli = temp.0.join(provider.id);
+            fs::write(
+                &cli,
+                r#"#!/bin/sh
+case "$*" in
+    *'--list-models glm')
+        printf '%s\n' 'zai glm-5.10' 'zai glm-6.2-flash'
+        exit 0 ;;
+    'debug models')
+        printf '%s\n' '{"models":[{"slug":"gpt-6.12-astra","priority":1},{"slug":"gpt-7.8-sol","priority":0}]}'
+        exit 0 ;;
+    *'--model fable '*|*'--model glm-5.10 '*|*'--model gpt-6.12-astra '*) ;;
+    *) exit 10 ;;
+esac
+printf '%s\n' "$PRIVATE_CANARY"
+printf '%s\n' "$PRIVATE_CANARY" >&2
+if [ "${0##*/}" = codex ]; then
+    case "$*" in
+        *'--sandbox workspace-write --disable shell_tool --disable unified_exec'*' Call the run_child tool from the cancellation_fixture MCP server'*) ;;
+        *) exit 11 ;;
+    esac
+    printf '%s\n' '{"type":"thread.started"}'
+    printf '%s\n' '{"id":1,"method":"tools/list"}' | /usr/bin/perl ./codex-tool.pl || exit 12
+    if [ "$RUN_TOOL" = no ]; then
+        exit 0
+    fi
+    printf '%s\n' '{"type":"item.started","item":{"type":"mcp_tool_call","server":"cancellation_fixture","tool":"run_child"}}'
+    if [ "$RUN_TOOL" = denied ]; then
+        printf '%s\n' '{"id":2,"method":"tools/call","params":{"name":"run_child","arguments":{"command":"unexpected"}}}' | /usr/bin/perl ./codex-tool.pl || exit 12
+        printf '%s\n' '{"type":"item.completed","item":{"type":"mcp_tool_call","server":"cancellation_fixture","tool":"run_child","status":"failed","error":{"message":"Invalid fixture tool arguments. Private output."}}}'
+    else
+        printf '%s\n' '{"id":2,"method":"tools/call","params":{"name":"run_child","arguments":{}}}' | /usr/bin/perl ./codex-tool.pl || exit 12
+        printf '%s\n' '{"type":"item.completed","item":{"type":"mcp_tool_call","server":"cancellation_fixture","tool":"run_child","status":"completed"}}'
+    fi
+    exit 0
+fi
+case "$*" in *'exactly /bin/sh ./child.sh'*) ;; *) exit 11 ;; esac
+if [ "$RUN_TOOL" = yes ]; then
+    /bin/sh ./child.sh || exit 12
+fi
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+            let run = |run_tool| {
+                Command::new("/bin/sh")
+                    .args(["job.sh", ID, "1"])
+                    .current_dir(&temp.0)
+                    .env_clear()
+                    .env("PATH", &temp.0)
+                    .env("PI_CODING_AGENT_DIR", temp.0.join("agent"))
+                    .env("RUN_TOOL", run_tool)
+                    .env("PRIVATE_CANARY", format!("ready {ID} 42 1234"))
+                    .output()
+                    .unwrap()
+            };
+            let prose = run("no");
+            assert!(!prose.status.success(), "{}", provider.id);
+            assert!(prose.stdout.is_empty());
+            let expected = if provider.id == "codex" {
+                concat!(
+                    "codex cancellation fixture: no fixture tool call observed (started=0 completed=0 failed=0)\n",
+                    "codex cancellation fixture: provider exited before child readiness\n",
+                )
+                .to_owned()
+            } else {
+                format!(
+                    "{} cancellation fixture: provider returned without starting the tool child\n",
+                    provider.id
+                )
+            };
+            assert_eq!(String::from_utf8(prose.stderr).unwrap(), expected);
+            let progress = temp.0.join("progress.txt");
+            assert!(!progress.exists());
+            if provider.id == "codex" {
+                let denied = run("denied");
+                assert!(!denied.status.success());
+                assert!(denied.stdout.is_empty());
+                assert_eq!(
+                    String::from_utf8(denied.stderr).unwrap(),
+                    concat!(
+                        "codex cancellation fixture: fixture tool arguments were rejected (started=1 completed=1 failed=1)\n",
+                        "codex cancellation fixture: provider exited before child readiness\n",
+                    )
+                );
+                assert!(!progress.exists());
+            }
+
+            let tool = run("yes");
+            assert!(tool.status.success(), "{}: {tool:?}", provider.id);
+            assert!(tool.stderr.is_empty());
+            let log = String::from_utf8(tool.stdout).unwrap();
+            let witness = fs::read_to_string(progress).unwrap();
+            let (ready, late) = witness.split_once('\n').unwrap();
+            assert_eq!(log, format!("{ready}\n"));
+            let ready: Vec<_> = ready.split(' ').collect();
+            let late: Vec<_> = late.strip_suffix('\n').unwrap().split(' ').collect();
+            assert_eq!(ready.len(), 4);
+            assert_eq!(late.len(), 4);
+            assert_eq!(&ready[..2], ["ready", ID]);
+            assert_eq!(&late[..3], ["late", ID, ready[2]]);
+            assert!(ready[2].parse::<u32>().unwrap() > 1);
+            assert!(late[3].parse::<u64>().unwrap() >= ready[3].parse::<u64>().unwrap() + 1000);
+        }
     }
 
     fn script_command(root: &Path, credential: &Path) -> Command {

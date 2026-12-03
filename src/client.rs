@@ -1286,12 +1286,27 @@ pub fn smoke(
     host: Option<&str>,
     resume: Option<&Path>,
     group: Option<&str>,
+    provider: Option<&str>,
 ) -> Result<(), String> {
     let settings = resolve_config(config, host)?;
+    let providers = [
+        provider_smoke::CLAUDE,
+        provider_smoke::GLM,
+        provider_smoke::CODEX,
+    ];
     match group {
         Some("isolation") => isolation::smoke(settings, config),
         Some("watch") => watch_smoke::smoke(settings, config),
-        Some("cancel") => cancel_smoke::smoke(settings, config),
+        Some("cancel") => match provider {
+            Some(id) => {
+                let provider = providers
+                    .into_iter()
+                    .find(|provider| provider.id == id)
+                    .ok_or("cancellation smoke provider must be claude, glm or codex")?;
+                cancel_smoke::smoke_provider(provider, settings, config, true)
+            }
+            None => cancel_smoke::smoke(settings, config),
+        },
         Some("claude") => provider_smoke::smoke(provider_smoke::CLAUDE, settings, config, true),
         Some("glm") => provider_smoke::smoke(provider_smoke::GLM, settings, config, true),
         Some("codex") => provider_smoke::smoke(provider_smoke::CODEX, settings, config, true),
@@ -1305,8 +1320,9 @@ pub fn smoke(
             let claude =
                 provider_smoke::smoke(provider_smoke::CLAUDE, settings.clone(), config, false);
             let glm = provider_smoke::smoke(provider_smoke::GLM, settings.clone(), config, false);
-            let codex = provider_smoke::smoke(provider_smoke::CODEX, settings, config, false);
-            let errors: Vec<_> = [
+            let codex =
+                provider_smoke::smoke(provider_smoke::CODEX, settings.clone(), config, false);
+            let mut errors: Vec<_> = [
                 ("Lifecycle", lifecycle),
                 ("Isolation", isolation),
                 ("Watch", watch),
@@ -1322,6 +1338,16 @@ pub fn smoke(
                     .map(|error| format!("{check} smoke failed. {error}"))
             })
             .collect();
+            for provider in providers {
+                if let Err(error) =
+                    cancel_smoke::smoke_provider(provider, settings.clone(), config, false)
+                {
+                    errors.push(format!(
+                        "{} cancellation smoke failed. {error}",
+                        provider.name
+                    ));
+                }
+            }
             if errors.is_empty() {
                 Ok(())
             } else {
@@ -1445,6 +1471,7 @@ fn public_job(
     view.insert("activity".into(), status::public_activity(value)?);
     let mut view = Value::Object(view);
     prover_status.expose(&mut view);
+    crate::job_timing::expose(crate::job_timing::read(value)?, &mut view);
     if value["stop_reason"] == "prover_timeout" {
         view["stop_reason"] = json!("prover_timeout");
     }

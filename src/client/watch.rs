@@ -86,6 +86,7 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
         "observed_ms": observed_ms, "exit_code": exit_code, "signal": signal,
     });
     prover_status.expose(&mut view);
+    crate::job_timing::expose(crate::job_timing::read(event)?, &mut view);
     if prover_timeout {
         view["stop_reason"] = json!("prover_timeout");
     }

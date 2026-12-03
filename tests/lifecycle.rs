@@ -432,13 +432,21 @@ exec 3>processes
 case "$1" in
 cancel)
     printf 'primary started\n'
+    printf '%s\n' "$$" > launcher
     # The child's lifetime does not keep the controller's log streams open.
     /bin/sh "$0" child </dev/null >/dev/null 2>&1 &
-    wait "$!"
+    child=$!
+    if [ "$2" = with-other-group ]; then
+        /usr/bin/perl -MPOSIX -e '
+            defined POSIX::setpgid(0, 0) or die "create auxiliary group: $!";
+            exec "/bin/sh", @ARGV or die "start auxiliary child: $!";
+        ' "$0" auxiliary </dev/null >/dev/null 2>&1 &
+    fi
+    wait "$child"
     ;;
-child)
-    trap 'printf "received TERM\n" >> child-term' TERM
-    : > child-ready
+child|auxiliary)
+    trap 'printf "received TERM\n" >> "$1-term"' TERM
+    printf '%s\n' "$$" > "$1-ready"
     remaining=600
     while [ -d "$PWD" ] && [ "$remaining" -gt 0 ]; do
         /bin/sleep 0.05 || :
@@ -464,18 +472,46 @@ esac
     stage_task(&owner, SECOND, script);
     let mut cancelled_processes = process_pipe(&workspace);
     let mut sibling_processes = process_pipe(&sibling);
+    #[cfg(target_os = "macos")]
+    let with_other_group =
+        !unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) }
+            .is_null();
+    #[cfg(not(target_os = "macos"))]
+    let with_other_group = false;
+    let grouping = if with_other_group {
+        "with-other-group"
+    } else {
+        "main-group"
+    };
     for (id, role) in [(FIRST, "cancel"), (SECOND, "sibling")] {
         let execution = rpc(
             &owner,
             json!({"v":1,"op":"exec-snapshot","id":id,
-            "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task",role],"outputs":["result.txt"]}),
+            "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task",role,grouping],"outputs":["result.txt"]}),
         );
         assert_eq!(execution["state"], "running", "{execution}");
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !workspace.join("child-ready").exists() || !pipe_has_writer(&mut sibling_processes) {
+    while !workspace.join("child-ready").exists()
+        || with_other_group && !workspace.join("auxiliary-ready").exists()
+        || !pipe_has_writer(&mut sibling_processes)
+    {
         assert!(Instant::now() < deadline, "workloads did not start");
         sleep(Duration::from_millis(20));
+    }
+    if with_other_group {
+        let pid_from = |name| {
+            fs::read_to_string(workspace.join(name))
+                .unwrap()
+                .trim()
+                .parse::<libc::pid_t>()
+                .unwrap()
+        };
+        let leader = pid_from("launcher");
+        let auxiliary = pid_from("auxiliary-ready");
+        assert_ne!(auxiliary, leader);
+        assert_eq!(unsafe { libc::getpgid(auxiliary) }, auxiliary);
+        assert_eq!(unsafe { libc::getsid(auxiliary) }, leader);
     }
     assert!(pipe_has_writer(&mut cancelled_processes));
     let baseline = rpc(&owner, json!({"v":1,"op":"watch"}));
@@ -496,14 +532,20 @@ esac
     // The cancel reply is lost. Let both controllers finish before reconnecting.
     let cancelled = wait_for_receipt(&state, FIRST, "cancelled");
     assert_eq!(cancelled["invocations"], 1, "{cancelled}");
-    assert_eq!(
-        fs::read_to_string(workspace.join("child-term")).unwrap(),
-        "received TERM\n"
-    );
     assert!(
         !pipe_has_writer(&mut cancelled_processes),
         "a cancelled workload process is still running"
     );
+    assert_eq!(
+        fs::read_to_string(workspace.join("child-term")).unwrap(),
+        "received TERM\n"
+    );
+    if with_other_group {
+        assert_eq!(
+            fs::read_to_string(workspace.join("auxiliary-term")).unwrap(),
+            "received TERM\n"
+        );
+    }
     assert!(
         pipe_has_writer(&mut sibling_processes),
         "cancellation stopped the sibling job"
@@ -1092,6 +1134,7 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
             "Usage: voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex]",
             "full suite",
             "Cancel checks cancellation of a running job",
+            "voff smoke cancel --provider claude|glm|codex",
             "--host NAME",
             "--config CLIENT.json",
             "--resume RECEIPT",
@@ -1119,6 +1162,65 @@ fn smoke_help_describes_all_forms_and_rejects_unimplemented_groups() {
             .unwrap();
         assert!(!result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stderr).contains("only available for lifecycle"));
+    }
+}
+
+#[test]
+fn smoke_provider_option_selects_only_cancellation() {
+    let fixture = Fixture::new();
+    let config = fixture.write(
+        "client.json",
+        &json!({"state_dir":fixture.0.join("state"),
+        "artifact_dir":fixture.0.join("data"),
+        "hosts":{"fixture":{"ssh_alias":"test-alias","worker":"test-worker","account":"fixture"}}})
+        .to_string(),
+        0o600,
+    );
+    for provider in ["claude", "glm", "codex"] {
+        let result = Command::new(binary())
+            .args([
+                "smoke",
+                "cancel",
+                "--provider",
+                provider,
+                "--host",
+                "absent",
+                "--config",
+            ])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unknown configured worker"));
+    }
+    for (args, error) in [
+        (
+            &["--provider", "claude"][..],
+            "--provider is only available for cancellation smoke",
+        ),
+        (
+            &["glm", "--provider", "glm"][..],
+            "--provider is only available for cancellation smoke",
+        ),
+        (
+            &["cancel", "--provider", "invalid"][..],
+            "--provider must be claude, glm or codex",
+        ),
+        (
+            &["cancel", "--provider", "glm", "--provider", "claude"][..],
+            "empty or repeated --provider",
+        ),
+    ] {
+        let result = Command::new(binary())
+            .arg("smoke")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(error),
+            "{result:?}"
+        );
     }
 }
 
