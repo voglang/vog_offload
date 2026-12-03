@@ -319,3 +319,57 @@ cost if repeated restaging of large inputs becomes common. Deadline accounting
 across worker sleep needs a specific clock requirement before changing it.
 A deliberately detached new session falls outside the current macOS session
 guarantee; revisit containment if a real tool needs that behavior.
+
+### Closing Claude independent pass
+
+Claude Fable 5.2 at high effort reviewed `3a8d6cf` through read-only
+tools on FGX, job `e5510cebfb464e50a960ab4f892e8140`. It verified the
+earlier fixes by inspection and found three practical issues. All three
+are accepted-fixed in `5a6f841`.
+
+1. **A stale plain discard could delete a timed-out report.** A
+   submitter could retry disposal intended for an unlaunched job after
+   the worker had run it and reached its runtime deadline. The synthetic
+   fixture reproduced the deletion. Plain discard now refuses the
+   worker-stopped job before recording disposal intent. Retrieve any
+   declared partial outputs, then use explicit failed discard. Existing
+   confirmed cleanup remains replayable.
+2. **A build could strand an inactive workspace by changing its root
+   mode.** A synthetic fixture reproduced the refusal after a change
+   to 0755. For an owned, identity-matched directory, the worker can
+   now restore private mode on the opened root when the only additional
+   bits are read/search permissions. Shared-write permissions and
+   replacement roots still require inspection. The fixture exercises
+   the worker behavior; no deployed model was asked to change permissions.
+3. **A relay refused a valid timing-sensitive dispatch.** The relay now
+   accepts the same boolean as the worker for STANDARD and LLM exec;
+   unrelated operations and malformed values remain rejected.
+
+Fable inspected the fixes in a separate disposition audit at `5a6f841`,
+job `596c887cb2ba4a82a86261cd9e3808a9`. It marked all three resolved,
+retaining the shared-write directory limit and pointing out missing
+direct discard coverage. Both Fable reports were collected and the
+review jobs cleaned. The lead pinned each source archive to its commit;
+the reviewer received a source tree without Git metadata.
+
+Two additional tests now exercise discard directly on a manually cancelled
+job with a 0755 workspace and a failed job with a 0750 workspace.
+Both passed. The full macOS Rust suite passed 443 tests with four
+ignored before these test-only additions. The library and lifecycle
+suites passed again afterward. The sandbox skipped private Unix socket
+binding. The worker on FGX still runs the original 0.2.1 build.
+
+### Remaining priorities
+
+The two practical recovery policies from GLM are open: explicit
+abandonment of an exit-zero job with an incomplete handback, and
+diagnostic copying or retirement of an uncertain job when its writer
+may still be alive. Local recovery from a malformed stored receipt that
+blocks a watch page or listing also remains open from the prior review.
+
+Reference backlog from the closing pass: a large interrupted download
+restarts at the beginning; abrupt submitter termination can leave private
+partial files; a slow large upload may exceed the relay time allowance.
+Simultaneous collection can require retry on a job lock. A future
+worker boot identity could aid investigation after reboot. These did
+not block the small-deployment review.

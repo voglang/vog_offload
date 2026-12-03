@@ -247,6 +247,13 @@ If a STANDARD job exits zero with a missing declared output, retrieve
 the other declared files you need. The CLI currently retains that
 unsealed workspace even after retrieval.
 
+If handback reports an unsafe workspace directory, inspect it on the
+worker. voff can restore an inactive, identity-matched root to `0700`
+when a build added only group or other read/search permissions. Shared
+write access requires administrator inspection. Check the job's state,
+the workspace identity and ownership, and the contents before restoring
+private permissions on that root and retrying handback.
+
 ### Provision the pinned Vog build tools on macOS
 
 For GROUND-5 native builds on FGX, run these commands from the voff

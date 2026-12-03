@@ -2543,6 +2543,36 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_discard_removes_an_owned_workspace_with_broadened_mode() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        receipt["state"] = json!("cancelled");
+        receipt["cancel_requested_ms"] = json!(101);
+        write_receipt(&config.control(ID), &receipt).unwrap();
+        let workspace = config.workspace(ID);
+        fs::write(workspace.join("output"), b"cancelled output").unwrap();
+        fs::set_permissions(&workspace, Permissions::from_mode(0o755)).unwrap();
+
+        let discard = json!({"v":1,"op":"discard-snapshot","id":ID});
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn failed_discard_removes_an_owned_workspace_with_broadened_mode() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let workspace = config.workspace(ID);
+        fs::write(workspace.join("output"), b"failed output").unwrap();
+        fs::set_permissions(&workspace, Permissions::from_mode(0o750)).unwrap();
+
+        let cleaned = dispatch(&config, &failed_discard_request()).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+        assert!(!workspace.exists());
+    }
+
+    #[test]
     fn handback_refuses_shared_write_permissions_and_workspace_symlinks() {
         let (fixture, config) = Fixture::completed(&["output"]);
         let workspace = config.workspace(ID);
