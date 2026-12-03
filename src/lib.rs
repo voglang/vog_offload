@@ -9,6 +9,7 @@ mod job_deadline;
 mod job_timing;
 mod local_address;
 mod nono_ssh;
+mod not_started;
 mod proof_room;
 mod proof_room_dispatch;
 mod proof_runtime;
@@ -140,7 +141,8 @@ Usage: voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
 
 Remove snapshot files for one of your staged or cancelled jobs and print its
 retained receipt as JSON. Pass --failed to confirm permanent loss of uncollected
-outputs from a completed job with a nonzero exit or signal. The worker keeps its
+files from a verified not_started job or a completed job with a nonzero exit
+or signal. The worker keeps its
 receipt and retained logs. Sealed outputs require voff clean --digest.
 Use a new job ID to stage another snapshot.
 
@@ -600,6 +602,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-proof-room-handback"
                     | "__check-retrieve-output"
                     | "__check-timing-sensitive"
+                    | "__check-not-started"
             ) =>
         {
             return Ok(())

@@ -169,6 +169,8 @@ struct Terminal {
     exit_code: Option<i64>,
     signal: Option<i64>,
     invocations: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_started_reason: Option<crate::not_started::Reason>,
 }
 
 #[derive(Serialize)]
@@ -455,6 +457,7 @@ impl Receipt {
             let state = match status["state"].as_str() {
                 Some("completed") => "completed",
                 Some("uncertain") => "uncertain",
+                Some("not_started") => "not_started",
                 Some("cancelled") => "cancelled",
                 Some("running" | "cancelling") if start.elapsed() < provider.deadline => {
                     thread::sleep(Duration::from_millis(500));
@@ -474,6 +477,7 @@ impl Receipt {
                 exit_code: status["exit_code"].as_i64(),
                 signal: status["signal"].as_i64(),
                 invocations: status["invocations"].as_u64(),
+                not_started_reason: crate::not_started::Reason::read(&status),
             });
         }
     }
@@ -530,6 +534,12 @@ impl Receipt {
 impl Terminal {
     fn verify(&self, provider: Provider) -> Result<(), String> {
         let name = provider.name;
+        if let Some(reason) = self.not_started_reason {
+            return Err(format!(
+                "{name} smoke job did not start. {}",
+                reason.description()
+            ));
+        }
         if self.state != "completed" || self.invocations != Some(1) || self.signal.is_some() {
             return Err(format!(
                 "Worker did not record one completed {name} smoke invocation"

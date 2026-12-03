@@ -167,7 +167,10 @@ returns one page. Save `next_cursor` with the worker and submitter
 identity after durably recording the returned events. Follow
 `has_more` to drain the backlog. Deduplicate notifications by
 `event_id`. Keep the cursor unchanged on a failed call. A `completed`
-event carries the exit code or signal, and an `uncertain` event
-preserves an unknown outcome. Each pre-upgrade job contributes a
+event carries the exit code or signal. With 0.2.1, a `not_started` event
+means the worker verified that the workload never started. Record
+`not_started_reason` with the stage evidence. A retry after fixing the
+cause gets a fresh job ID. An `uncertain` event means the workload may
+have run. Each pre-upgrade job contributes a
 `baseline` with its observed state. The harness owns operator notification
 and acknowledgment.

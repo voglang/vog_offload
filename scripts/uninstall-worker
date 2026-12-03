@@ -908,7 +908,7 @@ job_activity() {
                 printf 'job %s has an uncertain outcome (%s)\n' "${job##*/}" "$job_state"
                 return
                 ;;
-            staged|cancelled|completed|cleaning|cleaned) ;;
+            staged|cancelled|completed|not_started|cleaning|cleaned) ;;
             *) fail "unrecognized job state at $receipt" ;;
         esac
     done

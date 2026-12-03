@@ -163,10 +163,11 @@ fn visit(config: &Config, self_id: &str, mut visit: impl FnMut(&str, &Value) -> 
 }
 
 fn terminal(receipt: &Value) -> bool {
-    matches!(
-        receipt["state"].as_str(),
-        Some("cancelled" | "completed" | "cleaning" | "cleaned")
-    )
+    crate::not_started::Reason::verified_receipt(receipt).is_some()
+        || matches!(
+            receipt["state"].as_str(),
+            Some("cancelled" | "completed" | "cleaning" | "cleaned")
+        )
 }
 
 fn before_launch(receipt: &Value) -> bool {
@@ -184,7 +185,8 @@ fn never_admitted(receipt: &Value) -> bool {
 }
 
 fn known_unstarted(receipt: &Value) -> bool {
-    never_admitted(receipt)
+    crate::not_started::Reason::verified_receipt(receipt).is_some()
+        || never_admitted(receipt)
         || (receipt[CAPABILITY] == true
             && matches!(
                 receipt["state"].as_str(),

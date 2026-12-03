@@ -214,14 +214,16 @@ fn read_stream(control: &Path, receipt: &Value, stream: Stream) -> Result<Value,
         }
         // A missing final count can leave a valid earlier snapshot. Its bytes
         // are useful even when the full-stream total is unavailable.
-        let total = if matches!(
+        let terminal = matches!(
             receipt["state"].as_str(),
             Some("completed" | "cancelled" | "cleaned")
-        ) {
-            let final_count = receipt[stream.receipt_count].as_u64();
-            if final_count.is_some_and(|count| count != total) {
-                return Err("job log snapshot does not match its final byte count".into());
-            }
+        );
+        let not_started = crate::not_started::Reason::verified_receipt(receipt).is_some();
+        let final_count = receipt[stream.receipt_count].as_u64();
+        if (terminal || not_started) && final_count.is_some_and(|count| count != total) {
+            return Err("job log snapshot does not match its final byte count".into());
+        }
+        let total = if terminal && !not_started {
             final_count
         } else {
             Some(total)

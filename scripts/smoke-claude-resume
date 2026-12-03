@@ -134,6 +134,7 @@ def wait_completed(record_dir, job_id, policy_sha256):
         state = status.get("state")
         if state == "completed":
             return status
+        require(state != "not_started", "FGX verified that the workload never started. Inspect the saved status receipt")
         require(state != "uncertain", "FGX reported an uncertain execution outcome")
         require(state == "running", "FGX reported an unexpected execution state")
         time.sleep(min(2, max(0, deadline - time.monotonic())))

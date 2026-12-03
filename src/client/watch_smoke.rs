@@ -471,7 +471,7 @@ impl Receipt {
             let job = &mut self.jobs[index];
             if matches!(
                 view["state"].as_str(),
-                Some("cancelled" | "completed" | "uncertain")
+                Some("cancelled" | "completed" | "uncertain" | "not_started")
             ) {
                 job.terminal = Some(view.clone());
             }
@@ -567,7 +567,7 @@ impl Receipt {
                 if self.jobs.iter().any(|job| event["job_id"] == job.id)
                     && matches!(
                         event["kind"].as_str(),
-                        Some("completed" | "uncertain" | "cancelled")
+                        Some("completed" | "uncertain" | "not_started" | "cancelled")
                     )
                 {
                     if matching

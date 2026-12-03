@@ -499,7 +499,7 @@ def voff(run_dir, run, operation, *arguments, timeout=COMMAND_TIMEOUT):
 
 def failed_terminal(run_dir, run, terminal, offline):
     state = terminal.get("state")
-    if state not in ("completed", "cancelled", "uncertain", "cleaning", "cleaned", "staged"):
+    if state not in ("completed", "cancelled", "uncertain", "not_started", "cleaning", "cleaned", "staged"):
         state = "unknown"
     exit_code, signal, invocations = (terminal.get(key) for key in ("exit_code", "signal", "invocations"))
     native_exit = type(exit_code) is int

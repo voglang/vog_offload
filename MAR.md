@@ -196,3 +196,16 @@ to retire the workspace and forgo uncollected outputs. This records the
 disposition and retains execution and diagnostic evidence. A completed
 seal still requires collection and digest-authorized cleanup. Pre-launch
 rejection and uncertain execution remain separate recovery decisions.
+
+## Follow-up on pre-launch recovery
+
+0.2.1 addresses the closing Claude pass’s second finding. A new
+controller records when execution is still before the launch claim.
+It can publish `not_started` after a verified failure there or after
+the OS reports that spawning the launcher failed. Losing the controller
+around spawn leaves the outcome uncertain. A historical receipt with
+no launch marker retains its original recovery semantics.
+
+The owner can discard a verified `not_started` snapshot with
+`voff discard JOB_ID --failed` and use a fresh job ID for a new attempt.
+The original job ID remains bound to the first dispatch.

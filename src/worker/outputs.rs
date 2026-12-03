@@ -1,8 +1,9 @@
 use super::{
-    cancel, collected, effective_uid, err, field, hex, millis, owned_receipt, private_dir,
-    registry, remove_workspace, result, snapshot, stage_lock, stage_lock_wait, stage_read_lock,
-    sync_dir, Config,
+    cancel, collected, controlled_file, effective_uid, err, field, hex, lease_is_live, millis,
+    owned_receipt, private_dir, registry, remove_workspace, result, snapshot, stage_lock,
+    stage_lock_wait, stage_read_lock, sync_dir, Config,
 };
+use crate::not_started;
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
     add_size, executable, known_failed_outcome, open_optional_regular, open_regular, open_root,
@@ -569,7 +570,7 @@ fn discard_failed(
     id: &str,
     receipt: &mut Value,
 ) -> Result<Value, String> {
-    let required = "failed discard requires a completed snapshot with a known failed outcome";
+    let required = "failed discard requires a verified not_started snapshot or a completed snapshot with a known failed outcome";
     let control = config.control(id);
     if collected(receipt) {
         return Err("collected snapshot outputs require voff clean --digest".into());
@@ -584,14 +585,38 @@ fn discard_failed(
     if !receipt["collected_ms"].is_null() {
         return Err("snapshot receipt records collection without an output digest".into());
     }
-    if !known_failed_outcome(receipt) {
+    let not_started = not_started::Reason::verified_receipt(receipt).is_some();
+    let failed_execution = receipt["state"] != "not_started"
+        && receipt[not_started::FIELD].is_null()
+        && known_failed_outcome(receipt);
+    if !not_started && !failed_execution {
         return Err(required.into());
     }
     if snapshot::discard_pending(config, submitter, id)? {
         return Err("resume ordinary snapshot discard with voff discard JOB_ID".into());
     }
+    // A controller can still be releasing its resources immediately after
+    // it publishes a verified prelaunch failure.
+    let lease = control.join("lease.lock");
+    let _lease = if not_started && receipt["state"] != "cleaned" && snapshot::exists(&lease)? {
+        let lease = controlled_file(&lease, false)?;
+        if lease.metadata().map_err(err)?.nlink() != 1 {
+            return Err("unsafe execution lease".into());
+        }
+        if lease_is_live(&lease).map_err(err)? {
+            return Err(
+                "conflict: the controller still holds the execution lease; retry discard".into(),
+            );
+        }
+        Some(lease)
+    } else {
+        None
+    };
+    if not_started && snapshot::exists(&control.join("invocations.log"))? {
+        return Err("snapshot invocation record contradicts the not_started receipt".into());
+    }
     match receipt["state"].as_str() {
-        Some("completed") if receipt[DISCARDED_FAILED].is_null() => {
+        Some("completed" | "not_started") if receipt[DISCARDED_FAILED].is_null() => {
             snapshot::verify_workspace(config, submitter, id, None)?;
             receipt["state"] = json!("cleaning");
             receipt[DISCARDED_FAILED] = json!(true);
@@ -738,6 +763,18 @@ mod tests {
 
     fn failed_discard_request() -> Value {
         json!({"v":1,"op":"discard-failed-snapshot","id":ID})
+    }
+
+    fn not_started_receipt(config: &Config) -> Value {
+        let mut receipt = owned_receipt(config, OWNER, ID).unwrap();
+        receipt["state"] = json!("running");
+        receipt["accepted_ms"] = json!(100);
+        receipt["mode"] = json!("standard");
+        receipt["signal"] = Value::Null;
+        not_started::admit(&mut receipt);
+        not_started::Reason::ControllerLeaseLost.record(&mut receipt, 123, None);
+        assert!(not_started::Reason::verified_receipt(&receipt).is_some());
+        receipt
     }
 
     fn timeout_receipt(config: &Config) -> Value {
@@ -1426,6 +1463,124 @@ mod tests {
             .unwrap_err()
             .contains("--failed"));
         assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+    }
+
+    #[test]
+    fn not_started_discard_requires_owner_confirmation_and_resumes_with_evidence() {
+        let (fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let incoming = control.join(INCOMING);
+        let mut receipt = not_started_receipt(&config);
+        receipt["stderr_bytes"] = json!(logs::Capture::init(&control, logs::STDERR)
+            .unwrap()
+            .run(b"retained evidence".as_slice())
+            .unwrap());
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("--failed"));
+        let discard = failed_discard_request();
+        assert!(request(&config, "other-owner", ID, &discard)
+            .unwrap_err()
+            .contains("unavailable"));
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        super::super::lock(&lease, true).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("still holds the execution lease"));
+        drop(lease);
+        let invocation = control.join("invocations.log");
+        fs::write(&invocation, b"launcher started\n").unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("invocation record contradicts"));
+        fs::remove_file(invocation).unwrap();
+        assert_eq!(
+            owned_receipt(&config, OWNER, ID).unwrap()["state"],
+            "not_started"
+        );
+        assert!(workspace.is_dir());
+
+        let watch = json!({"v":1,"op":"watch"});
+        let before = dispatch(&config, &watch).unwrap();
+        assert_eq!(
+            before["events"].as_array().unwrap().last().unwrap()["state"],
+            "not_started"
+        );
+        symlink(&fixture.0, &incoming).unwrap();
+        assert!(dispatch(&config, &discard).is_err());
+        let status = json!({"v":1,"op":"status","id":ID});
+        let cleaning = dispatch(&config, &status).unwrap();
+        assert_eq!(cleaning["state"], "cleaning");
+        assert_eq!(cleaning[DISCARDED_FAILED], true);
+        assert!(workspace.is_dir());
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("--failed"));
+
+        fs::remove_file(&incoming).unwrap();
+        snapshot::remove_owned_workspace(&config, OWNER, ID).unwrap();
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+        assert_eq!(cleaned[not_started::FIELD], receipt[not_started::FIELD]);
+        assert_eq!(cleaned["finished_ms"], 123);
+        assert_eq!(cleaned["invocations"], 0);
+        assert!(cleaned["exit_code"].is_null());
+        assert!(cleaned["signal"].is_null());
+        assert!(cleaned["output_manifest_sha256"].is_null());
+        assert!(cleaned["cleaned_ms"].is_u64());
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("--failed"));
+        let logs = dispatch(&config, &json!({"v":1,"op":"logs","id":ID})).unwrap();
+        assert_eq!(logs["stderr"]["text"], "retained evidence");
+        assert!(!workspace.exists());
+
+        let after = dispatch(&config, &watch).unwrap();
+        let before = before["events"].as_array().unwrap();
+        let after = after["events"].as_array().unwrap();
+        assert_eq!(&after[..before.len()], before);
+        let cleanup = &after[before.len()..];
+        assert_eq!(cleanup.len(), 2);
+        assert_eq!(cleanup[0]["state"], "cleaning");
+        assert_eq!(cleanup[1]["state"], "cleaned");
+    }
+
+    #[test]
+    fn failed_discard_refuses_unverified_or_contradictory_not_started_receipts() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        let original = not_started_receipt(&config);
+        let discard = failed_discard_request();
+        for (field, value) in [
+            (not_started::FIELD, Value::Null),
+            (not_started::FIELD, json!("unrecorded")),
+            ("accepted_ms", Value::Null),
+            ("claimed", json!(true)),
+            ("started_ms", json!(101)),
+            ("invocations", json!(1)),
+            ("exit_code", json!(7)),
+            ("signal", json!(9)),
+            (crate::uncertainty::FIELD, json!("controller_lease_lost")),
+            ("state", json!("uncertain")),
+        ] {
+            let mut receipt = original.clone();
+            receipt[field] = value;
+            write_receipt(&control, &receipt).unwrap();
+            assert!(dispatch(&config, &discard).is_err(), "{field}: {receipt}");
+            assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+            assert!(config.workspace(ID).is_dir());
+        }
+        let mut legacy = original;
+        legacy[not_started::FIELD] = Value::Null;
+        legacy["exit_code"] = json!(7);
+        write_receipt(&control, &legacy).unwrap();
+        assert!(dispatch(&config, &discard).is_err());
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), legacy);
+        assert!(config.workspace(ID).is_dir());
     }
 
     #[test]

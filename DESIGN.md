@@ -410,6 +410,13 @@ jobs before using this approach in a paid run.
   Status and cursor-based watch expose the resulting
   terminal state. A retry returns the recorded outcome. Cancellation
   preserves diagnostic evidence and the workspace until explicit cleanup.
+- A worker that proves the workload never started publishes a terminal
+  `not_started` outcome with a public reason and null exit and signal.
+  Once launch may have begun, a lost controller leaves an uncertain
+  outcome. Historical receipts retain their original meaning. Repeating
+  the accepted dispatch returns the recorded outcome. To try again, the
+  submitter stages a fresh job ID. The owner may discard a verified
+  pre-launch failure with `voff discard JOB_ID --failed`.
 - The owner can explicitly discard a completed, failed snapshot's
   uncollected workspace with `voff discard JOB_ID --failed`. This
   requires a known nonzero exit or signal. A sealed output set belongs

@@ -758,6 +758,254 @@ fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
 }
 
 #[test]
+fn verified_spawn_failure_can_be_discarded_and_a_fresh_id_runs_once() {
+    let fixture = Fixture::new();
+    let (state, owner, foreign) = cancellation_worker(&fixture);
+    let missing = format!("/__voff_missing_interpreter_{}", std::process::id());
+    assert!(!Path::new(&missing).exists());
+    fixture.write("launch-standard", &format!("#!{missing}\nexit 99\n"), 0o700);
+    let task = b"printf 'workload ran\n' >> output.txt\n";
+    stage_task(&owner, FIRST, task);
+    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],
+        "outputs":["output.txt"]});
+    endpoint(&owner, &execute, true);
+    wait_for_receipt(&state, FIRST, "not_started");
+    let status = json!({"v":1,"op":"status","id":FIRST});
+    let terminal = rpc(&owner, status.clone());
+    assert_eq!(terminal["state"], "not_started", "{terminal}");
+    assert_eq!(terminal["not_started_reason"], "launcher_start_failed");
+    assert!(terminal["finished_ms"].is_u64(), "{terminal}");
+    assert!(terminal["exit_code"].is_null(), "{terminal}");
+    assert!(terminal["signal"].is_null(), "{terminal}");
+    assert_eq!(terminal["invocations"], 0, "{terminal}");
+    let workspace = state.join("workspaces").join(FIRST);
+    assert!(!workspace.join("output.txt").exists());
+    let logs = json!({"v":1,"op":"logs","id":FIRST});
+    let retained_logs = rpc(&owner, logs.clone());
+    for stream in ["stdout", "stderr"] {
+        assert_eq!(retained_logs[stream]["total_bytes"], 0);
+        assert_eq!(retained_logs[stream]["available"], true);
+    }
+
+    let watch = json!({"v":1,"op":"watch"});
+    let before = rpc(&owner, watch.clone());
+    let event = before["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(event["kind"], "not_started");
+    assert_eq!(event["not_started_reason"], terminal["not_started_reason"]);
+    assert_eq!(event["finished_ms"], terminal["finished_ms"]);
+    assert!(event["exit_code"].is_null(), "{event}");
+    assert!(event["signal"].is_null(), "{event}");
+
+    fixture.write(
+        "launch-standard",
+        "#!/bin/sh\nshift 2\nexec \"$@\"\n",
+        0o700,
+    );
+    let replay = rpc(&owner, execute.clone());
+    assert_eq!(replay["state"], "not_started", "{replay}");
+    assert_eq!(replay["not_started_reason"], terminal["not_started_reason"]);
+    let mut changed = execute.clone();
+    changed["outputs"] = json!([]);
+    assert_eq!(endpoint(&owner, &changed, false).unwrap()["ok"], false);
+    let ordinary_discard = json!({"v":1,"op":"discard-snapshot","id":FIRST});
+    assert_eq!(
+        endpoint(&owner, &ordinary_discard, false).unwrap()["ok"],
+        false
+    );
+    let discard = json!({"v":1,"op":"discard-failed-snapshot","id":FIRST});
+    assert_eq!(endpoint(&foreign, &discard, false).unwrap()["ok"], false);
+    assert_eq!(fs::read(workspace.join("task")).unwrap(), task);
+    assert!(!workspace.join("output.txt").exists());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cleaned = loop {
+        let reply = endpoint(&owner, &discard, false).unwrap();
+        if reply["ok"] == true {
+            break reply["result"].clone();
+        }
+        assert!(
+            Instant::now() < deadline
+                && reply["error"].as_str().unwrap().contains("execution lease"),
+            "{reply}"
+        );
+        sleep(Duration::from_millis(20));
+    };
+    assert_eq!(cleaned["state"], "cleaned", "{cleaned}");
+    assert_eq!(cleaned["discarded_failed"], true);
+    assert_eq!(
+        cleaned["not_started_reason"],
+        terminal["not_started_reason"]
+    );
+    assert_eq!(cleaned["finished_ms"], terminal["finished_ms"]);
+    assert_eq!(cleaned["invocations"], 0);
+    assert!(!workspace.exists());
+    assert_eq!(rpc(&owner, discard), cleaned);
+    assert_eq!(rpc(&owner, execute.clone()), cleaned);
+    assert_eq!(rpc(&owner, status)["state"], "cleaned");
+    assert_eq!(rpc(&owner, logs), retained_logs);
+    let after = rpc(&owner, watch);
+    let before = before["events"].as_array().unwrap();
+    let after = after["events"].as_array().unwrap();
+    assert_eq!(&after[..before.len()], before);
+    let cleanup = &after[before.len()..];
+    assert_eq!(cleanup.len(), 2);
+    for (event, state) in cleanup.iter().zip(["cleaning", "cleaned"]) {
+        assert_eq!(event["state"], state);
+        assert_eq!(event["not_started_reason"], terminal["not_started_reason"]);
+        assert_eq!(event["finished_ms"], terminal["finished_ms"]);
+        assert_eq!(event["discarded_failed"], true);
+    }
+
+    stage_task(&owner, SECOND, task);
+    let mut fresh = execute;
+    fresh["id"] = json!(SECOND);
+    rpc(&owner, fresh.clone());
+    wait_exit(&owner, SECOND);
+    assert_eq!(rpc(&owner, fresh)["invocations"], 1);
+    assert_eq!(
+        fs::read(state.join("workspaces").join(SECOND).join("output.txt")).unwrap(),
+        b"workload ran\n"
+    );
+}
+
+#[test]
+fn controller_death_after_spawn_keeps_the_outcome_uncertain_and_workspace_intact() {
+    let fixture = Fixture::new();
+    let (state, owner, _) = cancellation_worker(&fixture);
+    fixture.write(
+        "launch-standard",
+        r#"#!/bin/sh
+set -eu
+test "$1" = "$PWD"
+shift 2
+"$@"
+# The fixture worker starts this fake launcher directly, with its controller
+# as the immediate parent. Read the parent PID after the workload via exec,
+# which keeps this process's original parent.
+exec /bin/sh -c 'test "$PPID" -gt 1 && test "$PPID" = "$1" && kill -KILL "$PPID"' sh "$PPID"
+"#,
+        0o700,
+    );
+    stage_task(
+        &owner,
+        FIRST,
+        b"printf 'one execution\\n' >> invocation.txt\n",
+    );
+    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],
+        "outputs":["invocation.txt"]});
+    rpc(&owner, execute.clone());
+    let status = json!({"v":1,"op":"status","id":FIRST});
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let uncertain = loop {
+        let view = rpc(&owner, status.clone());
+        if view["state"] == "uncertain" {
+            break view;
+        }
+        assert_eq!(view["state"], "running", "{view}");
+        assert!(Instant::now() < deadline, "controller survived: {view}");
+        sleep(Duration::from_millis(20));
+    };
+    assert_eq!(uncertain["uncertainty_reason"], "controller_lease_lost");
+    assert!(uncertain["not_started_reason"].is_null());
+    assert!(uncertain["exit_code"].is_null());
+    assert!(uncertain["signal"].is_null());
+    let replay = rpc(&owner, execute);
+    assert_eq!(replay["state"], "uncertain");
+    assert_eq!(
+        replay["uncertainty_reason"],
+        uncertain["uncertainty_reason"]
+    );
+    let discard = json!({"v":1,"op":"discard-failed-snapshot","id":FIRST});
+    assert_eq!(endpoint(&owner, &discard, false).unwrap()["ok"], false);
+    let marker = state.join("workspaces").join(FIRST).join("invocation.txt");
+    assert_eq!(fs::read(marker).unwrap(), b"one execution\n");
+}
+
+#[test]
+fn controller_death_with_a_durable_unclaimed_launch_recovers_as_not_started() {
+    let fixture = Fixture::new();
+    let (state, owner, _) = cancellation_worker(&fixture);
+    stage_task(
+        &owner,
+        FIRST,
+        b"printf 'unexpected execution\\n' > invocation.txt\n",
+    );
+    let control = state.join("control").join(FIRST);
+    let receipt_path = control.join("receipt.json");
+    let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    // Seed the trusted fields normally published atomically by dispatch. Hold
+    // the real registry lock so the real controller cannot claim the spawn.
+    receipt["state"] = json!("running");
+    receipt["accepted_ms"] = receipt["staged_ms"].clone();
+    receipt["launch_stage"] = json!("before_spawn");
+    receipt["claimed"] = json!(false);
+    receipt["controller_cancellation"] = json!(true);
+    receipt["mode"] = json!("standard");
+    receipt["argv"] = json!(["/bin/sh", "task"]);
+    receipt["outputs"] = json!(["invocation.txt"]);
+    receipt["standard_profile_pinned"] = json!(true);
+    receipt["policy_sha256"] = json!(format!("{:x}", Sha256::digest(STANDARD_PROFILE)));
+    let launcher = fixture.0.join("launch-standard");
+    receipt["launcher"] = json!(launcher);
+    receipt["launcher_sha256"] =
+        json!(format!("{:x}", Sha256::digest(fs::read(launcher).unwrap())));
+    fs::write(&receipt_path, receipt.to_string()).unwrap();
+    let profile = control.join("standard-profile.json");
+    fs::write(&profile, STANDARD_PROFILE).unwrap();
+    fs::set_permissions(profile, Permissions::from_mode(0o400)).unwrap();
+    let registry = File::open(state.join("registry.lock")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(registry.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
+    let lease = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(control.join("lease.lock"))
+        .unwrap();
+    let fd = lease.as_raw_fd();
+    assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX) }, 0);
+    let mut controller = Command::new(binary());
+    controller
+        .arg("execute")
+        .arg(&owner)
+        .arg(FIRST)
+        .env_clear()
+        .env("VOFF_EXECUTION_LEASE", fd.to_string());
+    // Only the controller launched by this fixture inherits the job lease.
+    unsafe {
+        controller.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut controller = controller.spawn().unwrap();
+    assert!(controller.try_wait().unwrap().is_none());
+    controller.kill().unwrap();
+    assert!(!controller.wait().unwrap().success());
+    drop(lease);
+    drop(registry);
+
+    let status = json!({"v":1,"op":"status","id":FIRST});
+    let view = rpc(&owner, status);
+    assert_eq!(view["state"], "not_started", "{view}");
+    assert_eq!(view["not_started_reason"], "controller_lease_lost");
+    assert!(view["finished_ms"].is_u64());
+    assert_eq!(view["invocations"], 0);
+    assert!(!control.join("invocations.log").exists());
+    assert!(!state
+        .join("workspaces")
+        .join(FIRST)
+        .join("invocation.txt")
+        .exists());
+}
+
+#[test]
 fn failed_snapshot_with_a_missing_output_can_be_inspected_and_discarded_after_reconnect() {
     let fixture = Fixture::new();
     let (state, owner, _) = cancellation_worker(&fixture);

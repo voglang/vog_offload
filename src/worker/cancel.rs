@@ -72,9 +72,13 @@ pub(super) fn publish_cancelled(
     id: &str,
     receipt: &mut Value,
 ) -> Result<(), String> {
+    record_cancelled(receipt);
+    registry.publish(id, receipt)
+}
+
+pub(super) fn record_cancelled(receipt: &mut Value) {
     receipt["state"] = json!("cancelled");
     receipt["finished_ms"] = json!(millis());
-    registry.publish(id, receipt)
 }
 
 pub(super) fn spawn(command: &mut Command) -> io::Result<Child> {

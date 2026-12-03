@@ -4,8 +4,8 @@ use super::{
     stage_lock, standard_profile, sync_dir, Config,
 };
 use crate::job_deadline;
+use crate::not_started::Reason as NotStarted;
 use crate::proof_room_dispatch::{self, ProofRoom};
-use crate::uncertainty::Reason as Uncertainty;
 use crate::{access::Submitter, snapshot::validate_paths};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
@@ -150,14 +150,14 @@ struct Installation {
 
 #[derive(Debug)]
 pub(super) struct CommandError {
-    pub(super) reason: Uncertainty,
+    pub(super) reason: NotStarted,
     pub(super) detail: String,
 }
 
 impl From<String> for CommandError {
     fn from(detail: String) -> Self {
         Self {
-            reason: Uncertainty::ExecutionPreparationFailed,
+            reason: NotStarted::ExecutionPreparationFailed,
             detail,
         }
     }
@@ -200,24 +200,24 @@ impl Installation {
         let (status, output) = run_preflight(&mut check, profile.is_some(), CHECK_TIMEOUT)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::TimedOut => CommandError {
-                    reason: Uncertainty::BrokerCheckTimedOut,
+                    reason: NotStarted::BrokerCheckTimedOut,
                     detail: format!("managed {provider} launcher check timed out; ask the worker administrator to check its CLI and policy"),
                 },
                 _ => CommandError {
-                    reason: Uncertainty::BrokerCheckFailed,
+                    reason: NotStarted::BrokerCheckFailed,
                     detail: format!("cannot check the managed {provider} launcher: {error}"),
                 },
             })?;
         if !status.success() {
             return Err(CommandError {
-                reason: Uncertainty::BrokerCheckFailed,
+                reason: NotStarted::BrokerCheckFailed,
                 detail: format!("managed {provider} launcher check failed; ask the worker administrator to check its CLI and policy"),
             });
         }
         let expected = format!("voff-{}-profile-v1\n", route.label());
         if profile.is_some() && output != expected.as_bytes() {
             return Err(CommandError {
-                reason: Uncertainty::BrokerCheckFailed,
+                reason: NotStarted::BrokerCheckFailed,
                 detail: format!("managed {provider} launcher does not support submitter profiles; ask the worker administrator to upgrade it"),
             });
         }
@@ -660,7 +660,7 @@ pub(super) fn command(config: &Config, id: &str, receipt: &Value) -> Result<Comm
     {
         let label = route.label();
         return Err(CommandError {
-            reason: Uncertainty::LauncherChanged,
+            reason: NotStarted::LauncherChanged,
             detail: format!("configured {label} launcher or policy changed after dispatch"),
         });
     }

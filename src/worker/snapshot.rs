@@ -497,6 +497,9 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
                     .into(),
             )
         }
+        Some(entry) if crate::not_started::Reason::verified_receipt(&entry).is_some() => {
+            return Err("not_started snapshot discard requires voff discard JOB_ID --failed".into())
+        }
         Some(entry) if entry["state"] == "cleaned" && reservation.discard_ms.is_some() => {
             return Ok(result(&entry))
         }

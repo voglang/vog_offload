@@ -1,9 +1,10 @@
 use super::{
-    cancel, controlled_file, display, err, field, hex, lease_is_live, logs, millis, private_dir,
-    read_receipt, timing, Config,
+    cancel, display, err, field, hex, logs, millis, private_dir, probe_lease, read_receipt, timing,
+    verified_before_launch, Config, LeaseStatus,
 };
 use crate::job_deadline;
 use crate::job_timing::Evidence;
+use crate::not_started::Reason as NotStarted;
 use crate::proof_room_dispatch;
 use crate::uncertainty::Reason as Uncertainty;
 use serde_json::{json, Value};
@@ -140,6 +141,7 @@ struct Job {
     prover_timeout_seconds: Option<u64>,
     stop_reason: Option<cancel::StopReason>,
     uncertainty_reason: Option<Uncertainty>,
+    not_started_reason: Option<NotStarted>,
     control_kib: Result<u64, String>,
     workspace_kib: Result<Option<u64>, String>,
 }
@@ -151,38 +153,37 @@ fn usage(result: &Result<u64, String>) -> String {
     }
 }
 
-fn live_lease(config: &Config, id: &str) -> Result<bool, String> {
-    let path = config.control(id).join("lease.lock");
-    if !exists(&path)? {
-        return Ok(false);
-    }
-    let lease = controlled_file(&path, false)?;
-    lease_is_live(&lease).map_err(err)
-}
-
 fn read_job(
     config: &Config,
     id: &str,
     has_workspace: Result<bool, &String>,
 ) -> Result<Job, String> {
     let mut receipt = read_receipt(config, id)?;
-    let mut lease = Ok(false);
+    let mut lease = Ok(LeaseStatus::Missing);
     if matches!(receipt["state"].as_str(), Some("running" | "cancelling")) {
-        lease = live_lease(config, id);
-        if !matches!(lease, Ok(true)) {
+        lease = probe_lease(config, id);
+        if !matches!(lease, Ok(LeaseStatus::Live)) {
             // Completion may have been published between the first read and the probe.
             receipt = read_receipt(config, id)?;
         }
     }
+    let before_launch = matches!(lease, Ok(LeaseStatus::Dead))
+        && verified_before_launch(config, id, &receipt).unwrap_or(false);
+    let mut not_started_reason = NotStarted::verified_receipt(&receipt);
     let (state, activity) = match field(&receipt, "state")? {
         "running" => match lease {
-            Ok(true) => ("running", Activity::Active),
-            Ok(false) => ("running (no live lease)", Activity::Uncertain),
+            Ok(LeaseStatus::Live) => ("running", Activity::Active),
+            _ if before_launch => {
+                not_started_reason = Some(NotStarted::ControllerLeaseLost);
+                ("not_started (receipt update pending)", Activity::Inactive)
+            }
+            Ok(_) => ("running (no live lease)", Activity::Uncertain),
             Err(_) => ("running (lease could not be verified)", Activity::Uncertain),
         },
         "cancelling" => match lease {
-            Ok(true) => ("cancelling", Activity::Active),
-            Ok(false) => ("cancelling (no live lease)", Activity::Uncertain),
+            Ok(LeaseStatus::Live) => ("cancelling", Activity::Active),
+            _ if before_launch => ("cancelled (receipt update pending)", Activity::Inactive),
+            Ok(_) => ("cancelling (no live lease)", Activity::Uncertain),
             Err(_) => (
                 "cancelling (lease could not be verified)",
                 Activity::Uncertain,
@@ -190,6 +191,11 @@ fn read_job(
         },
         "cancelled" => ("cancelled", Activity::Inactive),
         "uncertain" => ("uncertain", Activity::Uncertain),
+        "not_started" if not_started_reason.is_some() => ("not_started", Activity::Inactive),
+        "not_started" => (
+            "uncertain (unverified pre-launch evidence)",
+            Activity::Uncertain,
+        ),
         "staged" => ("staged", Activity::Inactive),
         "completed" => ("completed", Activity::Inactive),
         "cleaning" => ("cleaning", Activity::Inactive),
@@ -223,6 +229,7 @@ fn read_job(
         prover_timeout_seconds: receipt[proof_room_dispatch::PROVER_TIMEOUT].as_u64(),
         stop_reason: cancel::StopReason::read(&receipt),
         uncertainty_reason: Uncertainty::read(&receipt),
+        not_started_reason,
         control_kib: allocated_kib(&config.control(id)),
         workspace_kib,
     })
@@ -376,6 +383,9 @@ pub(super) fn report(config: &Config, install: Option<&Path>) -> String {
                 }
             }
             if let Some(reason) = job.uncertainty_reason {
+                writeln!(output, "    {}", reason.description()).unwrap();
+            }
+            if let Some(reason) = job.not_started_reason {
                 writeln!(output, "    {}", reason.description()).unwrap();
             }
         }

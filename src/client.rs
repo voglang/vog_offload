@@ -607,6 +607,10 @@ fn job_result(response: Value, receipt: &Receipt, index: usize) -> Result<Value,
     {
         return Err("job identity or attribution does not match the receipt".into());
     }
+    if value["state"] == "not_started" {
+        let submitter = value["submitter"].as_str().expect("checked submitter");
+        return public_job(&value, &receipt.route, submitter, Some(&job.id));
+    }
     Ok(value)
 }
 
@@ -678,7 +682,7 @@ fn check_dispatched(
 ) -> Result<(), String> {
     match value["state"].as_str() {
         Some("running" | "cancelling") => Ok(()),
-        Some("completed" | "uncertain" | "cancelled") => {
+        Some("completed" | "uncertain" | "not_started" | "cancelled") => {
             let outcome = terminal_outcome(&value);
             if outcome.is_ok() {
                 return Ok(());
@@ -724,6 +728,14 @@ fn check_exit(value: &Value) -> Result<(), String> {
 }
 
 fn terminal_outcome(value: &Value) -> Result<(), String> {
+    if let Some(reason) = crate::not_started::Reason::read(value) {
+        let job = value["id"].as_str().unwrap_or("unknown");
+        let worker = value["worker"].as_str().unwrap_or("unknown");
+        return Err(format!(
+            "Synthetic build job {job} on worker {worker:?} did not start. {}",
+            reason.description()
+        ));
+    }
     if value["state"] == "cancelled" {
         let job = value["id"].as_str().unwrap_or("unknown");
         let worker = value["worker"].as_str().unwrap_or("unknown");
@@ -873,7 +885,7 @@ fn wait_completed(
     loop {
         let value = status(transport, receipt, index)?;
         match value["state"].as_str() {
-            Some("completed" | "uncertain" | "cancelled") => {
+            Some("completed" | "uncertain" | "not_started" | "cancelled") => {
                 let outcome = terminal_outcome(&value);
                 return record_terminal(transport, receipt, paths, index, value, outcome);
             }
@@ -908,7 +920,7 @@ fn wait_sibling_started(
             Some("running" | "cancelling") => {
                 return Err("timed out waiting for sibling fixture to start".into());
             }
-            Some("completed" | "uncertain" | "cancelled") => {
+            Some("completed" | "uncertain" | "not_started" | "cancelled") => {
                 let outcome = terminal_outcome(&value).and(Err(
                     "sibling fixture did not stay running before primary dispatch".into(),
                 ));
@@ -1477,6 +1489,12 @@ fn public_job(
     }
     if let Some(reason) = crate::uncertainty::Reason::read(value) {
         reason.expose(&mut view);
+    }
+    if let Some(reason) = crate::not_started::Reason::read(value) {
+        reason.expose(&mut view);
+    } else if value["state"] == "not_started" {
+        view["state"] = json!("uncertain");
+        crate::uncertainty::Reason::Unrecorded.expose(&mut view);
     }
     Ok(view)
 }
@@ -2672,5 +2690,41 @@ mod tests {
             view["diagnostic"],
             "The accepted execution has no live controller lease."
         );
+    }
+
+    #[test]
+    fn inspection_keeps_verified_not_started_reason_without_private_diagnostic() {
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker".into(),
+            account: "account".into(),
+            relay: None,
+            nono: None,
+        };
+        let id = "00112233445566778899aabbccddeeff";
+        let mut receipt = json!({
+            "id":id,"worker":"worker","account":"account","submitter":"alice",
+            "kind":"snapshot","state":"not_started","not_started_reason":"launcher_changed",
+            "finished_ms":122,"exit_code":null,"signal":null,"diagnostic":"synthetic-private path"
+        });
+        let view = public_job(&receipt, &route, "alice", Some(id)).unwrap();
+        assert_eq!(view["not_started_reason"], "launcher_changed");
+        assert_eq!(
+            view["diagnostic"],
+            "The configured launcher or execution policy changed."
+        );
+        assert_eq!(view["finished_ms"], 122);
+        assert_eq!(view.get("exit_code"), Some(&Value::Null));
+        assert_eq!(view.get("signal"), Some(&Value::Null));
+        assert!(!view.to_string().contains("synthetic-private"));
+
+        receipt["not_started_reason"] = json!("synthetic-private code");
+        receipt["exit_code"] = json!(7);
+        let view = public_job(&receipt, &route, "alice", Some(id)).unwrap();
+        assert!(view.get("not_started_reason").is_none());
+        assert_eq!(view["state"], "uncertain");
+        assert_eq!(view.get("exit_code"), Some(&Value::Null));
+        assert!(!view.to_string().contains("synthetic-private"));
     }
 }

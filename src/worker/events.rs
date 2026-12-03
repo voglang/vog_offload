@@ -5,6 +5,7 @@ use super::{
 };
 use crate::job_deadline;
 use crate::job_timing;
+use crate::not_started::Reason as NotStarted;
 use crate::prover_status::ProverStatus;
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
@@ -128,8 +129,8 @@ impl Stream {
         let Some(stored) = receipt.get(HISTORY) else {
             return Ok(None);
         };
-        let history: History = serde_json::from_value(stored.clone())
-            .map_err(|e| format!("invalid watch history: {e}"))?;
+        let history: History =
+            serde_json::from_value(stored.clone()).map_err(|_| "invalid watch history")?;
         let mut previous = 0;
         for event in &history.events {
             if event.sequence <= previous || event.sequence > self.state.sequence {
@@ -200,6 +201,7 @@ impl Stream {
             .checked_add(1)
             .ok_or("watch sequence exhausted")?;
         let state = State::read(receipt)?;
+        let not_started_reason = NotStarted::verified_receipt(receipt);
         history.events.push(Event {
             sequence: self.state.sequence,
             kind,
@@ -212,7 +214,14 @@ impl Stream {
             prover: ProverStatus::read(receipt)?,
             timing: timing::evidence(receipt),
             stop_reason: cancel::StopReason::read(receipt),
-            uncertainty_reason: Uncertainty::read(receipt),
+            uncertainty_reason: match state {
+                State::Uncertain => {
+                    Some(Uncertainty::read(receipt).unwrap_or(Uncertainty::Unrecorded))
+                }
+                _ => None,
+            },
+            not_started_reason,
+            finished_ms: not_started_reason.and(receipt["finished_ms"].as_u64()),
             collected: collected(receipt),
         });
         Ok(())
@@ -220,7 +229,7 @@ impl Stream {
 }
 
 fn outcome(receipt: &Value, key: &str) -> Option<i32> {
-    if receipt["state"] == "uncertain" {
+    if matches!(receipt["state"].as_str(), Some("uncertain" | "not_started")) {
         return None;
     }
     receipt[key]
@@ -243,12 +252,16 @@ enum State {
     Cancelled,
     Completed,
     Uncertain,
+    NotStarted,
     Cleaning,
     Cleaned,
 }
 
 impl State {
     fn read(receipt: &Value) -> Result<Self, String> {
+        if receipt["state"] == "not_started" && NotStarted::verified_receipt(receipt).is_none() {
+            return Ok(Self::Uncertain);
+        }
         serde_json::from_value(receipt["state"].clone())
             .map_err(|_| "invalid receipt state for watch".into())
     }
@@ -289,6 +302,10 @@ struct Event {
     stop_reason: Option<cancel::StopReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uncertainty_reason: Option<Uncertainty>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_started_reason: Option<NotStarted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished_ms: Option<u64>,
     collected: bool,
 }
 
@@ -301,6 +318,9 @@ impl Event {
             && ProverStatus::read(receipt).is_ok_and(|prover| self.prover == prover)
             && self.timing == timing::evidence(receipt)
             && self.stop_reason == cancel::StopReason::read(receipt)
+            && self.not_started_reason == NotStarted::verified_receipt(receipt)
+            && (self.not_started_reason.is_none()
+                || self.finished_ms == receipt["finished_ms"].as_u64())
             && (self.state == State::Uncertain
                 || (self.exit_code == outcome(receipt, "exit_code")
                     && self.signal == outcome(receipt, "signal")))
@@ -340,6 +360,19 @@ impl Event {
                 .or_else(|| Uncertainty::read(receipt))
                 .unwrap_or(Uncertainty::Unrecorded)
                 .expose(&mut view);
+        }
+        if let Some((reason, finished_ms)) = self.not_started_reason.zip(self.finished_ms) {
+            view["finished_ms"] = json!(finished_ms);
+            if matches!(self.state, State::Cleaning | State::Cleaned) {
+                view["discarded_failed"] = json!(true);
+            }
+            reason.expose(&mut view);
+        } else if self.state == State::NotStarted {
+            view["state"] = json!(State::Uncertain);
+            if matches!(self.kind, EventKind::Transition) {
+                view["kind"] = json!(State::Uncertain);
+            }
+            Uncertainty::Unrecorded.expose(&mut view);
         }
         view
     }

@@ -1,4 +1,5 @@
 use crate::access;
+use crate::not_started::{self, Reason as NotStarted};
 use crate::uncertainty::{self, Reason as Uncertainty};
 use serde_json::{json, Value};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -238,6 +239,29 @@ fn lease_is_live(file: &File) -> io::Result<bool> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LeaseStatus {
+    Live,
+    Dead,
+    Missing,
+}
+
+fn probe_lease(config: &Config, id: &str) -> Result<LeaseStatus, String> {
+    let path = config.control(id).join("lease.lock");
+    if !snapshot::exists(&path)? {
+        return Ok(LeaseStatus::Missing);
+    }
+    let lease = controlled_file(&path, false)?;
+    if lease.metadata().map_err(err)?.nlink() != 1 {
+        return Err("unsafe execution lease".into());
+    }
+    if lease_is_live(&lease).map_err(err)? {
+        Ok(LeaseStatus::Live)
+    } else {
+        Ok(LeaseStatus::Dead)
+    }
+}
+
 struct Registry<'a> {
     config: &'a Config,
     _lock: File,
@@ -256,6 +280,33 @@ impl Registry<'_> {
         detail: Option<&str>,
     ) -> Result<(), String> {
         mark_uncertain(receipt, reason, detail);
+        self.publish(id, receipt)
+    }
+
+    fn launch_failed(
+        &self,
+        id: &str,
+        receipt: &mut Value,
+        reason: NotStarted,
+        detail: Option<&str>,
+    ) -> Result<(), String> {
+        let mut terminal = receipt.clone();
+        reason.record(&mut terminal, millis(), detail);
+        if NotStarted::verified_receipt(&terminal).is_some()
+            && !snapshot::exists(&self.config.control(id).join("invocations.log"))?
+        {
+            *receipt = terminal;
+            self.publish(id, receipt)
+        } else {
+            self.uncertain(id, receipt, reason.uncertainty(), detail)
+        }
+    }
+
+    fn claim_launch(&self, id: &str, receipt: &mut Value) -> Result<(), String> {
+        // Only a durable claim can authorize a workload spawn. A later
+        // observer cannot infer its outcome from a missing start record.
+        not_started::claim(receipt, millis());
+        timing::claim(self, receipt);
         self.publish(id, receipt)
     }
 
@@ -385,6 +436,8 @@ fn result(receipt: &Value) -> Value {
         "token",
         "target",
         "claimed",
+        not_started::STAGE,
+        not_started::FIELD,
         "launcher",
         "launcher_sha256",
         "launcher_outcome",
@@ -406,6 +459,11 @@ fn result(receipt: &Value) -> Value {
     }
     if let Some(reason) = Uncertainty::read(receipt) {
         reason.expose(&mut visible);
+    } else if let Some(reason) = NotStarted::verified_receipt(receipt) {
+        reason.expose(&mut visible);
+    } else if receipt["state"] == "not_started" {
+        visible["state"] = json!("uncertain");
+        Uncertainty::Unrecorded.expose(&mut visible);
     } else if let Some(diagnostic) = uncertainty::diagnostic(receipt) {
         visible["diagnostic"] = json!(diagnostic);
     }
@@ -430,6 +488,11 @@ fn collected(receipt: &Value) -> bool {
     !receipt["digest"].is_null() || !receipt["output_manifest_sha256"].is_null()
 }
 
+fn verified_before_launch(config: &Config, id: &str, receipt: &Value) -> Result<bool, String> {
+    Ok(not_started::before_claim(receipt)
+        && !snapshot::exists(&config.control(id).join("invocations.log"))?)
+}
+
 fn reconcile(
     config: &Config,
     submitter: &str,
@@ -444,14 +507,27 @@ fn reconcile(
         return Ok(true);
     }
     let active = matches!(value["state"].as_str(), Some("running" | "cancelling"));
-    if active || (value["state"] == "uncertain" && value[isolation::SIBLING].is_string()) {
-        let lease = config.control(id).join("lease.lock");
-        if snapshot::exists(&lease)?
-            && lease_is_live(&controlled_file(&lease, false)?).map_err(err)?
-        {
+    let marker = value[isolation::SIBLING].is_string();
+    if active || (marker && value["state"] == "uncertain") {
+        let lease = probe_lease(config, id)?;
+        if lease == LeaseStatus::Live {
             return Ok(false);
         }
-        if value[isolation::SIBLING].is_string() {
+        if active && lease == LeaseStatus::Dead && verified_before_launch(config, id, value)? {
+            let cleanup_error = marker
+                .then(|| isolation::clean_abandoned_marker(config, id).err())
+                .flatten();
+            if value["state"] == "cancelling" {
+                cancel::record_cancelled(value);
+                if let Some(detail) = cleanup_error {
+                    value["diagnostic"] = json!(detail);
+                }
+            } else {
+                NotStarted::ControllerLeaseLost.record(value, millis(), cleanup_error.as_deref());
+            }
+            return Ok(true);
+        }
+        if marker {
             isolation::clean_abandoned_marker(config, id)?;
         }
         if active {
@@ -567,6 +643,7 @@ fn accept_launch(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Resul
     let binary = std::env::current_exe().map_err(err)?;
     receipt["state"] = json!("running");
     receipt["accepted_ms"] = json!(millis());
+    not_started::admit(&mut receipt);
     receipt[cancel::CONTROLLER_CAPABILITY] = json!(true);
     timing::admit(&mut receipt);
     registry.publish(id, &receipt)?;
@@ -592,7 +669,7 @@ fn accept_launch(registry: &Registry<'_>, id: &str, mut receipt: Value) -> Resul
         });
     }
     if child.spawn().is_err() {
-        registry.uncertain(id, &mut receipt, Uncertainty::ControllerStartFailed, None)?;
+        registry.launch_failed(id, &mut receipt, NotStarted::ControllerStartFailed, None)?;
     }
     Ok(result(&receipt))
 }
@@ -662,37 +739,66 @@ pub fn execute(config_path: &Path, id: &str) -> Result<(), String> {
     execute_accepted(&config, id, lease)
 }
 
+fn can_claim(config: &Config, id: &str, receipt: &Value) -> Result<bool, String> {
+    if receipt.get(not_started::STAGE).is_some() {
+        return verified_before_launch(config, id, receipt);
+    }
+    Ok(
+        (receipt["claimed"].is_null() || receipt["claimed"] == false)
+            && receipt["started_ms"].is_null()
+            && receipt["claimed_ms"].is_null(),
+    )
+}
+
 fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), String> {
     let control = config.control(id);
     let workspace = config.workspace(id);
     // The lease protects this accepted job while the broker check runs.
     // A cancel can still update the receipt before the controller claims it.
     let before = read_receipt(config, id)?;
-    let prepared =
-        (before["state"] == "running" && before["claimed"] != true && before["kind"] == "snapshot")
-            .then(|| execution::command(config, id, &before));
+    let prepare_snapshot = before["state"] == "running"
+        && before["kind"] == "snapshot"
+        && can_claim(config, id, &before)?;
+    let prepared = prepare_snapshot.then(|| execution::command(config, id, &before));
     let (submitter, mut launcher, invocations, stdout, stderr, fixtures, deadline, timing) = {
         let registry = registry(config)?;
         // The lease and durable receipt authorize this detached execution.
         let mut receipt = read_receipt(config, id)?;
-        if receipt["state"] == "cancelling" && receipt["claimed"] != true {
+        if !can_claim(config, id, &receipt)? {
+            return Err("execution already claimed or unavailable".into());
+        }
+        if receipt["state"] == "cancelling" {
             return cancel::publish_cancelled(&registry, id, &mut receipt);
         }
-        if receipt["state"] != "running" || receipt["claimed"] == true {
+        if receipt["state"] != "running" {
             return Err("execution already claimed or unavailable".into());
         }
         if receipt != before {
             return Err("execution receipt changed before claim".into());
         }
-        let timeout_seconds = crate::job_deadline::parse(&receipt)?;
-        let prover_timeout_seconds = crate::proof_room_dispatch::prover_timeout(&receipt)?;
-        private_dir(&workspace, false)?;
-        let submitter = field(&receipt, "submitter")?.to_owned();
-        let mut command = if let Some(prepared) = prepared {
-            match prepared {
+        let inputs = (|| {
+            let timeout = crate::job_deadline::parse(&receipt)?;
+            let prover_timeout = crate::proof_room_dispatch::prover_timeout(&receipt)?;
+            private_dir(&workspace, false)?;
+            let submitter = field(&receipt, "submitter")?.to_owned();
+            Ok::<_, String>((timeout, prover_timeout, submitter))
+        })();
+        let (timeout_seconds, prover_timeout_seconds, submitter) = match inputs {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                return registry.launch_failed(
+                    id,
+                    &mut receipt,
+                    NotStarted::ExecutionPreparationFailed,
+                    Some(&error),
+                );
+            }
+        };
+        let mut command = if receipt["kind"] == "snapshot" {
+            match prepared.ok_or("snapshot execution was not prepared")? {
                 Ok(command) => command,
                 Err(failure) => {
-                    return registry.uncertain(
+                    return registry.launch_failed(
                         id,
                         &mut receipt,
                         failure.reason,
@@ -702,7 +808,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             }
         } else {
             if receipt["launcher"] != json!(config.launcher) {
-                return registry.uncertain(id, &mut receipt, Uncertainty::LauncherChanged, None);
+                return registry.launch_failed(id, &mut receipt, NotStarted::LauncherChanged, None);
             }
             let mut command = Command::new(&config.launcher);
             command.arg(&workspace);
@@ -711,20 +817,14 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         let fixtures = match isolation::Fixtures::start(config, id, &receipt, &mut command) {
             Ok(fixtures) => fixtures,
             Err(why) => {
-                return registry.uncertain(
+                return registry.launch_failed(
                     id,
                     &mut receipt,
-                    Uncertainty::IsolationPreparationFailed,
+                    NotStarted::IsolationPreparationFailed,
                     Some(&why),
                 );
             }
         };
-        receipt["claimed"] = json!(true);
-        receipt["claimed_ms"] = json!(millis());
-        timing::claim(&registry, &mut receipt);
-        registry.publish(id, &receipt)?;
-        let stdout_log = logs::Capture::init(&control, logs::STDOUT).map_err(err)?;
-        let stderr_log = logs::Capture::init(&control, logs::STDERR).map_err(err)?;
         command
             .current_dir(&workspace)
             .env_clear()
@@ -732,22 +832,32 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let prepare_io = (|| {
+            let stdout = logs::Capture::init(&control, logs::STDOUT)?;
+            let stderr = logs::Capture::init(&control, logs::STDERR)?;
+            let prover_timer = prover_timeout_seconds
+                .map(|limit| cancel::ProverTimer::attach(&mut command, limit))
+                .transpose()?;
+            Ok::<_, io::Error>((stdout, stderr, prover_timer))
+        })();
+        let (stdout_log, stderr_log, prover_timer) = match prepare_io {
+            Ok(io) => io,
+            Err(error) => {
+                drop(fixtures);
+                return registry.launch_failed(
+                    id,
+                    &mut receipt,
+                    NotStarted::ExecutionPreparationFailed,
+                    Some(&error.to_string()),
+                );
+            }
+        };
+
+        registry.claim_launch(id, &mut receipt)?;
+
         let mut measurement = timing::Measurement::before_spawn(&registry, id, &receipt);
-        let deadline = match prover_timeout_seconds {
-            Some(limit) => match cancel::ProverTimer::attach(&mut command, limit) {
-                Ok(timer) => Some(cancel::ExecutionDeadline::Prover(timer)),
-                Err(error) => {
-                    timing::reject(&mut receipt);
-                    return registry.uncertain(
-                        id,
-                        &mut receipt,
-                        Uncertainty::ExecutionPreparationFailed,
-                        Some(&format!(
-                            "cannot prepare the proof-room timing socket: {error}"
-                        )),
-                    );
-                }
-            },
+        let deadline = match prover_timer {
+            Some(timer) => Some(cancel::ExecutionDeadline::Prover(timer)),
             None => timeout_seconds
                 .map(|limit| cancel::ExecutionDeadline::Job(cancel::Deadline::start(limit))),
         };
@@ -755,10 +865,11 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             Ok(child) => child,
             Err(error) => {
                 timing::reject(&mut receipt);
-                return registry.uncertain(
+                drop(fixtures);
+                return registry.launch_failed(
                     id,
                     &mut receipt,
-                    Uncertainty::LauncherStartFailed,
+                    NotStarted::LauncherStartFailed,
                     Some(&error.to_string()),
                 );
             }
@@ -2270,6 +2381,95 @@ printf 'voff-claude-profile-v1\n'
     }
 
     #[test]
+    fn dead_prelaunch_status_and_watch_replay_keep_the_same_safe_reason() {
+        let fixture = Fixture::new();
+        let config = fixture.stage();
+        let staged = watch(&config, None);
+        let cursor = &staged["next_cursor"];
+
+        let control = config.control(ID);
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        lock(&lease, true).unwrap();
+        let mut running = read_receipt(&config, ID).unwrap();
+        running["state"] = json!("running");
+        running["accepted_ms"] = json!(millis());
+        not_started::admit(&mut running);
+        registry(&config).unwrap().publish(ID, &running).unwrap();
+        let active = status::report(&config, None);
+        assert!(active.contains("Active jobs (1)"), "{active}");
+        drop(lease);
+
+        let pending = status::report(&config, None);
+        assert!(pending.contains("Inactive jobs (1)"), "{pending}");
+        assert!(
+            pending.contains("not_started (receipt update pending)"),
+            "{pending}"
+        );
+        assert_eq!(read_receipt(&config, ID).unwrap()["state"], "running");
+
+        let request = json!({"v":1,"op":"status","id":ID});
+        let confirmed = dispatch(&config, &request).unwrap();
+        assert_eq!(confirmed["state"], "not_started");
+        assert_eq!(confirmed["activity"]["live"], false);
+        let mut private = read_receipt(&config, ID).unwrap();
+        private["diagnostic"] = json!("synthetic-private path and token");
+        write_receipt(&control, &private).unwrap();
+
+        let status = dispatch(&config, &request).unwrap();
+        let list = dispatch(&config, &json!({"v":1,"op":"list"})).unwrap();
+        let replay = watch(&config, Some(cursor));
+        assert_eq!(watch_kinds(&replay), ["running", "not_started"]);
+        let terminal = &replay["events"][1];
+        for view in [&status, &list["jobs"][0], terminal] {
+            assert_eq!(view["state"], "not_started");
+            assert_eq!(view["not_started_reason"], "controller_lease_lost");
+            assert_eq!(view["finished_ms"], confirmed["finished_ms"]);
+            assert_eq!(view.get("exit_code"), Some(&Value::Null));
+            assert_eq!(view.get("signal"), Some(&Value::Null));
+            assert_eq!(
+                view["diagnostic"],
+                NotStarted::ControllerLeaseLost.description()
+            );
+            assert!(!view.to_string().contains("synthetic-private"));
+            assert!(view.get(not_started::STAGE).is_none());
+        }
+        assert_eq!(watch(&config, Some(cursor)), replay);
+        let terminal_cursor = &terminal["event_id"];
+        assert_eq!(&replay["next_cursor"], terminal_cursor);
+        let empty = watch(&config, Some(terminal_cursor));
+        assert!(watch_kinds(&empty).is_empty());
+        assert_eq!(&empty["next_cursor"], terminal_cursor);
+        let administrative = status::report(&config, None);
+        assert!(
+            administrative.contains("Inactive jobs (1)"),
+            "{administrative}"
+        );
+        assert!(administrative.contains(NotStarted::ControllerLeaseLost.description()));
+        assert!(!administrative.contains("synthetic-private"));
+
+        let mut malformed = read_receipt(&config, ID).unwrap();
+        malformed[not_started::FIELD] = json!("synthetic-private reason");
+        write_receipt(&control, &malformed).unwrap();
+        let invalid_status = dispatch(&config, &request).unwrap();
+        let after = watch(&config, Some(terminal_cursor));
+        assert_eq!(watch_kinds(&after), ["baseline"]);
+        for view in [&invalid_status, &after["events"][0]] {
+            assert_eq!(view["state"], "uncertain");
+            assert!(view.get(not_started::FIELD).is_none());
+            assert_eq!(view["uncertainty_reason"], "unrecorded");
+            assert!(!view.to_string().contains("synthetic-private"));
+        }
+        let replay_after = watch(&config, Some(cursor));
+        assert_eq!(&replay_after["events"][1], terminal);
+        let administrative = status::report(&config, None);
+        assert!(
+            administrative.contains("Uncertain jobs (1)"),
+            "{administrative}"
+        );
+        assert!(!administrative.contains("synthetic-private"));
+    }
+
+    #[test]
     fn status_watch_and_admin_show_only_safe_uncertainty_for_a_legacy_receipt() {
         const PRIVATE_DETAIL: &str = "synthetic-private-path\nsynthetic-private-token";
         let fixture = Fixture::new();
@@ -3555,6 +3755,138 @@ exit 17
             .starts_with("conflict:"));
         assert!(!control.join("invocations.log").exists());
         assert!(config.workspace(ID).is_dir());
+    }
+
+    fn accept_prelaunch_fixture(fixture: &Fixture) -> (Config, File) {
+        let (config, lease) = accept_runtime_fixture(
+            fixture,
+            "#!/bin/sh\nprintf 'unexpected invocation\\n' >> began\n",
+            10,
+            false,
+        );
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt["accepted_ms"] = json!(millis());
+        receipt["token"] = json!(TOKEN);
+        receipt["target"] = json!("artifact");
+        timing::admit(&mut receipt);
+        not_started::admit(&mut receipt);
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        (config, lease)
+    }
+
+    #[test]
+    fn lease_loss_after_claim_is_uncertain_even_without_a_recorded_start() {
+        for (claimed, expected) in [(false, "not_started"), (true, "uncertain")] {
+            let fixture = Fixture::new();
+            let (config, lease) = accept_prelaunch_fixture(&fixture);
+            let control = config.control(ID);
+            let request = json!({"v":1,"op":"launch","id":ID,"token":TOKEN,"target":"artifact"});
+            assert_eq!(dispatch(&config, &request).unwrap()["state"], "running");
+            if claimed {
+                let mut receipt = read_receipt(&config, ID).unwrap();
+                let registry = registry(&config).unwrap();
+                registry.claim_launch(ID, &mut receipt).unwrap();
+            }
+            drop(lease);
+
+            let terminal = dispatch(&config, &request).unwrap();
+            assert_eq!(terminal["state"], expected);
+            assert_eq!(terminal["invocations"], 0);
+            assert!(terminal["started_ms"].is_null());
+            assert_eq!(terminal["exit_code"], Value::Null);
+            assert_eq!(terminal["signal"], Value::Null);
+            assert!(terminal.get(not_started::STAGE).is_none());
+            if claimed {
+                assert_eq!(terminal[uncertainty::FIELD], "controller_lease_lost");
+                assert!(terminal.get(not_started::FIELD).is_none());
+            } else {
+                assert_eq!(terminal[not_started::FIELD], "controller_lease_lost");
+                assert!(terminal["finished_ms"].is_u64());
+            }
+            let retry = dispatch(&config, &request).unwrap();
+            assert_eq!(terminal, retry);
+            let mut changed = request;
+            changed["token"] = json!(ID);
+            assert!(dispatch(&config, &changed)
+                .unwrap_err()
+                .starts_with("conflict:"));
+
+            let stale = controlled_file(&control.join("lease.lock"), true).unwrap();
+            lock(&stale, true).unwrap();
+            assert!(execute_accepted(&config, ID, stale).is_err());
+            assert!(!config.workspace(ID).join("began").exists());
+            assert!(!control.join("invocations.log").exists());
+        }
+    }
+
+    #[test]
+    fn missing_lease_or_contradictory_invocation_leaves_start_unknown() {
+        for missing_lease in [true, false] {
+            let fixture = Fixture::new();
+            let (config, lease) = accept_prelaunch_fixture(&fixture);
+            drop(lease);
+            let control = config.control(ID);
+            if missing_lease {
+                fs::remove_file(control.join("lease.lock")).unwrap();
+            } else {
+                mark_invocation(&control).unwrap();
+            }
+            let outcome = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+            assert_eq!(outcome["state"], "uncertain");
+            assert!(outcome.get(not_started::FIELD).is_none());
+        }
+    }
+
+    #[test]
+    fn interruption_preserves_cancellation_only_before_the_launch_claim() {
+        for (claimed, expected) in [(false, "cancelled"), (true, "uncertain")] {
+            let fixture = Fixture::new();
+            let (config, lease) = accept_prelaunch_fixture(&fixture);
+            if claimed {
+                let mut receipt = read_receipt(&config, ID).unwrap();
+                registry(&config)
+                    .unwrap()
+                    .claim_launch(ID, &mut receipt)
+                    .unwrap();
+            }
+            let request = json!({"v":1,"op":"cancel","id":ID});
+            let accepted = dispatch(&config, &request).unwrap();
+            assert_eq!(accepted["state"], "cancelling");
+            drop(lease);
+            let outcome = dispatch(&config, &request).unwrap();
+            assert_eq!(outcome["state"], expected);
+            assert_eq!(
+                outcome["cancel_requested_ms"],
+                accepted["cancel_requested_ms"]
+            );
+            assert_eq!(outcome["finished_ms"].is_u64(), !claimed);
+            assert!(outcome["started_ms"].is_null());
+            assert!(outcome.get(not_started::FIELD).is_none());
+        }
+    }
+
+    #[test]
+    fn execution_preparation_failure_records_no_launch() {
+        let fixture = Fixture::new();
+        let (config, lease) = accept_prelaunch_fixture(&fixture);
+        let control = config.control(ID);
+        fs::create_dir(control.join("stdout.tail")).unwrap();
+        execute_accepted(&config, ID, lease).unwrap();
+
+        let stored = read_receipt(&config, ID).unwrap();
+        assert_eq!(stored["claimed"], false);
+        assert_eq!(stored["diagnostic"], "log already exists");
+        let outcome = result(&stored);
+        assert_eq!(outcome["state"], "not_started");
+        assert_eq!(outcome[not_started::FIELD], "execution_preparation_failed");
+        assert_eq!(
+            outcome["diagnostic"],
+            NotStarted::ExecutionPreparationFailed.description()
+        );
+        assert!(outcome["finished_ms"].is_u64());
+        assert_eq!(outcome["invocations"], 0);
+        assert!(!control.join("invocations.log").exists());
+        assert!(!config.workspace(ID).join("began").exists());
     }
 
     #[test]

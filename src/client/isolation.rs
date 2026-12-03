@@ -282,7 +282,7 @@ impl Receipt {
                 VIEW_LIMIT,
                 command,
             )?;
-            public_job(&value, &self.route, submitter, Some(&job.id))?;
+            let value = public_job(&value, &self.route, submitter, Some(&job.id))?;
             let dispatch = job.dispatch.as_ref().expect("isolation job dispatched");
             for field in ["kind", "mode", "policy_sha256", "outputs", SIBLING] {
                 if value[field] != dispatch[field] {
@@ -293,7 +293,7 @@ impl Receipt {
                 }
             }
             match value["state"].as_str() {
-                Some("completed" | "uncertain" | "cancelled") => return Ok(value),
+                Some("completed" | "uncertain" | "not_started" | "cancelled") => return Ok(value),
                 Some("running" | "cancelling") if started.elapsed() < DEADLINE => {
                     thread::sleep(Duration::from_millis(150))
                 }
@@ -360,6 +360,14 @@ fn terminal_outcome(value: &Value) -> Result<(), String> {
     if let Some(reason) = crate::uncertainty::Reason::read(value) {
         return Err(format!(
             "The outcome of isolation job {} on worker {} is uncertain. {}",
+            value["id"],
+            value["worker"],
+            reason.description()
+        ));
+    }
+    if let Some(reason) = crate::not_started::Reason::read(value) {
+        return Err(format!(
+            "Isolation job {} on worker {} did not start. {}",
             value["id"],
             value["worker"],
             reason.description()

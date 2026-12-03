@@ -329,6 +329,14 @@ fn execution_view(
     let profile = request["profile"]
         .as_str()
         .ok_or_else(|| format!("missing dispatched {profile_name} profile"))?;
+    let accepted_state = match view["state"].as_str() {
+        Some(
+            "running" | "cancelling" | "cancelled" | "completed" | "uncertain" | "not_started"
+            | "cleaned",
+        ) => true,
+        Some("cleaning") => crate::not_started::Reason::read(&view).is_some(),
+        _ => false,
+    };
     if view["policy_sha256"] != crate::digest(profile.as_bytes())? {
         return Err(format!(
             "worker acknowledged a different {profile_name} profile digest"
@@ -347,10 +355,7 @@ fn execution_view(
         || value.get(crate::worker::isolation::SIBLING)
             != request.get(crate::worker::isolation::SIBLING)
         || view["outputs"] != request["outputs"]
-        || !matches!(
-            view["state"].as_str(),
-            Some("running" | "cancelling" | "cancelled" | "completed" | "uncertain" | "cleaned")
-        )
+        || !accepted_state
         || value["accepted_ms"].as_u64().is_none()
     {
         return Err("worker acknowledgment does not match the exec request".into());
@@ -381,7 +386,15 @@ fn cancellation_view(
     let view = public_job(receipt, route, submitter, Some(id))?;
     if !matches!(
         view["state"].as_str(),
-        Some("cancelling" | "cancelled" | "completed" | "uncertain" | "cleaning" | "cleaned")
+        Some(
+            "cancelling"
+                | "cancelled"
+                | "completed"
+                | "uncertain"
+                | "not_started"
+                | "cleaning"
+                | "cleaned"
+        )
     ) {
         return Err("worker returned an invalid state for cancellation".into());
     }
@@ -1300,6 +1313,18 @@ mod tests {
         assert!(
             execution_view(&reply, &route, "submitter", &request, STANDARD_PROFILE.name).is_ok()
         );
+        let mut rejected_launch = reply.clone();
+        rejected_launch["state"] = json!("not_started");
+        rejected_launch["not_started_reason"] = json!("launcher_changed");
+        rejected_launch["finished_ms"] = json!(1);
+        rejected_launch["exit_code"] = Value::Null;
+        rejected_launch["signal"] = Value::Null;
+        let ack = |reply: &Value| {
+            execution_view(reply, &route, "submitter", &request, STANDARD_PROFILE.name)
+        };
+        assert_eq!(ack(&rejected_launch).unwrap()["state"], "not_started");
+        rejected_launch["signal"] = json!(15);
+        assert_eq!(ack(&rejected_launch).unwrap()["state"], "uncertain");
         reply["argv"] = json!(["/bin/echo"]);
         assert!(
             execution_view(&reply, &route, "submitter", &request, STANDARD_PROFILE.name).is_err()
@@ -1821,6 +1846,17 @@ mod tests {
             reply["state"] = json!(state);
             assert!(cancellation_view(&reply, &route, "submitter", ID).is_ok());
         }
+        let mut before_launch = reply.clone();
+        before_launch["state"] = json!("not_started");
+        before_launch["started_ms"] = Value::Null;
+        before_launch["cancel_requested_ms"] = Value::Null;
+        before_launch["finished_ms"] = json!(5);
+        before_launch["exit_code"] = Value::Null;
+        before_launch["signal"] = Value::Null;
+        before_launch["not_started_reason"] = json!("launcher_changed");
+        let before_launch = cancellation_view(&before_launch, &route, "submitter", ID).unwrap();
+        assert_eq!(before_launch["state"], "not_started");
+        assert_eq!(before_launch["not_started_reason"], "launcher_changed");
         reply["state"] = json!("cancelled");
         reply["stop_reason"] = json!("timeout");
         reply["timeout_seconds"] = json!(42);

@@ -1,6 +1,7 @@
 use super::{
     check_identity, resolve_config, result, rpc, snapshot, ssh_command, valid_id, Configured, Route,
 };
+use crate::not_started::Reason as NotStarted;
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde_json::{json, Value};
@@ -36,6 +37,7 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
                     | "cancelled"
                     | "completed"
                     | "uncertain"
+                    | "not_started"
                     | "cleaning"
                     | "cleaned"
             )
@@ -92,6 +94,19 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
     }
     if let Some(reason) = Uncertainty::read(event) {
         reason.expose(&mut view);
+    }
+    if let Some(reason) = NotStarted::read(event) {
+        view["finished_ms"] = event["finished_ms"].clone();
+        if matches!(state, "cleaning" | "cleaned") {
+            view["discarded_failed"] = json!(true);
+        }
+        reason.expose(&mut view);
+    } else if state == "not_started" {
+        view["state"] = json!("uncertain");
+        if kind == state {
+            view["kind"] = json!("uncertain");
+        }
+        Uncertainty::Unrecorded.expose(&mut view);
     }
     if let Some(started_ms) = event.get("started_ms") {
         view["started_ms"] = json!(started_ms
@@ -362,6 +377,54 @@ mod tests {
         response["result"]["events"][0]["uncertainty_reason"] = json!("synthetic-private-code");
         let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
         assert_eq!(page["events"][0]["uncertainty_reason"], "unrecorded");
+        assert!(!page.to_string().contains("synthetic-private"));
+    }
+
+    #[test]
+    fn watch_keeps_not_started_evidence_and_sanitizes_the_worker_reply() {
+        let mut response = response();
+        let event = &mut response["result"]["events"][0];
+        event["state"] = json!("not_started");
+        event["kind"] = json!("not_started");
+        event["not_started_reason"] = json!("broker_check_timed_out");
+        event["finished_ms"] = json!(122);
+        event["exit_code"] = Value::Null;
+        event["diagnostic"] = json!("synthetic-private error");
+        let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
+        let event = &page["events"][0];
+        assert_eq!(event["kind"], "not_started");
+        assert_eq!(event["event_id"], page["next_cursor"]);
+        assert_eq!(event["not_started_reason"], "broker_check_timed_out");
+        assert_eq!(event["finished_ms"], 122);
+        assert_eq!(
+            event["diagnostic"],
+            "The configured broker launcher check timed out."
+        );
+        assert_eq!(event.get("exit_code"), Some(&Value::Null));
+        assert_eq!(event.get("signal"), Some(&Value::Null));
+        assert!(!page.to_string().contains("synthetic-private"));
+
+        let event = &mut response["result"]["events"][0];
+        event["state"] = json!("cleaned");
+        event["kind"] = json!("cleaned");
+        event["discarded_failed"] = json!(true);
+        let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
+        assert_eq!(
+            page["events"][0]["not_started_reason"],
+            "broker_check_timed_out"
+        );
+        assert_eq!(page["events"][0]["discarded_failed"], true);
+
+        let event = &mut response["result"]["events"][0];
+        event["state"] = json!("not_started");
+        event["kind"] = json!("not_started");
+        event["not_started_reason"] = json!("synthetic-private code");
+        event["exit_code"] = json!(7);
+        let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
+        assert!(page["events"][0].get("not_started_reason").is_none());
+        assert_eq!(page["events"][0]["state"], "uncertain");
+        assert_eq!(page["events"][0]["kind"], "uncertain");
+        assert_eq!(page["events"][0].get("exit_code"), Some(&Value::Null));
         assert!(!page.to_string().contains("synthetic-private"));
     }
 

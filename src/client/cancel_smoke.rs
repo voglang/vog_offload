@@ -585,7 +585,7 @@ impl Receipt {
             || target.terminal.as_ref().is_some_and(|view| {
                 matches!(
                     view["state"].as_str(),
-                    Some("cancelled" | "completed" | "uncertain")
+                    Some("cancelled" | "completed" | "uncertain" | "not_started")
                 )
             })
         {
@@ -603,7 +603,7 @@ impl Receipt {
                 Some("cancelling") => {
                     return self.wait_for_exit(0, "cancelled", &submitter, path, command);
                 }
-                Some("cancelled" | "completed" | "uncertain") => {
+                Some("cancelled" | "completed" | "uncertain" | "not_started") => {
                     self.jobs[0].terminal = Some(accepted);
                 }
                 _ => {

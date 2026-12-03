@@ -383,8 +383,10 @@ fn discarded_view(
         return Err("worker acknowledgment does not describe a discarded snapshot".into());
     }
     if failed {
+        let known_outcome = crate::not_started::Reason::read(value).is_some()
+            || (value[crate::not_started::FIELD].is_null() && known_failed_outcome(value));
         if view["discarded_failed"] != true
-            || !known_failed_outcome(value)
+            || !known_outcome
             || !view["output_manifest_sha256"].is_null()
             || !view["digest"].is_null()
             || !view["collected_ms"].is_null()
@@ -491,6 +493,44 @@ mod tests {
         assert_eq!(view(&signalled).unwrap()["signal"], 15);
         signalled["signal"] = json!(128);
         assert!(view(&signalled).is_err());
+    }
+
+    #[test]
+    fn failed_discard_acknowledgment_keeps_the_verified_not_started_outcome() {
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker-fixture".into(),
+            account: "worker-account".into(),
+            relay: None,
+            nono: None,
+        };
+        let receipt = json!({
+            "worker":route.worker,"account":route.account,"submitter":SUBMITTER,
+            "id":ID,"kind":"snapshot","state":"cleaned","manifest_sha256":"a".repeat(64),
+            "file_count":1,"snapshot_bytes":8,"cleaned_ms":2,"topic":"fixture",
+            "reason":"fixture pre-launch failure","exit_code":null,"signal":null,
+            "discarded_failed":true,"finished_ms":1,"not_started_reason":"launcher_changed",
+            "diagnostic":"synthetic-private path"
+        });
+        let view = discarded_view(&receipt, &route, SUBMITTER, ID, true).unwrap();
+        assert_eq!(view["not_started_reason"], "launcher_changed");
+        assert_eq!(view["finished_ms"], 1);
+        assert!(!view.to_string().contains("synthetic-private"));
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        for (field, replacement) in [
+            ("not_started_reason", json!("synthetic-private code")),
+            ("finished_ms", Value::Null),
+            ("exit_code", json!(1)),
+            ("signal", json!(15)),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = replacement;
+            assert!(
+                discarded_view(&invalid, &route, SUBMITTER, ID, true).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

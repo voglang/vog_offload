@@ -205,11 +205,21 @@ in the workspace, run:
 voff discard "$JOB_ID" --failed --host FGX
 ```
 
-This requires a completed snapshot you own with a recorded nonzero exit
-code or terminating signal. The receipt, exit code or signal, watch
-history, and retained logs stay available. You can repeat the command
-with the same ID after a lost reply. Upgrade the submitter to 0.1.38 and
-run `sudo voff worker provision` with 0.1.38 on the worker to enable it.
+For a snapshot you own, `--failed` accepts a completed job with a nonzero
+exit or terminating signal. Starting with voff 0.2.1 it also accepts a
+job whose worker verified that the workload never started. The receipt,
+watch history and retained logs stay available. After a lost discard
+reply, repeat the command with the same ID.
+
+To enable pre-launch recovery, update the submitter and provision the
+worker with 0.2.1 or later. Jobs accepted by older workers retain their
+existing recovery behavior.
+
+If status shows `not_started`, check `not_started_reason`, correct the
+cause and stage the inputs under a fresh job ID to retry. Discard the
+original workspace when you are done inspecting it. If status shows
+`uncertain`, the workload may have run. Preserve that workspace and
+investigate before deciding whether to run the work again.
 
 ### Provision the pinned Vog build tools on macOS
 
@@ -490,7 +500,9 @@ and `signal`, along with available job attribution (topic, reason and
 requester). A job that exits nonzero is still `completed`. When the
 worker records an `uncertain` outcome, status and watch show an
 `uncertainty_reason` code and a short diagnostic. The job's exit code
-and signal are null because its outcome is unverified.
+and signal are null because its outcome is unverified. A verified
+pre-launch failure produces a terminal `not_started` event with a
+`not_started_reason` and null exit code and signal.
 
 Save the event IDs and the next cursor durably with your handling of
 the events. If the connection or consumer fails before that save, retry
@@ -510,9 +522,10 @@ receipt can be inspected using `voff status JOB_ID`.
 
 Run `sudo voff worker status` on the execution host, including a Mac that
 also submits jobs to itself. No pairing is required. The report covers
-all submitters. An active job holds an execution lease. A running
-receipt without a live lease appears as uncertain. Staged and finished
-jobs are inactive and can still occupy disk space.
+all submitters. An active job holds an execution lease. When the lease
+is lost, the worker needs affirmative pre-launch evidence to report
+`not_started`. A loss around launch can leave the job `uncertain`.
+Staged and finished jobs are inactive and can still occupy disk space.
 
 Use the control and workspace paths to locate receipts, logs and job
 files. Sizes are allocated KiB at the time of the scan. A cleaned job
