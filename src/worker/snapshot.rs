@@ -1,3 +1,4 @@
+use super::cancel::StopReason;
 use super::{
     controlled_file, display, err, field, hex, job_id, lease_is_live, millis, owned_receipt,
     private_dir, publish_json, registry, remove_workspace, result, stage_lock, sync_dir, Config,
@@ -491,9 +492,15 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
         Some(entry) if !entry["output_manifest_sha256"].is_null() => {
             return Err("collected snapshot outputs require voff clean --digest".into())
         }
-        Some(entry) if super::outputs::verified_prover_timeout(&entry) => {
+        Some(entry) if crate::prover_status::failed_unsealed_timeout(&entry) => {
             return Err(
-                "verified prover timeout outputs require voff collect, then voff clean --digest"
+                "failed prover timeout seal requires voff discard JOB_ID --failed or a successful voff collect followed by voff clean --digest"
+                    .into(),
+            )
+        }
+        Some(entry) if StopReason::read(&entry) == Some(StopReason::ProverTimeout) => {
+            return Err(
+                "prover timeout handback requires verified shutdown before voff collect and voff clean --digest"
                     .into(),
             )
         }

@@ -2714,6 +2714,14 @@ fn worker_upgrades_a_0_2_0_controller_without_prelaunch_recovery() {
     assert_controller_upgrade("__check-not-started", "verified pre-launch failures");
 }
 
+#[test]
+fn worker_upgrades_a_controller_without_session_completion_checks() {
+    assert_controller_upgrade(
+        "__check-session-completion",
+        "macOS session completion checks",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

@@ -5,9 +5,16 @@ use super::{
 };
 use crate::not_started;
 use crate::proof_room_dispatch::{self, ProofRoom};
+pub(super) use crate::prover_status::STOP_VERIFIED_MS as PROVER_STOP_VERIFIED_MS;
+use crate::prover_status::{
+    self, verified_timeout as verified_prover_timeout,
+    OUTPUTS_SEALED_MS as PROVER_OUTPUTS_SEALED_MS,
+    OUTPUTS_SEAL_FAILED as PROVER_OUTPUTS_SEAL_FAILED,
+};
 use crate::snapshot::{
     add_size, executable, known_failed_outcome, open_optional_regular, open_regular, open_root,
-    read_file, validate_paths, Entry, OutputManifest, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
+    read_file, validate_paths, Entry, OutputManifest, COLLECTION_ACK_REQUIRED,
+    COLLECTION_VERIFIED_MS, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK, OUTPUT_SEALED_MS,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -21,20 +28,6 @@ const INCOMING: &str = "snapshot-outputs.new";
 const MANIFEST: &str = "manifest.json";
 const CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const DISCARDED_FAILED: &str = "discarded_failed";
-pub(super) const PROVER_STOP_VERIFIED_MS: &str = "prover_stop_verified_ms";
-const PROVER_OUTPUTS_SEALED_MS: &str = "prover_outputs_sealed_ms";
-const PROVER_OUTPUTS_SEAL_FAILED: &str = "prover_outputs_seal_failed";
-
-pub(super) fn verified_prover_timeout(receipt: &Value) -> bool {
-    receipt["kind"] == "snapshot"
-        && receipt[proof_room_dispatch::FIELD] == true
-        && receipt[proof_room_dispatch::PROVER_TIMEOUT]
-            .as_u64()
-            .is_some_and(|seconds| seconds > 0)
-        && cancel::StopReason::read(receipt) == Some(cancel::StopReason::ProverTimeout)
-        && receipt[PROVER_STOP_VERIFIED_MS].is_u64()
-        && receipt[crate::uncertainty::FIELD].is_null()
-}
 
 fn successful_proof_room(receipt: &Value) -> bool {
     receipt["state"] == "completed"
@@ -276,9 +269,6 @@ fn record_handback_seal(receipt: &mut Value) {
     if receipt[PROVER_OUTPUTS_SEALED_MS].is_null() {
         receipt[PROVER_OUTPUTS_SEALED_MS] = json!(millis());
     }
-    if let Some(fields) = receipt.as_object_mut() {
-        fields.remove(PROVER_OUTPUTS_SEAL_FAILED);
-    }
 }
 
 pub(super) fn seal_prover_timeout(
@@ -320,7 +310,7 @@ fn collect(
     if receipt["output_manifest_sha256"].is_null() {
         let registry = registry(config)?;
         receipt["output_manifest_sha256"] = json!(digest);
-        receipt["collected_ms"] = json!(millis());
+        receipt[OUTPUT_SEALED_MS] = json!(millis());
         if verified_prover_timeout(receipt) {
             record_handback_seal(receipt);
         }
@@ -329,16 +319,49 @@ fn collect(
         return Err("sealed output digest does not match the job receipt".into());
     }
     let mut view = identity(receipt);
+    view[COLLECTION_ACK_REQUIRED] = json!(true);
     view["manifest_sha256"] = json!(digest);
     view["files"] = json!(manifest.files);
     if let Some(absent) = manifest.absent {
         view["absent"] = json!(absent);
         if verified_prover_timeout(receipt) {
             view["stop_reason"] = json!(cancel::StopReason::ProverTimeout);
+            if receipt[PROVER_OUTPUTS_SEAL_FAILED] == true {
+                view[PROVER_OUTPUTS_SEAL_FAILED] = json!(true);
+                view[PROVER_OUTPUTS_SEALED_MS] = receipt[PROVER_OUTPUTS_SEALED_MS].clone();
+            }
         } else {
             view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
         }
     }
+    Ok(view)
+}
+
+fn verify_collection(
+    config: &Config,
+    id: &str,
+    receipt: &mut Value,
+    request: &Value,
+) -> Result<Value, String> {
+    let digest = field(request, "manifest_sha256")?;
+    if !hex(digest, 64) || receipt["output_manifest_sha256"] != digest {
+        return Err("collection confirmation requires the sealed output manifest SHA-256".into());
+    }
+    if !receipt[COLLECTION_VERIFIED_MS].is_u64() {
+        let (_, actual) = sealed_manifest(&sealed_root(&config.control(id))?, receipt)?;
+        if actual != digest {
+            return Err("sealed output digest does not match the job receipt".into());
+        }
+        let verified_ms = json!(millis());
+        receipt[COLLECTION_VERIFIED_MS] = verified_ms.clone();
+        if receipt["collected_ms"].is_null() {
+            receipt["collected_ms"] = verified_ms;
+        }
+        registry(config)?.publish(id, receipt)?;
+    }
+    let mut view = identity(receipt);
+    view["manifest_sha256"] = json!(digest);
+    view[COLLECTION_VERIFIED_MS] = receipt[COLLECTION_VERIFIED_MS].clone();
     Ok(view)
 }
 
@@ -376,7 +399,7 @@ fn sealed_output_index(
                     .is_ok()
             }) {
                 if verified_prover_timeout(receipt) {
-                    "declared output was absent when the prover timeout stopped the job"
+                    "declared output is absent from the prover timeout seal"
                 } else {
                     "declared output was absent when the proof room completed"
                 }
@@ -536,6 +559,9 @@ fn clean(
         Some("completed" | "cancelled")
             if receipt["state"] == "completed" || verified_prover_timeout(receipt) =>
         {
+            if !receipt[COLLECTION_VERIFIED_MS].is_u64() {
+                return Err("cleanup requires verified collection. Upgrade the submitter and its relay to the current voff release, then repeat voff collect JOB_ID --dest DIRECTORY before retrying clean".into());
+            }
             let (_, actual) = sealed_manifest(&sealed_root(&control)?, receipt)?;
             if actual != digest {
                 return Err("sealed output digest does not match the job receipt".into());
@@ -570,7 +596,7 @@ fn discard_failed(
     id: &str,
     receipt: &mut Value,
 ) -> Result<Value, String> {
-    let required = "failed discard requires a verified not_started snapshot or a completed snapshot with a known failed outcome";
+    let required = "failed discard requires a verified not_started snapshot, a completed snapshot with a known failed outcome, or a verified prover timeout with a failed output seal";
     let control = config.control(id);
     if collected(receipt) {
         return Err("collected snapshot outputs require voff clean --digest".into());
@@ -582,41 +608,55 @@ fn discard_failed(
                 .into(),
         );
     }
-    if !receipt["collected_ms"].is_null() {
+    if !receipt["collected_ms"].is_null() || !receipt[COLLECTION_VERIFIED_MS].is_null() {
         return Err("snapshot receipt records collection without an output digest".into());
     }
+    if !receipt[OUTPUT_SEALED_MS].is_null() {
+        return Err("snapshot receipt records a seal without an output digest".into());
+    }
+    let state = receipt["state"].as_str();
     let not_started = not_started::Reason::verified_receipt(receipt).is_some();
-    let failed_execution = receipt["state"] != "not_started"
+    let failed_timeout = matches!(state, Some("cancelled" | "cleaning" | "cleaned"))
+        && prover_status::failed_unsealed_timeout(receipt);
+    let failed_execution = matches!(state, Some("completed" | "cleaning" | "cleaned"))
         && receipt[not_started::FIELD].is_null()
+        && !prover_status::has_timeout_handback(receipt)
         && known_failed_outcome(receipt);
-    if !not_started && !failed_execution {
+    if !not_started && !failed_execution && !failed_timeout {
         return Err(required.into());
     }
     if snapshot::discard_pending(config, submitter, id)? {
         return Err("resume ordinary snapshot discard with voff discard JOB_ID".into());
     }
-    // A controller can still be releasing its resources immediately after
-    // it publishes a verified prelaunch failure.
+    // The controller can still hold its lease after publishing a prelaunch
+    // failure or verifying a prover stop. Hold the idle probe through removal.
     let lease = control.join("lease.lock");
-    let _lease = if not_started && receipt["state"] != "cleaned" && snapshot::exists(&lease)? {
-        let lease = controlled_file(&lease, false)?;
-        if lease.metadata().map_err(err)?.nlink() != 1 {
-            return Err("unsafe execution lease".into());
+    let _lease = if state != Some("cleaned") && (failed_timeout || not_started) {
+        if snapshot::exists(&lease)? {
+            let lease = controlled_file(&lease, false)?;
+            if lease.metadata().map_err(err)?.nlink() != 1 {
+                return Err("unsafe execution lease".into());
+            }
+            if lease_is_live(&lease).map_err(err)? {
+                return Err(
+                    "conflict: the controller still holds the execution lease; retry discard"
+                        .into(),
+                );
+            }
+            Some(lease)
+        } else if failed_timeout {
+            return Err("verified prover timeout is missing its execution lease".into());
+        } else {
+            None
         }
-        if lease_is_live(&lease).map_err(err)? {
-            return Err(
-                "conflict: the controller still holds the execution lease; retry discard".into(),
-            );
-        }
-        Some(lease)
     } else {
         None
     };
     if not_started && snapshot::exists(&control.join("invocations.log"))? {
         return Err("snapshot invocation record contradicts the not_started receipt".into());
     }
-    match receipt["state"].as_str() {
-        Some("completed" | "not_started") if receipt[DISCARDED_FAILED].is_null() => {
+    match state {
+        Some("completed" | "not_started" | "cancelled") if receipt[DISCARDED_FAILED].is_null() => {
             snapshot::verify_workspace(config, submitter, id, None)?;
             receipt["state"] = json!("cleaning");
             receipt[DISCARDED_FAILED] = json!(true);
@@ -679,6 +719,7 @@ pub(super) fn request(
     }
     match operation {
         "collect-snapshot" => collect(config, submitter, id, &mut receipt),
+        "verify-collection" => verify_collection(config, id, &mut receipt, request),
         "read-output" => read_chunk(&control, &receipt, request),
         _ => Err("invalid snapshot output operation".into()),
     }
@@ -759,6 +800,80 @@ mod tests {
 
     fn clean_request(manifest: &Value) -> Value {
         json!({"v":1,"op":"clean-snapshot","id":ID,"manifest_sha256":manifest["manifest_sha256"]})
+    }
+
+    fn ack_request(manifest: &Value) -> Value {
+        json!({"v":1,"op":"verify-collection","id":ID,"manifest_sha256":manifest["manifest_sha256"]})
+    }
+
+    #[test]
+    fn cleaning_a_seal_requires_verified_collection() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        fs::write(config.workspace(ID).join("output"), b"only worker copy").unwrap();
+        let status = || dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        let watch = |after: &Value| {
+            let mut request = json!({"v":1,"op":"watch"});
+            if after.is_string() {
+                request["after"] = after.clone();
+            }
+            dispatch(&config, &request).unwrap()
+        };
+        let completed = watch(&Value::Null);
+        let collected = dispatch(&config, &collect_request()).unwrap();
+        assert_eq!(collected[COLLECTION_ACK_REQUIRED], true);
+        let sealed = status();
+        assert_eq!(
+            sealed["output_manifest_sha256"],
+            collected["manifest_sha256"]
+        );
+        assert!(sealed[OUTPUT_SEALED_MS].is_u64());
+        assert!(sealed["collected_ms"].is_null());
+        assert!(sealed[COLLECTION_VERIFIED_MS].is_null());
+        let sealed_page = watch(&completed["next_cursor"]);
+        assert_eq!(sealed_page["events"][0]["kind"], "baseline");
+        assert_eq!(sealed_page["events"][0]["collected"], false);
+        assert_eq!(
+            sealed_page["events"][0][OUTPUT_SEALED_MS],
+            sealed[OUTPUT_SEALED_MS]
+        );
+        let sealed_receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        let clean = clean_request(&collected);
+        let error = dispatch(&config, &clean).unwrap_err();
+        assert!(error.contains("voff collect"), "{error}");
+        assert!(config.workspace(ID).is_dir());
+        assert!(config.control(ID).join(SEALED).is_dir());
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), sealed_receipt);
+
+        let ack = ack_request(&collected);
+        let mut wrong_digest = ack.clone();
+        wrong_digest["manifest_sha256"] = json!("0".repeat(64));
+        assert!(dispatch(&config, &wrong_digest).is_err());
+        assert!(request(&config, "other-owner", ID, &ack).is_err());
+        let verified = dispatch(&config, &ack).unwrap();
+        assert_eq!(dispatch(&config, &ack).unwrap(), verified);
+        let verified_ms = &verified[COLLECTION_VERIFIED_MS];
+        assert!(verified_ms.is_u64());
+        assert_eq!(&status()["collected_ms"], verified_ms);
+        assert_eq!(&status()[COLLECTION_VERIFIED_MS], verified_ms);
+        let verified_page = watch(&sealed_page["next_cursor"]);
+        let events = verified_page["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "collected");
+        assert_eq!(events[0]["collected"], true);
+        assert_eq!(&events[0][COLLECTION_VERIFIED_MS], verified_ms);
+        assert_eq!(
+            watch(&completed["next_cursor"])["events"][0],
+            sealed_page["events"][0]
+        );
+        assert!(config.workspace(ID).is_dir());
+        assert!(config.control(ID).join(SEALED).is_dir());
+
+        let cleaned = dispatch(&config, &clean).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(&cleaned[COLLECTION_VERIFIED_MS], verified_ms);
+        assert_eq!(dispatch(&config, &clean).unwrap(), cleaned);
+        assert!(!config.workspace(ID).exists());
+        assert!(!config.control(ID).join(SEALED).exists());
     }
 
     fn failed_discard_request() -> Value {
@@ -1066,6 +1181,7 @@ mod tests {
                 .contains("absent when the proof room completed"));
             assert!(dispatch(&config, &chunk_request("room/scratch", 0)).is_err());
 
+            dispatch(&config, &ack_request(&collected)).unwrap();
             let clean = clean_request(&collected);
             let cleaned = dispatch(&config, &clean).unwrap();
             assert_eq!(cleaned["state"], "cleaned");
@@ -1183,9 +1299,19 @@ mod tests {
             if published {
                 receipt["output_manifest_sha256"] = json!(digest);
                 receipt["collected_ms"] = json!(100);
+                // A legacy worker used the collection event to report the seal.
+                registry(&config).unwrap().publish(ID, &receipt).unwrap();
+            } else {
+                write_receipt(&control, &receipt).unwrap();
             }
-            write_receipt(&control, &receipt).unwrap();
             fs::remove_file(&proof_file).unwrap();
+            let previous = dispatch(&config, &json!({"v":1,"op":"watch"})).unwrap();
+            let previous_events = previous["events"].as_array().unwrap();
+            if published {
+                let legacy = previous_events.last().unwrap();
+                assert_eq!(legacy["kind"], "collected");
+                assert!(legacy[COLLECTION_VERIFIED_MS].is_null());
+            }
 
             let collected = dispatch(&config, &collect_request()).unwrap();
             assert_eq!(collected["manifest_sha256"], digest);
@@ -1197,8 +1323,31 @@ mod tests {
                 "7072652d757067726164652070726f6f66"
             );
             let clean = clean_request(&collected);
+            assert!(dispatch(&config, &clean)
+                .unwrap_err()
+                .contains("verified collection"));
+            let verified = dispatch(&config, &ack_request(&collected)).unwrap();
+            if published {
+                let replay = dispatch(&config, &json!({"v":1,"op":"watch"})).unwrap();
+                let replay_events = replay["events"].as_array().unwrap();
+                assert_eq!(&replay_events[..previous_events.len()], previous_events);
+                let evidence = replay_events.last().unwrap();
+                assert_eq!(evidence["kind"], "baseline");
+                assert_eq!(
+                    evidence[COLLECTION_VERIFIED_MS],
+                    verified[COLLECTION_VERIFIED_MS]
+                );
+            }
             let cleaned = dispatch(&config, &clean).unwrap();
             assert_eq!(cleaned["state"], "cleaned");
+            assert_eq!(
+                cleaned[COLLECTION_VERIFIED_MS],
+                verified[COLLECTION_VERIFIED_MS]
+            );
+            if published {
+                assert_eq!(cleaned["collected_ms"], 100);
+                assert_eq!(cleaned[OUTPUT_SEALED_MS], 100);
+            }
             assert_eq!(dispatch(&config, &clean).unwrap(), cleaned);
         }
     }
@@ -1251,6 +1400,7 @@ mod tests {
         assert!(dispatch(&config, &chunk_request("room/undeclared", 0)).is_err());
         let wrong = clean_request(&json!({"manifest_sha256":"0".repeat(64)}));
         assert!(dispatch(&config, &wrong).is_err());
+        dispatch(&config, &ack_request(&collected)).unwrap();
         let clean = clean_request(&collected);
         let cleaned = dispatch(&config, &clean).unwrap();
         assert_eq!(cleaned["state"], "cleaned");
@@ -1302,7 +1452,170 @@ mod tests {
         let handback = dispatch(&config, &collect_request()).unwrap();
         assert_eq!(handback["files"][0]["size"], 0);
         assert_eq!(handback["absent"], json!([proof]));
-        assert!(owned_receipt(&config, OWNER, ID).unwrap()[PROVER_OUTPUTS_SEAL_FAILED].is_null());
+        assert_eq!(handback[PROVER_OUTPUTS_SEAL_FAILED], true);
+        assert!(handback[PROVER_OUTPUTS_SEALED_MS].is_u64());
+        let receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        assert_eq!(receipt[PROVER_OUTPUTS_SEAL_FAILED], true);
+        assert_eq!(
+            receipt[PROVER_OUTPUTS_SEALED_MS],
+            handback[PROVER_OUTPUTS_SEALED_MS]
+        );
+        assert_eq!(dispatch(&config, &collect_request()).unwrap(), handback);
+        assert!(dispatch(&config, &failed_discard_request()).is_err());
+        dispatch(&config, &ack_request(&handback)).unwrap();
+        assert_eq!(
+            dispatch(&config, &clean_request(&handback)).unwrap()["state"],
+            "cleaned"
+        );
+    }
+
+    #[test]
+    fn failed_prover_timeout_discard_requires_owner_and_idle_lease_and_can_resume() {
+        let trace = proof_room_dispatch::TRACE_PATH;
+        let report = "room/REPORT.md";
+        let (fixture, config) = Fixture::completed(&[trace, report]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let mut receipt = timeout_receipt(&config);
+        receipt["finished_ms"] = json!(123);
+        receipt["stderr_bytes"] = json!(logs::Capture::init(&control, logs::STDERR)
+            .unwrap()
+            .run(b"retained prover log".as_slice())
+            .unwrap());
+        write_receipt(&control, &receipt).unwrap();
+        fs::create_dir(workspace.join("room")).unwrap();
+        fs::write(workspace.join(report), b"recoverable report").unwrap();
+        seal_prover_timeout(&config, OWNER, ID).unwrap();
+        assert!(dispatch(&config, &collect_request())
+            .unwrap_err()
+            .contains("trace"));
+        assert!(snapshot::discard(&config, OWNER, ID).is_err());
+        assert_eq!(
+            dispatch(&config, &inspect_request(report)).unwrap()["file"]["sha256"],
+            crate::digest(b"recoverable report").unwrap()
+        );
+
+        let discard = failed_discard_request();
+        assert!(request(&config, "other-owner", ID, &discard)
+            .unwrap_err()
+            .contains("unavailable"));
+        let wrong_digest = clean_request(&json!({"manifest_sha256":"0".repeat(64)}));
+        assert!(dispatch(&config, &wrong_digest).is_err());
+        let lease_path = control.join("lease.lock");
+        assert!(dispatch(&config, &discard).is_err());
+        let lease = controlled_file(&lease_path, true).unwrap();
+        super::super::lock(&lease, true).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("still holds the execution lease"));
+        drop(lease);
+        let alias = control.join("lease-alias");
+        fs::hard_link(&lease_path, &alias).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("unsafe execution lease"));
+        fs::remove_file(alias).unwrap();
+        assert!(workspace.is_dir());
+        let watch = json!({"v":1,"op":"watch"});
+        let before = dispatch(&config, &watch).unwrap();
+
+        let incoming = control.join(INCOMING);
+        symlink(&fixture.0, &incoming).unwrap();
+        assert!(dispatch(&config, &discard).is_err());
+        let cleaning = owned_receipt(&config, OWNER, ID).unwrap();
+        assert_eq!(cleaning["state"], "cleaning");
+        assert_eq!(cleaning[DISCARDED_FAILED], true);
+        assert!(workspace.is_dir());
+        assert!(snapshot::discard(&config, OWNER, ID)
+            .unwrap_err()
+            .contains("--failed"));
+        assert!(dispatch(&config, &wrong_digest).is_err());
+
+        fs::remove_file(&incoming).unwrap();
+        private_dir(&incoming, true).unwrap();
+        fs::write(incoming.join(payload(0)), b"interrupted output seal").unwrap();
+        snapshot::remove_owned_workspace(&config, OWNER, ID).unwrap();
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+        assert_eq!(cleaned[cancel::STOP_REASON], "prover_timeout");
+        assert_eq!(cleaned[PROVER_STOP_VERIFIED_MS], 123);
+        assert_eq!(cleaned[PROVER_OUTPUTS_SEAL_FAILED], true);
+        assert_eq!(cleaned["finished_ms"], 123);
+        assert_eq!(cleaned["signal"], 6);
+        assert!(cleaned["output_manifest_sha256"].is_null());
+        assert!(!workspace.exists());
+        assert!(!incoming.exists());
+        assert!(dispatch(&config, &inspect_request(report)).is_err());
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+        let logs = dispatch(&config, &json!({"v":1,"op":"logs","id":ID})).unwrap();
+        assert_eq!(logs["stderr"]["text"], "retained prover log");
+
+        let after = dispatch(&config, &watch).unwrap();
+        let before = before["events"].as_array().unwrap();
+        let after = after["events"].as_array().unwrap();
+        assert_eq!(&after[..before.len()], before);
+        assert_eq!(after.len(), before.len() + 2);
+        for (event, state) in after[before.len()..].iter().zip(["cleaning", "cleaned"]) {
+            assert_eq!(event["state"], state);
+            assert_eq!(event[cancel::STOP_REASON], "prover_timeout");
+            assert_eq!(event[PROVER_OUTPUTS_SEAL_FAILED], true);
+            assert_eq!(event["collected"], false);
+        }
+    }
+
+    #[test]
+    fn failed_prover_timeout_discard_refuses_unverified_and_committed_handback() {
+        let proof = "room/Proof.lean";
+        let (_fixture, config) = Fixture::completed(&[proof]);
+        let control = config.control(ID);
+        let mut failed = timeout_receipt(&config);
+        failed[PROVER_OUTPUTS_SEAL_FAILED] = json!(true);
+        controlled_file(&control.join("lease.lock"), true).unwrap();
+        let discard = failed_discard_request();
+        for (field, value) in [
+            (PROVER_OUTPUTS_SEAL_FAILED, Value::Null),
+            (PROVER_OUTPUTS_SEAL_FAILED, json!("true")),
+            (PROVER_STOP_VERIFIED_MS, Value::Null),
+            (PROVER_OUTPUTS_SEALED_MS, json!(124)),
+            (proof_room_dispatch::FIELD, json!("qualification")),
+            (proof_room_dispatch::PROVER_TIMEOUT, json!(0)),
+            ("collected_ms", json!(124)),
+            (OUTPUT_SEALED_MS, json!(124)),
+            (COLLECTION_VERIFIED_MS, json!(124)),
+            ("digest", json!("0".repeat(64))),
+            ("output_manifest_sha256", json!("0".repeat(64))),
+            (cancel::STOP_REASON, json!("timeout")),
+            (
+                crate::uncertainty::FIELD,
+                json!("process_group_verification_failed"),
+            ),
+            ("state", json!("completed")),
+            ("state", json!("uncertain")),
+        ] {
+            let mut receipt = failed.clone();
+            receipt[field] = value;
+            write_receipt(&control, &receipt).unwrap();
+            assert!(dispatch(&config, &discard).is_err(), "{field}: {receipt}");
+            assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+            assert!(config.workspace(ID).is_dir());
+        }
+        write_receipt(&control, &failed).unwrap();
+        let (_, digest) = seal(&config, OWNER, ID, &failed).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("voff collect"));
+        assert!(snapshot::discard(&config, OWNER, ID).is_err());
+        let handback = dispatch(&config, &collect_request()).unwrap();
+        assert_eq!(handback["manifest_sha256"], digest);
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("voff clean --digest"));
+        dispatch(&config, &ack_request(&handback)).unwrap();
+        assert_eq!(
+            dispatch(&config, &clean_request(&handback)).unwrap()["state"],
+            "cleaned"
+        );
     }
 
     #[test]
@@ -1340,6 +1653,7 @@ mod tests {
         write_receipt(&config.control(ID), &receipt).unwrap();
         assert!(seal_prover_timeout(&config, OWNER, ID).is_err());
         assert!(dispatch(&config, &collect_request()).is_err());
+        assert!(snapshot::discard(&config, OWNER, ID).is_err());
 
         receipt[PROVER_STOP_VERIFIED_MS] = json!(123);
         receipt["state"] = json!("uncertain");
@@ -1726,8 +2040,8 @@ mod tests {
             collected
         );
         assert_eq!(
-            owned_receipt(&config, OWNER, ID).unwrap()["collected_ms"],
-            receipt["collected_ms"]
+            owned_receipt(&config, OWNER, ID).unwrap()[OUTPUT_SEALED_MS],
+            receipt[OUTPUT_SEALED_MS]
         );
         for offset in [0, CHUNK_BYTES, bytes.len()] {
             let reply = request(
@@ -1777,6 +2091,7 @@ mod tests {
         assert!(workspace.exists());
         let clean = clean_request(&collected);
         assert!(request(&config, "other-owner", ID, &clean).is_err());
+        dispatch(&config, &ack_request(&collected)).unwrap();
         let cleaned = request(&config, OWNER, ID, &clean).unwrap();
         assert_eq!(cleaned["state"], "cleaned");
         assert_eq!(cleaned["output_manifest_sha256"], expected_digest);
@@ -1893,7 +2208,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("output_manifest_sha256");
-        receipt.as_object_mut().unwrap().remove("collected_ms");
+        receipt.as_object_mut().unwrap().remove(OUTPUT_SEALED_MS);
         write_receipt(&control, &receipt).unwrap();
         fs::write(workspace.join("output"), b"edited after seal").unwrap();
         assert!(dispatch(&config, &discard)
@@ -1935,6 +2250,7 @@ mod tests {
         let workspace = config.workspace(ID);
         fs::write(workspace.join("output"), b"verified output").unwrap();
         let collected = request(&config, OWNER, ID, &collect_request()).unwrap();
+        dispatch(&config, &ack_request(&collected)).unwrap();
         fs::rename(&workspace, fixture.0.join("original-workspace")).unwrap();
         private_dir(&workspace, true).unwrap();
         assert!(request(&config, OWNER, ID, &clean_request(&collected))

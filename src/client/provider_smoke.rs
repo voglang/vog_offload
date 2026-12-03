@@ -414,10 +414,14 @@ impl Receipt {
         save(receipt, self)?;
         self.terminal.as_ref().unwrap().verify(provider)?;
 
-        let result = self.read_result(provider, command)?;
+        let (result, ack_required) = self.read_result(provider, &state.join(OUTPUT), command)?;
         let hash = result.manifest_sha256.clone();
         self.verified_result = Some(result);
         save(receipt, self)?;
+        if ack_required {
+            execution::verify_collection_on(&self.route, &self.submitter, &self.job_id, &hash, command)
+                .map_err(|error| format!("The verified {name} result was saved, but worker confirmation failed: {error}. Repeat voff collect for this job to confirm its outputs before cleanup"))?;
+        }
         execution::clean_on(&self.route, &self.submitter, &self.job_id, &hash, command).map_err(
             |_| {
                 format!(
@@ -485,8 +489,9 @@ impl Receipt {
     fn read_result(
         &self,
         provider: Provider,
+        output: &Path,
         command: &mut impl FnMut(&Route) -> Command,
-    ) -> Result<VerifiedResult, String> {
+    ) -> Result<(VerifiedResult, bool), String> {
         let name = provider.name;
         let value = execution::control(
             &self.route,
@@ -495,6 +500,7 @@ impl Receipt {
             command,
         )
         .map_err(|_| format!("Could not collect the {name} smoke output manifest"))?;
+        let ack_required = execution::collection_ack_required(&value)?;
         let (manifest, hash) =
             execution::output_manifest(&value, &self.route, &self.submitter, &self.job_id)?;
         let [entry] = manifest.files.as_slice() else {
@@ -527,7 +533,11 @@ impl Receipt {
                 "{name} smoke output does not match its manifest digest"
             ));
         }
-        verified_result(provider, &bytes, hash)
+        let result = verified_result(provider, &bytes, hash)?;
+        if ack_required {
+            atomic_write(output, &bytes)?;
+        }
+        Ok((result, ack_required))
     }
 }
 
@@ -1488,7 +1498,7 @@ exit "$MOCK_EXIT"
             ),
             (
                 "collect-snapshot",
-                json!({"files":manifest.files,"manifest_sha256":hash}),
+                json!({"files":manifest.files,"manifest_sha256":hash,"collection_ack_required":true}),
             ),
             (
                 "read-output",
@@ -1496,12 +1506,30 @@ exit "$MOCK_EXIT"
             ),
         ]);
         if success {
+            steps.push_back((
+                "verify-collection",
+                json!({
+                    "manifest_sha256":hash,"collection_verified_ms":1,
+                }),
+            ));
             steps.push_back(("clean-snapshot", json!({
                     "kind":"snapshot","state":"cleaned","output_manifest_sha256":hash,"cleaned_ms":2,
                 })));
         }
         let result = run_with(provider, settings.clone(), None, false, |_: &Route| {
             let (expected, mut reply) = steps.pop_front().expect("unexpected worker call");
+            if expected == "verify-collection" {
+                let run = fs::read_dir(settings.state_dir.join("smoke"))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                assert_eq!(fs::read(run.join(OUTPUT)).unwrap(), bytes);
+                let receipt: Value =
+                    serde_json::from_slice(&fs::read(run.join("receipt.json")).unwrap()).unwrap();
+                assert_eq!(receipt["verified_result"]["manifest_sha256"], hash);
+            }
             reply["worker"] = json!(settings.route.worker);
             reply["account"] = json!(settings.route.account);
             reply["submitter"] = json!("fixture-submitter");
@@ -1536,6 +1564,8 @@ exit "$MOCK_EXIT"
                                 && $request->{limit} * 2 == length($reply->{data_hex});
                             $reply->{path} = $request->{path};
                             $reply->{offset} = $request->{offset};
+                        } elsif ($request->{op} eq "verify-collection") {
+                            die unless $request->{manifest_sha256} eq $reply->{manifest_sha256};
                         } elsif ($request->{op} eq "clean-snapshot") {
                             die unless $request->{manifest_sha256} eq $reply->{output_manifest_sha256};
                         }
@@ -1584,6 +1614,7 @@ exit "$MOCK_EXIT"
             assert_eq!(receipt["verified_result"]["manifest_sha256"], hash);
             assert_eq!(receipt["cleaned"], true);
         } else {
+            assert!(!dir.join(OUTPUT).exists());
             let error = result.unwrap_err();
             assert!(error.contains("exact PONG"), "{error}");
             assert!(!error.contains(PROVIDER_CANARY), "{error}");

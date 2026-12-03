@@ -380,18 +380,18 @@ pub(super) fn monitor<'a>(
             proof_cleanup_since = Some(Instant::now());
         }
         // The launcher can exit and close every pipe while a child keeps
-        // working. Keep its PID reserved until the group has stopped so a
-        // concurrent cancellation can still signal the same group.
-        let ready_to_check_group = if cancelling {
+        // working. Keep its PID reserved until the workload has stopped so
+        // a concurrent cancellation can still signal the same processes.
+        let ready_to_check_processes = if cancelling {
             forced
         } else {
             drained || proof_cleanup_since.is_some()
         };
-        if launcher_exited && !stopped && ready_to_check_group {
+        if launcher_exited && !stopped && ready_to_check_processes {
             let result = if cancelling || proof_cleanup_since.is_some() {
-                job_processes_stopped(group)
+                force_job_processes_until_stopped(group)
             } else {
-                group_stopped(group)
+                job_processes_stopped(group)
             };
             match result {
                 Ok(confirmed) => stopped = confirmed,
@@ -420,7 +420,7 @@ pub(super) fn monitor<'a>(
                     let naturally_done = (|| {
                         launcher_exited = launcher_exited || exited(group)?;
                         if launcher_exited && !proof_room && logs_drained() && !stopped {
-                            stopped = group_stopped(group)?;
+                            stopped = job_processes_stopped(group)?;
                         }
                         Ok::<_, io::Error>(
                             launcher_exited && (proof_room || stopped && logs_drained()),
@@ -577,6 +577,17 @@ fn stop_job_processes(group: libc::pid_t, signal: libc::c_int) -> io::Result<()>
 fn job_processes_stopped(group: libc::pid_t) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
+        macos_session::stopped(group)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        group_stopped(group)
+    }
+}
+
+fn force_job_processes_until_stopped(group: libc::pid_t) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
         macos_session::force_until_stopped(group)
     }
     #[cfg(not(target_os = "macos"))]
@@ -585,6 +596,7 @@ fn job_processes_stopped(group: libc::pid_t) -> io::Result<bool> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn group_stopped(group: libc::pid_t) -> io::Result<bool> {
     match group_signal(group, 0) {
         Ok(false) => Ok(true),
@@ -600,80 +612,8 @@ fn group_stopped(group: libc::pid_t) -> io::Result<bool> {
                 Ok(false)
             }
         }
-        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
-            #[cfg(target_os = "macos")]
-            {
-                // Darwin excludes zombies from killpg and can report EPERM
-                // for a group with only the held launcher and other zombies.
-                macos_group_stopped(group)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                Ok(false)
-            }
-        }
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => Ok(false),
         Err(error) => Err(error),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_group_stopped(group: libc::pid_t) -> io::Result<bool> {
-    let members = macos_group_members(group)?;
-    for &pid in &members {
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
-        let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
-        // A nonzero argument includes zombies in the BSD process query.
-        let received = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDT_SHORTBSDINFO,
-                1,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if received == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(false);
-            }
-            return Err(error);
-        }
-        if received != size {
-            return Err(io::Error::other("invalid BSD process status size"));
-        }
-        let info = unsafe { info.assume_init() };
-        if info.pbsi_pgid != group as u32 || info.pbsi_status != libc::SZOMB {
-            return Ok(false);
-        }
-    }
-    // A member may have forked between the PID list and its individual
-    // status check. Look for any additional processes after those checks.
-    Ok(macos_group_members(group)?
-        .iter()
-        .all(|pid| members.contains(pid)))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_group_members(group: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
-    let mut members = vec![0; 16];
-    loop {
-        let capacity = libc::c_int::try_from(members.len() * std::mem::size_of::<libc::pid_t>())
-            .map_err(|_| io::Error::other("process group list is too large"))?;
-        let count =
-            unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), capacity) };
-        if count < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let count = count as usize;
-        if count > members.len() {
-            return Err(io::Error::other("invalid process group list size"));
-        }
-        if count < members.len() {
-            members.truncate(count);
-            return Ok(members);
-        }
-        members.resize(members.len() * 2, 0);
     }
 }
 
@@ -805,15 +745,15 @@ mod tests {
             assert!(Instant::now() < deadline, "launcher did not exit");
             std::thread::sleep(POLL);
         }
-        assert!(!group_stopped(group).unwrap());
+        assert!(!job_processes_stopped(group).unwrap());
         request_stop(group, libc::SIGTERM).unwrap();
-        assert!(!group_stopped(group).unwrap());
+        assert!(!job_processes_stopped(group).unwrap());
         request_stop(group, libc::SIGKILL).unwrap();
-        assert_eq!(launcher.wait().unwrap().code(), Some(17));
-        while !group_stopped(group).unwrap() {
+        while !job_processes_stopped(group).unwrap() {
             assert!(Instant::now() < deadline, "job group did not stop");
             std::thread::sleep(POLL);
         }
+        assert_eq!(launcher.wait().unwrap().code(), Some(17));
         assert_eq!(pipe.read(&mut ready).unwrap(), 0);
     }
 }

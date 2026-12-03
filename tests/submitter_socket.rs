@@ -513,6 +513,7 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
         let deadline = Instant::now() + Duration::from_secs(20);
         let info =
             json!({"v":1,"ok":true,"result":{"host":HOST,"worker":WORKER,"account":account}});
+        let mut lose_collection_reply = true;
         while !stop.load(Ordering::Relaxed) {
             let (mut stream, _) = match listener.accept() {
                 Ok(connection) => connection,
@@ -537,6 +538,11 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
             } else {
                 synthetic_worker(&config, &mut stream, request)
             };
+            if request["op"] == "verify-collection" && lose_collection_reply {
+                assert_eq!(reply["ok"], true, "{reply}");
+                lose_collection_reply = false;
+                continue;
+            }
             write_frame(&mut stream, &json!({"reply":reply}));
         }
     });
@@ -600,13 +606,40 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
         assert!(Instant::now() < deadline, "synthetic job did not complete");
         thread::sleep(Duration::from_millis(20));
     }
-    let collected = invoke("collect", job)
-        .arg("--dest")
-        .arg(&destination)
-        .output()
-        .unwrap();
-    assert!(collected.status.success(), "{collected:?}");
+    let collect = || {
+        invoke("collect", job)
+            .arg("--dest")
+            .arg(&destination)
+            .output()
+            .unwrap()
+    };
+    let lost = collect();
+    assert!(!lost.status.success(), "{lost:?}");
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("Repeat the same voff collect command"));
     assert_eq!(fs::read(destination.join("result.bin")).unwrap(), bytes);
+    let verified = parse_output(invoke("status", job).output().unwrap());
+    assert!(verified["output_sealed_ms"].is_u64());
+    assert!(verified["collection_verified_ms"].is_u64());
+    let collected = parse_output(collect());
+    assert_eq!(
+        collected["collection_verified_ms"],
+        verified["collection_verified_ms"]
+    );
+    assert_eq!(
+        collected["manifest_sha256"],
+        verified["output_manifest_sha256"]
+    );
+    let clean = || {
+        parse_output(
+            invoke("clean", job)
+                .args(["--digest", collected["manifest_sha256"].as_str().unwrap()])
+                .output()
+                .unwrap(),
+        )
+    };
+    let cleaned = clean();
+    assert_eq!(cleaned["state"], "cleaned");
+    assert_eq!(clean(), cleaned);
 
     let unlaunched = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     assert_eq!(stage(unlaunched)["state"], "staged");

@@ -186,7 +186,14 @@ must finish with that controller.
 
 Run the collection command after status reports `completed`. Repeating
 the same dispatch after a lost reply returns the existing execution.
-Collection reads only the declared regular files. After verifying the
+Collection reads only the declared regular files. On a worker that
+requires collection acknowledgment, `output_sealed_ms` means the worker
+saved a stable copy. `collection_verified_ms` means the submitter
+confirmed the local copy. After a disconnect, repeat the same collect
+command with the same destination. It can verify the files already there
+and finish the acknowledgment. Older workers use `collected_ms` when they
+seal files and cannot confirm that the submitter received them.
+After verifying the
 local results, use the **output** manifest digest from collection with
 `voff clean "$JOB_ID" --host FGX --digest "$OUTPUT_SHA256"`. The job
 receipt remains available.
@@ -207,9 +214,13 @@ voff discard "$JOB_ID" --failed --host FGX
 
 For a snapshot you own, `--failed` accepts a completed job with a nonzero
 exit or terminating signal. Starting with voff 0.2.1 it also accepts a
-job whose worker verified that the workload never started. The receipt,
-watch history and retained logs stay available. After a lost discard
-reply, repeat the command with the same ID.
+job whose worker verified that the workload never started. A cancelled
+proof room is eligible when the worker verified the prover timeout
+shutdown, recorded a failed output seal and holds no live execution
+lease. Use `voff retrieve` first to save any declared files you still need.
+A committed seal requires `voff collect` followed by `voff clean`.
+The receipt, watch history and retained logs stay available. After a
+lost discard reply, repeat the command with the same ID.
 
 To enable pre-launch recovery, update the submitter and provision the
 worker with 0.2.1 or later. Jobs accepted by older workers retain their
@@ -350,8 +361,12 @@ At prover-time expiry the worker stops the job and verifies shutdown
 before sealing the declared files that exist. Use `voff collect` and
 digest-verified `voff clean` on that handback. Check the recorded
 paths in the collection receipt's `absent` list before grading.
-The terminal job retains `stop_reason: "prover_timeout"`. A collected proof still needs the
-experiment's normal checker, and the trace may end mid-turn.
+The terminal job retains `stop_reason: "prover_timeout"`. If the cutoff
+seal failed and a later collection succeeds, the receipt retains
+`prover_outputs_seal_failed: true` and gives the seal confirmation time
+in `prover_outputs_sealed_ms`. Treat those files as recovered after
+the failed seal attempt. A collected proof still needs the experiment's
+normal checker, and the trace may end mid-turn.
 
 Starting with voff 0.1.45, the same declarations also support a normal
 exit with a report alone. For example, a prover can submit a counterexample

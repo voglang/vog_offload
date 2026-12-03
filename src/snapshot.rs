@@ -17,9 +17,21 @@ pub(crate) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 32_768;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub(crate) const MAX_OUTPUT_CHUNK: usize = 4 * 1024 * 1024;
+pub(crate) const OUTPUT_SEALED_MS: &str = "output_sealed_ms";
+pub(crate) const COLLECTION_VERIFIED_MS: &str = "collection_verified_ms";
+pub(crate) const COLLECTION_ACK_REQUIRED: &str = "collection_ack_required";
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_COMPONENTS: usize = 128;
 const MAX_DIRECTORIES: usize = 32_768;
+
+pub(crate) fn output_sealed_ms(receipt: &Value) -> Option<u64> {
+    if receipt["kind"] != "snapshot" || !receipt["output_manifest_sha256"].is_string() {
+        return None;
+    }
+    receipt[OUTPUT_SEALED_MS]
+        .as_u64()
+        .or_else(|| receipt["collected_ms"].as_u64())
+}
 
 pub(crate) fn known_failed_outcome(receipt: &Value) -> bool {
     if !receipt[crate::uncertainty::FIELD].is_null() {

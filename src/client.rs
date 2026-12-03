@@ -1463,6 +1463,7 @@ fn public_job(
         "outputs",
         "collected_ms",
         "output_manifest_sha256",
+        crate::snapshot::COLLECTION_VERIFIED_MS,
     ] {
         if let Some(value) = value.get(field) {
             view.insert(field.into(), value.clone());
@@ -1482,6 +1483,9 @@ fn public_job(
     }
     view.insert("activity".into(), status::public_activity(value)?);
     let mut view = Value::Object(view);
+    if let Some(sealed_ms) = crate::snapshot::output_sealed_ms(value) {
+        view[crate::snapshot::OUTPUT_SEALED_MS] = json!(sealed_ms);
+    }
     prover_status.expose(&mut view);
     crate::job_timing::expose(crate::job_timing::read(value)?, &mut view);
     if value["stop_reason"] == "prover_timeout" {

@@ -33,11 +33,23 @@ pub(super) fn signal_other_groups(session: libc::pid_t, signal: libc::c_int) -> 
     Ok(())
 }
 
+pub(super) fn stopped(session: libc::pid_t) -> io::Result<bool> {
+    session_stopped(session, false)
+}
+
 pub(super) fn force_until_stopped(session: libc::pid_t) -> io::Result<bool> {
+    session_stopped(session, true)
+}
+
+fn session_stopped(session: libc::pid_t, force: bool) -> io::Result<bool> {
     let before = process_ids()?;
     let mut running = false;
     for &pid in &before {
+        // getsid excludes zombies, including the unreaped launcher.
         if session_id(pid)? == Some(session) {
+            if !force {
+                return Ok(false);
+            }
             running = true;
             signal_member(pid, session, libc::SIGKILL)?;
         }

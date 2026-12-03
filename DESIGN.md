@@ -368,10 +368,11 @@ Measured Claude proof rooms can instead bind a prover-time allowance to
 dispatch. The worker arms this clock at prompt release after the Claude
 process and proof-room tools are ready. The receipt distinguishes setup
 from elapsed prover time. A verified prover cutoff preserves the native
-outcome and seals the present declared outputs, with explicit evidence
-for missing submissions. Unverified shutdown cannot establish the set
-of files at cutoff. The submitter collects the sealed manifest and uses
-its digest for cleanup.
+outcome and attempts to seal the present declared outputs, with explicit
+evidence for missing submissions. Unverified shutdown cannot establish
+the set of files at cutoff. If the cutoff seal fails, preserve that
+record and distinguish a later successful seal in the collection receipt.
+The submitter collects the sealed manifest and uses its digest for cleanup.
 
 On successful measured proof-room completion, the prover may submit a
 proof, a counterexample report, or both. Seal the declared room files that
@@ -424,6 +425,10 @@ jobs before using this approach in a paid run.
   was interrupted. A discard of a failed job records its intent before
   removing files. Retrying that intent preserves the original outcome,
   receipt, logs and watch history.
+- The owner can use the same explicit discard after a cancelled proof
+  room's verified prover timeout if the cutoff output seal failed, no
+  seal was committed and the execution lease is idle. The owner can
+  retrieve individual declared files before choosing disposal.
 - Give each request a durable identity before network transmission.
   Repeating a request after a lost reply must return the existing
   operation. Keep worker exit, transfer failure and unknown execution

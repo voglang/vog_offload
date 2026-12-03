@@ -7,6 +7,7 @@ use crate::job_deadline;
 use crate::job_timing;
 use crate::not_started::Reason as NotStarted;
 use crate::prover_status::ProverStatus;
+use crate::snapshot::{COLLECTION_VERIFIED_MS, OUTPUT_SEALED_MS};
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 pub(super) const HISTORY: &str = "event_history";
+
+fn reported_collection(receipt: &Value) -> bool {
+    if receipt[OUTPUT_SEALED_MS].is_u64() {
+        return receipt[COLLECTION_VERIFIED_MS].is_u64();
+    }
+    // Legacy receipts used the collection indicator for a sealed manifest.
+    collected(receipt)
+}
 
 #[derive(Serialize, Deserialize)]
 struct StreamState {
@@ -175,8 +184,14 @@ impl Stream {
         if previous.is_none_or(|prior| prior["state"] != receipt["state"]) {
             self.append(&mut history, EventKind::Transition, receipt)?;
         }
-        if previous.is_some_and(|prior| !collected(prior)) && collected(receipt) {
+        if previous.is_some_and(|prior| !reported_collection(prior)) && reported_collection(receipt)
+        {
             self.append(&mut history, EventKind::Collected, receipt)?;
+        } else if previous.is_some_and(|prior| {
+            prior[OUTPUT_SEALED_MS] != receipt[OUTPUT_SEALED_MS]
+                || prior[COLLECTION_VERIFIED_MS] != receipt[COLLECTION_VERIFIED_MS]
+        }) {
+            self.append(&mut history, EventKind::Baseline, receipt)?;
         }
         if self.state.sequence != before {
             // Reserve IDs durably before publishing a receipt. An interruption
@@ -222,7 +237,9 @@ impl Stream {
             },
             not_started_reason,
             finished_ms: not_started_reason.and(receipt["finished_ms"].as_u64()),
-            collected: collected(receipt),
+            collected: reported_collection(receipt),
+            output_sealed_ms: receipt[OUTPUT_SEALED_MS].as_u64(),
+            collection_verified_ms: receipt[COLLECTION_VERIFIED_MS].as_u64(),
         });
         Ok(())
     }
@@ -307,12 +324,18 @@ struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finished_ms: Option<u64>,
     collected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_sealed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection_verified_ms: Option<u64>,
 }
 
 impl Event {
     fn matches(&self, receipt: &Value) -> bool {
         State::read(receipt).is_ok_and(|state| self.state == state)
-            && self.collected == collected(receipt)
+            && self.collected == reported_collection(receipt)
+            && self.output_sealed_ms == receipt[OUTPUT_SEALED_MS].as_u64()
+            && self.collection_verified_ms == receipt[COLLECTION_VERIFIED_MS].as_u64()
             && self.started_ms == self.state.cancellation_start(receipt)
             && self.timeout_seconds == receipt[job_deadline::FIELD].as_u64()
             && ProverStatus::read(receipt).is_ok_and(|prover| self.prover == prover)
@@ -344,6 +367,12 @@ impl Event {
             "reason": display(receipt, "reason", 480).ok(),
             "requested_by": display(receipt, "requested_by", 120).ok(),
         });
+        if let Some(sealed_ms) = self.output_sealed_ms {
+            view[OUTPUT_SEALED_MS] = json!(sealed_ms);
+        }
+        if let Some(verified_ms) = self.collection_verified_ms {
+            view[COLLECTION_VERIFIED_MS] = json!(verified_ms);
+        }
         if let Some(started_ms) = self.started_ms {
             view["started_ms"] = json!(started_ms);
         }

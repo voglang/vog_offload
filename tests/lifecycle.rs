@@ -603,40 +603,37 @@ esac
 
 #[test]
 fn completion_waits_for_a_child_that_closed_its_logs() {
-    let fixture = Fixture::new();
-    let (state, owner, _) = cancellation_worker(&fixture);
-    let script = br#"set -eu
-exec 3>processes
-printf 'pending' > result.txt
-(
-    : > child-ready
-    remaining=600
-    until [ -f release ]; do
-        [ -d "$PWD" ] && [ "$remaining" -gt 0 ] || exit 98
-        /bin/sleep 0.05
-        remaining=$((remaining - 1))
-    done
-    printf 'finished' > result.txt
-) </dev/null >/dev/null 2>&1 3>&- &
-"#;
-    stage_task(&owner, FIRST, script);
-    let workspace = state.join("workspaces").join(FIRST);
-    let mut launcher_pipe = process_pipe(&workspace);
-    let execution = rpc(
-        &owner,
-        json!({"v":1,"op":"exec-snapshot","id":FIRST,
-        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],"outputs":["result.txt"]}),
-    );
-    assert_eq!(execution["state"], "running");
+    completion_waits_for_a_redirected_child("main-group");
+}
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !workspace.join("child-ready").exists() || pipe_has_writer(&mut launcher_pipe) {
-        assert!(
-            Instant::now() < deadline,
-            "launcher did not leave its child running"
-        );
-        sleep(Duration::from_millis(20));
+#[cfg(target_os = "macos")]
+#[test]
+fn completion_waits_for_a_redirected_child_in_another_group() {
+    completion_waits_for_a_redirected_child("other-group");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn deadline_stops_a_redirected_child_after_the_launcher_exits() {
+    let audited_signaling =
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"proc_signal_with_audittoken".as_ptr()) };
+    if audited_signaling.is_null() {
+        return;
     }
+    let fixture = Fixture::new();
+    let (state, _, workspace) = launch_redirected_child(&fixture, "other-group", Some(2));
+    let session = read_pid(&workspace.join("launcher"));
+    let child = read_pid(&workspace.join("child-pid"));
+    let receipt = wait_for_receipt(&state, FIRST, "cancelled");
+    assert_eq!(receipt["stop_reason"], "timeout", "{receipt}");
+    assert!(receipt["timeout_expired_ms"].is_u64(), "{receipt}");
+    assert_eq!(receipt["exit_code"], 0, "{receipt}");
+    assert_ne!(unsafe { libc::getsid(child) }, session);
+}
+
+fn completion_waits_for_a_redirected_child(grouping: &str) {
+    let fixture = Fixture::new();
+    let (_, owner, workspace) = launch_redirected_child(&fixture, grouping, None);
     // Keep the child alive for several controller polls after the launcher
     // and the log streams have closed.
     let deadline = Instant::now() + Duration::from_millis(600);
@@ -657,6 +654,70 @@ printf 'pending' > result.txt
         manifest["files"][0]["sha256"],
         format!("{:x}", Sha256::digest(b"finished"))
     );
+}
+
+fn read_pid(path: &Path) -> libc::pid_t {
+    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+}
+
+fn launch_redirected_child(
+    fixture: &Fixture,
+    grouping: &str,
+    timeout_seconds: Option<u64>,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let (state, owner, _) = cancellation_worker(fixture);
+    let script = br#"set -eu
+if [ "$1" = child ]; then
+    printf '%s\n' "$$" > child-pid
+    : > child-ready
+    remaining=600
+    until [ -f release ]; do
+        [ -d "$PWD" ] && [ "$remaining" -gt 0 ] || exit 98
+        /bin/sleep 0.05
+        remaining=$((remaining - 1))
+    done
+    printf 'finished' > result.txt
+    exit
+fi
+exec 3>processes
+printf '%s\n' "$$" > launcher
+printf 'pending' > result.txt
+if [ "$1" = other-group ]; then
+    /usr/bin/perl -MPOSIX -e '
+        defined POSIX::setpgid(0, 0) or die "create auxiliary group: $!";
+        exec "/bin/sh", @ARGV or die "start auxiliary child: $!";
+    ' "$0" child </dev/null >/dev/null 2>&1 3>&- &
+else
+    /bin/sh "$0" child </dev/null >/dev/null 2>&1 3>&- &
+fi
+"#;
+    stage_task(&owner, FIRST, script);
+    let workspace = state.join("workspaces").join(FIRST);
+    let mut launcher_pipe = process_pipe(&workspace);
+    let mut request = json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task",grouping],"outputs":["result.txt"]});
+    if let Some(seconds) = timeout_seconds {
+        request["timeout_seconds"] = json!(seconds);
+    }
+    let execution = rpc(&owner, request);
+    assert_eq!(execution["state"], "running");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !workspace.join("child-ready").exists() || pipe_has_writer(&mut launcher_pipe) {
+        assert!(
+            Instant::now() < deadline,
+            "launcher did not leave its child running"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    if grouping == "other-group" {
+        let launcher = read_pid(&workspace.join("launcher"));
+        let child = read_pid(&workspace.join("child-pid"));
+        assert_ne!(child, launcher);
+        assert_eq!(unsafe { libc::getpgid(child) }, child);
+        assert_eq!(unsafe { libc::getsid(child) }, launcher);
+    }
+    (state, owner, workspace)
 }
 
 #[test]
@@ -680,6 +741,7 @@ fn unknown_and_foreign_jobs_share_an_unavailable_response() {
             "exec-snapshot",
             "cancel",
             "collect-snapshot",
+            "verify-collection",
             "read-output",
             "clean-snapshot",
             "discard-snapshot",

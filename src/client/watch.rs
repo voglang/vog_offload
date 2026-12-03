@@ -2,6 +2,7 @@ use super::{
     check_identity, resolve_config, result, rpc, snapshot, ssh_command, valid_id, Configured, Route,
 };
 use crate::not_started::Reason as NotStarted;
+use crate::snapshot::{COLLECTION_VERIFIED_MS, OUTPUT_SEALED_MS};
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde_json::{json, Value};
@@ -117,6 +118,16 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
         view["collected"] = json!(collected
             .as_bool()
             .ok_or("invalid collection in worker watch event")?);
+    }
+    for field in [OUTPUT_SEALED_MS, COLLECTION_VERIFIED_MS] {
+        if let Some(time) = event.get(field) {
+            view[field] = json!(time
+                .as_u64()
+                .ok_or_else(|| format!("invalid {field} in worker watch event"))?);
+        }
+    }
+    if view[COLLECTION_VERIFIED_MS].is_u64() && view["collected"] != true {
+        return Err("worker watch event confirms an uncollected output".into());
     }
     for (field, limit) in [("topic", 120), ("reason", 480), ("requested_by", 120)] {
         if let Some(value) = event.get(field) {

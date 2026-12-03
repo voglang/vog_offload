@@ -1,7 +1,33 @@
-use crate::proof_room_dispatch::PROVER_TIMEOUT;
+use crate::proof_room_dispatch::{self, PROVER_TIMEOUT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::num::NonZeroU64;
+
+pub(crate) const STOP_VERIFIED_MS: &str = "prover_stop_verified_ms";
+pub(crate) const OUTPUTS_SEALED_MS: &str = "prover_outputs_sealed_ms";
+pub(crate) const OUTPUTS_SEAL_FAILED: &str = "prover_outputs_seal_failed";
+
+pub(crate) fn has_timeout_handback(receipt: &Value) -> bool {
+    receipt["stop_reason"] == "prover_timeout"
+        || !receipt[STOP_VERIFIED_MS].is_null()
+        || !receipt[OUTPUTS_SEALED_MS].is_null()
+        || !receipt[OUTPUTS_SEAL_FAILED].is_null()
+}
+
+pub(crate) fn verified_timeout(receipt: &Value) -> bool {
+    receipt["kind"] == "snapshot"
+        && receipt["stop_reason"] == "prover_timeout"
+        && proof_room_dispatch::prover_timeout(receipt).is_ok_and(|timeout| timeout.is_some())
+        && receipt[STOP_VERIFIED_MS].is_u64()
+        && receipt[crate::uncertainty::FIELD].is_null()
+}
+
+pub(crate) fn failed_unsealed_timeout(receipt: &Value) -> bool {
+    verified_timeout(receipt)
+        && receipt[crate::not_started::FIELD].is_null()
+        && receipt[OUTPUTS_SEAL_FAILED] == true
+        && receipt[OUTPUTS_SEALED_MS].is_null()
+}
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProverStatus {

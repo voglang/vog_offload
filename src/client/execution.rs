@@ -7,9 +7,11 @@ use super::{
 use crate::job_deadline;
 use crate::job_timing;
 use crate::proof_room_dispatch::{self, ProofRoom};
+use crate::prover_status::{OUTPUTS_SEALED_MS, OUTPUTS_SEAL_FAILED};
 use crate::snapshot::{
-    open_optional_regular, open_root, prepare, validate_manifest, validate_paths, Entry, Manifest,
-    OutputManifest, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
+    open_optional_regular, open_regular, open_root, prepare, validate_manifest, validate_paths,
+    Entry, Manifest, OutputManifest, COLLECTION_ACK_REQUIRED, COLLECTION_VERIFIED_MS,
+    MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
 };
 use crate::WORKER_REQUEST_LIMIT;
 use serde::Deserialize;
@@ -494,6 +496,45 @@ pub(super) fn output_manifest(
     Ok((manifest, hash))
 }
 
+pub(super) fn collection_ack_required(manifest: &Value) -> Result<bool, String> {
+    match manifest.get(COLLECTION_ACK_REQUIRED) {
+        None => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err("invalid worker collection confirmation capability".into()),
+    }
+}
+
+pub(super) fn verify_collection_on(
+    route: &Route,
+    submitter: &str,
+    id: &str,
+    hash: &str,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<u64, String> {
+    let reply = control(
+        route,
+        json!({"v":1,"op":"verify-collection","id":id,"manifest_sha256":hash}),
+        VIEW_LIMIT,
+        command,
+    )
+    .map_err(|error| {
+        if route.relay.is_some()
+            && error.contains("operation is not allowed through the submitter relay")
+        {
+            format!("{error}. Upgrade the submitter relay to the current voff release")
+        } else {
+            error
+        }
+    })?;
+    check_identity(&reply, route, Some(submitter))?;
+    if reply["id"] != id || reply["manifest_sha256"] != hash {
+        return Err("worker confirmation does not match the collected job and manifest".into());
+    }
+    reply[COLLECTION_VERIFIED_MS]
+        .as_u64()
+        .ok_or_else(|| "worker confirmation is missing the collection verification time".into())
+}
+
 pub(super) fn output_chunk(
     value: &Value,
     route: &Route,
@@ -615,6 +656,13 @@ impl Destination {
         }
         Ok(())
     }
+
+    fn sync_publication(&self) -> Result<(), String> {
+        self.unchanged_parent()?;
+        self.parent
+            .sync_all()
+            .map_err(|error| format!("finish collection publication: {error}"))
+    }
 }
 
 struct Staging(Option<PathBuf>);
@@ -689,7 +737,27 @@ fn verify_absent(path: &Path, absent: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_existing(path: &Path, manifest: &Manifest, absent: &[String]) -> Result<(), String> {
+fn sync_output_directories(root: &Path, manifest: &Manifest) -> Result<(), String> {
+    let mut directories: Vec<_> = output_directories(manifest).into_iter().collect();
+    directories.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for relative in directories
+        .into_iter()
+        .chain(std::iter::once(Path::new("")))
+    {
+        let path = root.join(relative);
+        open_root(&path)?
+            .sync_all()
+            .map_err(|error| format!("finish collection directory {path:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn verify_existing(
+    destination: &Destination,
+    manifest: &Manifest,
+    absent: &[String],
+) -> Result<(), String> {
+    let path = &destination.path;
     private_dir(path)?;
     protected_parent(path)?;
     let directories = output_directories(manifest);
@@ -733,7 +801,15 @@ fn verify_existing(path: &Path, manifest: &Manifest, absent: &[String]) -> Resul
             "existing collection at {path:?} differs from the worker manifest"
         ));
     }
-    verify_absent(path, absent)
+    verify_absent(path, absent)?;
+    let root = open_root(path)?;
+    for entry in &manifest.files {
+        open_regular(&root, &entry.path)
+            .and_then(|(file, _)| file.sync_all())
+            .map_err(|error| format!("finish existing output {:?}: {error}", entry.path))?;
+    }
+    sync_output_directories(path, manifest)?;
+    destination.sync_publication()
 }
 
 fn verify_or_create(
@@ -744,7 +820,7 @@ fn verify_or_create(
 ) -> Result<(), String> {
     destination.unchanged_parent()?;
     match fs::symlink_metadata(&destination.path) {
-        Ok(_) => return verify_existing(&destination.path, manifest, absent),
+        Ok(_) => return verify_existing(destination, manifest, absent),
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(format!("inspect collection destination: {error}"))
         }
@@ -798,22 +874,12 @@ fn verify_or_create(
             .map_err(|error| format!("finish private output {:?}: {error}", entry.path))?;
     }
     verify_absent(&temp, absent)?;
-    let mut directories: Vec<_> = output_directories(manifest).into_iter().collect();
-    directories.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
-    for directory in directories
-        .into_iter()
-        .map(|path| temp.join(path))
-        .chain(std::iter::once(temp.clone()))
-    {
-        File::open(&directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| format!("finish collection directory {directory:?}: {error}"))?;
-    }
+    sync_output_directories(&temp, manifest)?;
     destination.unchanged_parent()?;
     match publish(&destination.parent, &temp, &destination.path) {
         Ok(()) => staging.0 = None,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return verify_existing(&destination.path, manifest, absent)
+            return verify_existing(destination, manifest, absent)
         }
         Err(error) => {
             return Err(format!(
@@ -822,11 +888,7 @@ fn verify_or_create(
             ))
         }
     }
-    destination
-        .parent
-        .sync_all()
-        .map_err(|error| format!("finish collection publication: {error}"))?;
-    Ok(())
+    destination.sync_publication()
 }
 
 pub(crate) fn collect(
@@ -847,8 +909,9 @@ pub(crate) fn collect(
         &mut super::ssh_command,
     )
     .map_err(|error| {
-        // This refusal occurs before the worker seals the declared outputs.
-        if !error.starts_with("worker rejected request: \"cannot open declared output ") {
+        if !error.starts_with("worker rejected request: \"cannot open declared output ")
+            && !error.starts_with("worker rejected request: \"cannot seal prover timeout handback:")
+        {
             return error;
         }
         let status = job_command("status", id, &host, config, &route);
@@ -857,8 +920,9 @@ pub(crate) fn collect(
         format!(
             "{error}\nCheck status with {status} and read retained logs with {logs}.\n\
              Use voff retrieve to save one declared output for diagnosis.\n\
-             Retry collection if you can resolve the error. If status confirms a failed job and you accept \
-             permanent loss of its uncollected outputs, run {discard} --failed."
+             Retry collection if you can resolve the error. If status confirms a failed job or a \
+             verified prover timeout with a failed output seal, run {discard} --failed to accept \
+             permanent loss of uncollected files."
         )
     })?;
     println!("{view}");
@@ -879,6 +943,18 @@ pub(super) fn collect_on(
         command,
     )?;
     let (OutputManifest { files, absent }, hash) = output_manifest(&value, route, submitter, id)?;
+    let ack_required = collection_ack_required(&value)?;
+    let recovered_seal_ms = match (value.get(OUTPUTS_SEAL_FAILED), value.get(OUTPUTS_SEALED_MS)) {
+        (None, None) => None,
+        (Some(Value::Bool(true)), Some(sealed)) if value["stop_reason"] == "prover_timeout" => {
+            Some(
+                sealed
+                    .as_u64()
+                    .ok_or("invalid recovered prover timeout seal time")?,
+            )
+        }
+        _ => return Err("invalid recovered prover timeout seal evidence".into()),
+    };
     let manifest = Manifest { files };
     verify_or_create(
         destination,
@@ -895,10 +971,20 @@ pub(super) fn collect_on(
             output_chunk(&value, route, submitter, &hash, &request, length)
         },
     )?;
+    let verified_ms = if ack_required {
+        Some(verify_collection_on(route, submitter, id, &hash, command).map_err(|error| {
+            format!("Collection was saved at {:?}, but worker confirmation failed: {error}. Repeat the same voff collect command with that destination to confirm it", destination.path)
+        })?)
+    } else {
+        None
+    };
     let mut view = json!({
         "id":id, "worker":route.worker, "account":route.account, "submitter":submitter,
         "manifest_sha256":hash, "files":manifest.files, "destination":destination.path,
     });
+    if let Some(verified_ms) = verified_ms {
+        view[COLLECTION_VERIFIED_MS] = json!(verified_ms);
+    }
     if let Some(absent) = absent {
         view["absent"] = json!(absent);
         if let Some(reason) = value.get("stop_reason") {
@@ -906,6 +992,10 @@ pub(super) fn collect_on(
         } else {
             view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
         }
+    }
+    if let Some(sealed_ms) = recovered_seal_ms {
+        view[OUTPUTS_SEAL_FAILED] = json!(true);
+        view[OUTPUTS_SEALED_MS] = json!(sealed_ms);
     }
     Ok(view)
 }
@@ -1045,6 +1135,71 @@ mod tests {
             relay: None,
             nono: None,
         }
+    }
+
+    #[test]
+    fn collection_rechecks_published_files_after_a_lost_confirmation_reply() {
+        let temp = Temp::new();
+        let route = fixture_route();
+        let destination = Destination::open(&temp.0.join("results")).unwrap();
+        let files = manifest(b"done").files;
+        let output = OutputManifest {
+            files,
+            absent: None,
+        };
+        let hash = crate::digest(&serde_json::to_vec(&output).unwrap()).unwrap();
+        let mut sealed = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "manifest_sha256":hash,
+        });
+        let mut confirmation = sealed.clone();
+        confirmation[COLLECTION_VERIFIED_MS] = json!(123);
+        let mut chunk = sealed.clone();
+        chunk["path"] = json!("nested/output");
+        chunk["offset"] = json!(0);
+        chunk["data_hex"] = json!("646f6e65");
+        sealed[COLLECTION_ACK_REQUIRED] = json!(true);
+        sealed["files"] = json!(output.files);
+        let mut calls = [
+            ("collect-snapshot", Some(sealed.clone())),
+            ("read-output", Some(chunk)),
+            ("verify-collection", None),
+            ("collect-snapshot", Some(sealed)),
+            ("verify-collection", Some(confirmation)),
+        ]
+        .into_iter();
+        let mut command = |_: &Route| {
+            let (op, reply) = calls.next().expect("unexpected worker operation");
+            if op == "verify-collection" {
+                assert_eq!(
+                    fs::read(destination.path.join("nested/output")).unwrap(),
+                    b"done"
+                );
+            }
+            let wire = reply.map(|result| json!({"v":1,"ok":true,"result":result}).to_string());
+            let mut process = Command::new("/bin/sh");
+            process
+                .args([
+                    "-c",
+                    "read -r request && case \"$request\" in *\"$1\"*) printf '%s' \"$2\";; *) exit 81;; esac",
+                    "fixture",
+                    &format!("\"op\":\"{op}\""),
+                    wire.as_deref().unwrap_or_default(),
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            process
+        };
+        let lost = collect_on(&route, "submitter", ID, &destination, &mut command).unwrap_err();
+        assert!(
+            lost.contains("Repeat the same voff collect command"),
+            "{lost}"
+        );
+        let recovered = collect_on(&route, "submitter", ID, &destination, &mut command).unwrap();
+        assert_eq!(recovered[COLLECTION_VERIFIED_MS], 123);
+        assert_eq!(recovered["manifest_sha256"], hash);
+        assert!(calls.next().is_none());
     }
 
     #[test]
@@ -1554,6 +1709,51 @@ mod tests {
             view
         );
         assert!(responses.next().is_none());
+    }
+
+    #[test]
+    fn collection_exposes_a_successful_seal_after_the_cutoff_seal_failed() {
+        let temp = Temp::new();
+        let destination = Destination::open(&temp.0.join("outputs")).unwrap();
+        let route = fixture_route();
+        let manifest = OutputManifest {
+            files: vec![],
+            absent: Some(vec!["room/Proof.lean".into()]),
+        };
+        let hash = crate::digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut handback = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "files":manifest.files,"absent":manifest.absent,"manifest_sha256":hash,
+            "stop_reason":"prover_timeout",
+        });
+        handback[OUTPUTS_SEAL_FAILED] = json!(true);
+        handback[OUTPUTS_SEALED_MS] = json!(123);
+        let collect = |result: &Value| {
+            let response = json!({"v":1,"ok":true,"result":result});
+            collect_on(&route, "submitter", ID, &destination, &mut |_| {
+                let mut process = Command::new("/bin/sh");
+                process
+                    .args([
+                        "-c",
+                        "read -r request && printf '%s' \"$1\"",
+                        "fixture",
+                        &response.to_string(),
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                process
+            })
+        };
+        let mut malformed = handback.clone();
+        malformed[OUTPUTS_SEALED_MS] = json!("123");
+        assert!(collect(&malformed).is_err());
+        assert!(!destination.path.exists());
+        let view = collect(&handback).unwrap();
+        assert_eq!(view["stop_reason"], "prover_timeout");
+        assert_eq!(view[OUTPUTS_SEAL_FAILED], true);
+        assert_eq!(view[OUTPUTS_SEALED_MS], 123);
+        assert_eq!(collect(&handback).unwrap(), view);
     }
 
     #[test]

@@ -468,6 +468,9 @@ fn result(receipt: &Value) -> Value {
         visible["diagnostic"] = json!(diagnostic);
     }
     crate::job_timing::expose(timing::evidence(receipt), &mut visible);
+    if let Some(sealed_ms) = crate::snapshot::output_sealed_ms(receipt) {
+        visible[crate::snapshot::OUTPUT_SEALED_MS] = json!(sealed_ms);
+    }
     visible
 }
 
@@ -1189,6 +1192,7 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     if matches!(
         op,
         "collect-snapshot"
+            | "verify-collection"
             | "read-output"
             | "inspect-output"
             | "read-output-file"
@@ -1540,6 +1544,13 @@ exec "$@"
             b"standard launched\n"
         );
         let collected = dispatch(&config, &json!({"v":1,"op":"collect-snapshot","id":ID})).unwrap();
+        dispatch(
+            &config,
+            &json!({
+                "v":1,"op":"verify-collection","id":ID,"manifest_sha256":collected["manifest_sha256"],
+            }),
+        )
+        .unwrap();
         let cleaned = dispatch(
             &config,
             &json!({

@@ -314,7 +314,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
         ],
         "inspect-output" => &["id", "path"],
         "read-output" | "read-output-file" => &["id", "path", "offset", "limit"],
-        "clean-snapshot" => &["id", "manifest_sha256"],
+        "clean-snapshot" | "verify-collection" => &["id", "manifest_sha256"],
         "clean" => &["id", "digest"],
         "release" => &["id", "primary"],
         _ => return Err("operation is not allowed through the submitter relay".into()),
@@ -961,6 +961,18 @@ mod tests {
         assert!(request_fields(&request)
             .unwrap_err()
             .contains("manifest_sha256"));
+    }
+
+    #[test]
+    fn relay_forwards_collection_confirmation_without_local_paths() {
+        let mut request = json!({
+            "v":1,"op":"verify-collection","id":"a".repeat(32),"manifest_sha256":"b".repeat(64),
+        });
+        assert_eq!(request_fields(&request).unwrap(), "verify-collection");
+        request["destination"] = json!("/private/download");
+        assert!(request_fields(&request)
+            .unwrap_err()
+            .contains("destination"));
     }
 
     #[test]

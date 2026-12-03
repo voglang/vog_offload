@@ -383,13 +383,19 @@ fn discarded_view(
         return Err("worker acknowledgment does not describe a discarded snapshot".into());
     }
     if failed {
-        let known_outcome = crate::not_started::Reason::read(value).is_some()
-            || (value[crate::not_started::FIELD].is_null() && known_failed_outcome(value));
+        let known_outcome = if crate::prover_status::has_timeout_handback(value) {
+            crate::prover_status::failed_unsealed_timeout(value)
+        } else {
+            crate::not_started::Reason::read(value).is_some()
+                || (value[crate::not_started::FIELD].is_null() && known_failed_outcome(value))
+        };
         if view["discarded_failed"] != true
             || !known_outcome
             || !view["output_manifest_sha256"].is_null()
             || !view["digest"].is_null()
             || !view["collected_ms"].is_null()
+            || !value[crate::snapshot::OUTPUT_SEALED_MS].is_null()
+            || !value[crate::snapshot::COLLECTION_VERIFIED_MS].is_null()
         {
             return Err(
                 "worker acknowledgment does not describe an uncollected failed snapshot discard"
@@ -531,6 +537,55 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn failed_discard_acknowledgment_retains_verified_prover_timeout() {
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker-fixture".into(),
+            account: "worker-account".into(),
+            relay: None,
+            nono: None,
+        };
+        let receipt = json!({
+            "worker":route.worker,"account":route.account,"submitter":SUBMITTER,
+            "id":ID,"kind":"snapshot","state":"cleaned","manifest_sha256":"a".repeat(64),
+            "file_count":1,"snapshot_bytes":8,"cleaned_ms":4,"topic":"fixture",
+            "reason":"fixture failed cutoff seal","exit_code":null,"signal":9,
+            "discarded_failed":true,"finished_ms":2,"mode":"llm","provider":"claude",
+            "proof_room":true,"prover_timeout_seconds":1,"stop_reason":"prover_timeout",
+            "prover_stop_verified_ms":2,"prover_outputs_seal_failed":true,
+        });
+        let view = |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, true);
+        let accepted = view(&receipt).unwrap();
+        assert_eq!(accepted["stop_reason"], "prover_timeout");
+        assert_eq!(accepted["prover_stop_verified_ms"], 2);
+        assert_eq!(accepted["prover_outputs_seal_failed"], true);
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        for (field, replacement) in [
+            ("stop_reason", json!("timeout")),
+            ("prover_stop_verified_ms", Value::Null),
+            ("prover_outputs_seal_failed", json!(false)),
+            ("prover_outputs_seal_failed", Value::Null),
+            ("prover_outputs_sealed_ms", json!(3)),
+            ("output_manifest_sha256", json!("b".repeat(64))),
+            ("collected_ms", json!(3)),
+            (crate::snapshot::OUTPUT_SEALED_MS, json!(3)),
+            (crate::snapshot::COLLECTION_VERIFIED_MS, json!(3)),
+            (
+                "uncertainty_reason",
+                json!("process_group_verification_failed"),
+            ),
+        ] {
+            let mut invalid = receipt.clone();
+            invalid[field] = replacement;
+            assert!(view(&invalid).is_err(), "{field}");
+        }
+        let mut unknown_native_outcome = receipt;
+        unknown_native_outcome["signal"] = Value::Null;
+        assert!(view(&unknown_native_outcome).is_ok());
     }
 
     #[test]
