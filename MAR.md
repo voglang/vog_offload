@@ -240,3 +240,46 @@ mutually distrustful machine owners, fleet-scale scheduling, or unusual
 combinations of failures. For each, name the assumption that would
 bring it into scope. Escalate any such finding that also has an
 ordinary self-offload or small-network failure path.
+
+### Codex sanity pass on 0.2.1
+
+A managed Astra reviewer at high effort inspected `ec103b5` (worker
+code `ef5e1e9`) in a detached checkout with scratch writing allowed.
+Its synthetic Mac worker reproduced the first two findings. The
+checkout had no tracked changes afterward. The lead confirmed all
+three findings and committed the fixes in `5762498`.
+
+1. **Early completion and stale collection — accepted-fixed.** A
+   helper closed its logs and moved to another process group in the
+   same job session. The worker reported completion and sealed the
+   early file. The helper later finished the file, but collect still
+   returned the early bytes. Normal macOS completion and its deadline
+   recheck now wait for the session. The regression requires the final
+   bytes on natural exit and verifies cancellation on timeout.
+2. **Lost collect reply and premature cleanup — accepted-fixed.**
+   The worker accepted clean with the digest from status after sealing
+   an output with zero bytes downloaded. It removed the only copy.
+   The new worker records sealing separately and requires confirmation
+   from the submitter before starting cleanup. The updated submitter
+   confirms after publishing or re-verifying the local destination.
+   Tests exercise a lost confirmation reply and retry at the same path.
+   Historical events retain their original meaning. Older workers still
+   require operators to use the digest from a successful local collect.
+3. **Stranded cutoff handback — accepted-fixed.** A declared proof
+   file that was a directory prevented sealing. The owner could
+   retrieve usable files but had no supported way to retire the
+   workspace. Explicit failed discard now checks owner, verified
+   stop, recorded seal failure, absence of a seal, and an idle lease.
+   An eventual successful seal retains the earlier failure and its
+   later confirmation time.
+
+The reviewer audited the fixes. The first two were resolved. For the
+third, it traced a controller loss between recording shutdown and
+attempting the first seal. Commit `647de16` records recovery before
+copying fresh workspace bytes, records a failed recovery that can be
+explicitly discarded, and replays an existing seal with its provenance.
+The reviewer confirmed the remaining case resolved. The local macOS
+suite at the first fix passed 430 tests with four ignored. All 32 worker
+output tests and the client provenance regression passed on the
+follow-up. A shell-transport lost-reply test ran here; the private
+Unix socket test took its environment skip.
