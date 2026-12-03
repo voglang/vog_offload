@@ -312,7 +312,8 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             crate::proof_room_dispatch::PROVER_TIMEOUT,
             crate::job_deadline::FIELD,
         ],
-        "read-output" => &["id", "path", "offset", "limit"],
+        "inspect-output" => &["id", "path"],
+        "read-output" | "read-output-file" => &["id", "path", "offset", "limit"],
         "clean-snapshot" => &["id", "manifest_sha256"],
         "clean" => &["id", "digest"],
         "release" => &["id", "primary"],
@@ -659,10 +660,10 @@ fn handle_request(
     let mut child = command(route)
         .spawn()
         .map_err(|err| format!("start relay SSH: {err}"))?;
-    let limit = if op == "read-output" {
-        MAX_OUTPUT_CHUNK * 2 + 16 * 1024
-    } else {
-        WORKER_REPLY_LIMIT
+    let limit = match op {
+        "inspect-output" => super::execution::VIEW_LIMIT,
+        "read-output" | "read-output-file" => MAX_OUTPUT_CHUNK * 2 + 16 * 1024,
+        _ => WORKER_REPLY_LIMIT,
     };
     let reply = ssh_reply(&mut child, stream, &header, upload, limit);
     if reply.is_err() {
@@ -945,6 +946,21 @@ mod tests {
         }
         request.as_object_mut().unwrap().remove("proof_room");
         assert!(request_fields(&request).is_err());
+    }
+
+    #[test]
+    fn relay_forwards_only_retrieval_request_fields() {
+        let mut request = json!({"v":1,"op":"inspect-output","id":"fixture","path":"one/output"});
+        assert_eq!(request_fields(&request).unwrap(), "inspect-output");
+        request["offset"] = json!(0);
+        assert!(request_fields(&request).unwrap_err().contains("offset"));
+        request["op"] = json!("read-output-file");
+        request["limit"] = json!(MAX_OUTPUT_CHUNK);
+        assert_eq!(request_fields(&request).unwrap(), "read-output-file");
+        request["manifest_sha256"] = json!("a".repeat(64));
+        assert!(request_fields(&request)
+            .unwrap_err()
+            .contains("manifest_sha256"));
     }
 
     #[test]

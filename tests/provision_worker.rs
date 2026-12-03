@@ -2699,6 +2699,11 @@ fn worker_upgrades_a_0_1_44_controller_without_successful_proof_room_handback() 
     );
 }
 
+#[test]
+fn worker_upgrades_a_0_1_45_controller_without_individual_output_retrieval() {
+    assert_controller_upgrade("__check-retrieve-output", "individual output retrieval");
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

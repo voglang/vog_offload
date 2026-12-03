@@ -42,6 +42,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME` | Upload and verify a snapshot. |
 | Submitter | `voff exec JOB_ID --output PATH -- PROGRAM ARG...` | Start a standard job and print its worker receipt. Repeat `--output` for additional files. |
 | Submitter | `voff collect JOB_ID --dest DIRECTORY` | Save and verify the declared output files. |
+| Submitter | `voff retrieve JOB_ID RELPATH --dest DIRECTORY` | Save one declared file from a completed or cancelled snapshot and verify its SHA-256. |
 | Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
 | Submitter | `voff cancel JOB_ID` | Stop your staged or running job and print the current receipt. |
 | Submitter | `voff discard JOB_ID` | Remove a staged or cancelled snapshot and retain its receipt. |
@@ -91,6 +92,19 @@ The stage command returns a JSON receipt. To remove an unlaunched snapshot, run
 `voff discard "$JOB_ID" --host FGX`. A later turn uses a fresh ID.
 
 ## Execute and collect
+
+With voff 0.1.46 on the submitter and worker, you can retrieve a single
+file when a job exits before writing all its outputs. For example, to
+inspect a failed proof-room run:
+
+```sh
+voff retrieve "$job" harness/events.jsonl --host "$worker" --dest ./diagnostic
+```
+
+This writes `./diagnostic/harness/events.jsonl`. Use a fresh destination
+directory, or repeat the command with the same verified destination.
+The response identifies the job outcome and the file digest. Full handback
+and digest-authorized cleanup still use `voff collect` and `voff clean`.
 
 On an upgraded worker, every authorized submitter can run standard
 commands. Existing pairings gain this capability when the administrator

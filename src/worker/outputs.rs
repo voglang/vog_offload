@@ -1,6 +1,7 @@
 use super::{
     cancel, collected, effective_uid, err, field, hex, millis, owned_receipt, private_dir,
-    registry, remove_workspace, result, snapshot, stage_lock, stage_lock_wait, sync_dir, Config,
+    registry, remove_workspace, result, snapshot, stage_lock, stage_lock_wait, stage_read_lock,
+    sync_dir, Config,
 };
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
@@ -10,7 +11,7 @@ use crate::snapshot::{
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -211,6 +212,17 @@ fn sealed_payload(root: &File, index: usize, entry: &Entry) -> Result<File, Stri
     Ok(file)
 }
 
+fn open_workspace(config: &Config, submitter: &str, id: &str) -> Result<File, String> {
+    let source = open_root(&config.workspace(id))?;
+    snapshot::verify_workspace(
+        config,
+        submitter,
+        id,
+        Some(&source.metadata().map_err(err)?),
+    )?;
+    Ok(source)
+}
+
 fn seal(
     config: &Config,
     submitter: &str,
@@ -234,13 +246,7 @@ fn seal(
             return Err("sealed snapshot outputs are missing".into());
         }
         let paths = declared_paths(receipt)?;
-        let source = open_root(&config.workspace(id))?;
-        snapshot::verify_workspace(
-            config,
-            submitter,
-            id,
-            Some(&source.metadata().map_err(err)?),
-        )?;
+        let source = open_workspace(config, submitter, id)?;
         let incoming = control.join(INCOMING);
         remove_workspace(&incoming)?;
         DirBuilder::new()
@@ -345,7 +351,21 @@ fn read_chunk(control: &Path, receipt: &Value, request: &Value) -> Result<Value,
         return Err("sealed output digest does not match the job receipt".into());
     }
     let path = field(request, "path")?;
-    let index = manifest
+    let index = sealed_output_index(&manifest, receipt, path)?;
+    let entry = &manifest.files[index];
+    let mut view = file_chunk(receipt, request, path, entry.size, || {
+        sealed_payload(&root, index, entry)
+    })?;
+    view["manifest_sha256"] = json!(digest);
+    Ok(view)
+}
+
+fn sealed_output_index(
+    manifest: &OutputManifest,
+    receipt: &Value,
+    path: &str,
+) -> Result<usize, String> {
+    manifest
         .files
         .binary_search_by(|entry| entry.path.as_str().cmp(path))
         .map_err(|_| {
@@ -362,11 +382,20 @@ fn read_chunk(control: &Path, receipt: &Value, request: &Value) -> Result<Value,
             } else {
                 "output path is not declared for this job"
             }
-        })?;
-    let entry = &manifest.files[index];
+            .into()
+        })
+}
+
+fn file_chunk(
+    receipt: &Value,
+    request: &Value,
+    path: &str,
+    size: u64,
+    open: impl FnOnce() -> Result<File, String>,
+) -> Result<Value, String> {
     let offset = request["offset"]
         .as_u64()
-        .filter(|offset| *offset <= entry.size)
+        .filter(|offset| *offset <= size)
         .ok_or("invalid output offset")?;
     let limit = match request.get("limit") {
         Some(limit) => limit
@@ -375,8 +404,8 @@ fn read_chunk(control: &Path, receipt: &Value, request: &Value) -> Result<Value,
             .ok_or("invalid output chunk size limit")?,
         None => CHUNK_BYTES as u64,
     };
-    let mut file = sealed_payload(&root, index, entry)?;
-    let count = (entry.size - offset).min(limit) as usize;
+    let mut file = open()?;
+    let count = (size - offset).min(limit) as usize;
     let mut bytes = vec![0; count];
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| file.read_exact(&mut bytes))
@@ -394,8 +423,93 @@ fn read_chunk(control: &Path, receipt: &Value, request: &Value) -> Result<Value,
     let mut view = identity(receipt);
     view["path"] = json!(path);
     view["offset"] = json!(offset);
-    view["manifest_sha256"] = json!(digest);
     view["data_hex"] = json!(data_hex);
+    Ok(view)
+}
+
+fn retrieve(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    receipt: &Value,
+    request: &Value,
+    operation: &str,
+) -> Result<Value, String> {
+    let reason = &receipt[cancel::STOP_REASON];
+    let terminal = match (receipt["state"].as_str(), cancel::StopReason::read(receipt)) {
+        (Some("completed" | "cancelled"), None) => reason.is_null(),
+        (Some("cancelled"), Some(cancel::StopReason::Timeout)) => true,
+        (Some("cancelled"), Some(cancel::StopReason::ProverTimeout)) => {
+            verified_prover_timeout(receipt)
+        }
+        _ => false,
+    };
+    if !terminal || !receipt[crate::uncertainty::FIELD].is_null() {
+        return Err("output retrieval requires a completed or cancelled snapshot with a known terminal state".into());
+    }
+    let path = field(request, "path")?;
+    let control = config.control(id);
+    let entry = if snapshot::exists(&control.join(SEALED))? {
+        let root = sealed_root(&control)?;
+        let (manifest, digest) = sealed_manifest(&root, receipt)?;
+        if !receipt["output_manifest_sha256"].is_null()
+            && receipt["output_manifest_sha256"] != digest
+        {
+            return Err("sealed output digest does not match the job receipt".into());
+        }
+        let index = sealed_output_index(&manifest, receipt, path)?;
+        let entry = &manifest.files[index];
+        if operation == "read-output-file" {
+            return file_chunk(receipt, request, path, entry.size, || {
+                sealed_payload(&root, index, entry)
+            });
+        }
+        sealed_payload(&root, index, entry)?;
+        json!(entry)
+    } else {
+        if !receipt["output_manifest_sha256"].is_null()
+            || !receipt["collected_ms"].is_null()
+            || !receipt[PROVER_OUTPUTS_SEALED_MS].is_null()
+        {
+            return Err("sealed snapshot outputs are missing".into());
+        }
+        if declared_paths(receipt)?
+            .binary_search_by(|entry| entry.as_str().cmp(path))
+            .is_err()
+        {
+            return Err("output path is not declared for this job".into());
+        }
+        let source = open_workspace(config, submitter, id)?;
+        let (file, metadata) = open_optional_regular(&source, path)
+            .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?
+            .ok_or_else(|| format!("declared output {path:?} is absent"))?;
+        if metadata.nlink() != 1 {
+            return Err(format!(
+                "declared output {path:?} is a hard link or was removed"
+            ));
+        }
+        let size = add_size(0, metadata.len())?;
+        if operation == "read-output-file" {
+            // The submitter verifies the assembled chunks against the inspected digest.
+            return file_chunk(receipt, request, path, size, || Ok(file));
+        }
+        let sha256 = read_file(file, &metadata, &mut [0; CHUNK_BYTES], &mut io::sink())
+            .map_err(|error| format!("cannot inspect declared output {path:?}: {error}"))?;
+        json!(Entry {
+            path: path.into(),
+            size,
+            sha256,
+            executable: executable(&metadata)
+        })
+    };
+    let mut view = identity(receipt);
+    view["state"] = receipt["state"].clone();
+    view["exit_code"] = receipt["exit_code"].clone();
+    view["signal"] = receipt["signal"].clone();
+    if !reason.is_null() {
+        view[cancel::STOP_REASON] = reason.clone();
+    }
+    view["file"] = entry;
     Ok(view)
 }
 
@@ -509,12 +623,20 @@ pub(super) fn request(
     // Reject other submitters before they can take this job's private lock.
     owned_receipt(config, submitter, id)?;
     let control = config.control(id);
-    let _job = stage_lock(&control, false)?;
+    let operation = field(request, "op")?;
+    let read_only = matches!(operation, "inspect-output" | "read-output-file");
+    let _job = if read_only {
+        stage_read_lock(&control)?
+    } else {
+        stage_lock(&control, false)?
+    };
     let mut receipt = owned_receipt(config, submitter, id)?;
     if receipt["kind"] != "snapshot" {
         return Err("operation requires a snapshot job".into());
     }
-    let operation = field(request, "op")?;
+    if read_only {
+        return retrieve(config, submitter, id, &receipt, request, operation);
+    }
     match operation {
         "clean-snapshot" => return clean(config, submitter, id, &mut receipt, request),
         "discard-failed-snapshot" => return discard_failed(config, submitter, id, &mut receipt),
@@ -602,6 +724,14 @@ mod tests {
         json!({"v":1,"op":"read-output","id":ID,"path":path,"offset":offset})
     }
 
+    fn inspect_request(path: &str) -> Value {
+        json!({"v":1,"op":"inspect-output","id":ID,"path":path})
+    }
+
+    fn output_file_request(path: &str, offset: u64, limit: u64) -> Value {
+        json!({"v":1,"op":"read-output-file","id":ID,"path":path,"offset":offset,"limit":limit})
+    }
+
     fn clean_request(manifest: &Value) -> Value {
         json!({"v":1,"op":"clean-snapshot","id":ID,"manifest_sha256":manifest["manifest_sha256"]})
     }
@@ -632,6 +762,218 @@ mod tests {
         receipt["exit_code"] = json!(0);
         receipt["signal"] = Value::Null;
         receipt
+    }
+
+    #[test]
+    fn retrieve_partial_handback_replays_without_collecting_or_changing_state() {
+        let (_fixture, config) = Fixture::completed(&["output", "z-missing"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let output = workspace.join("output");
+        fs::write(&output, b"partial").unwrap();
+        fs::set_permissions(&output, Permissions::from_mode(0o700)).unwrap();
+        assert!(dispatch(&config, &collect_request()).is_err());
+        let watch = json!({"v":1,"op":"watch"});
+        let events = dispatch(&config, &watch).unwrap();
+        let receipt = fs::read(control.join("receipt.json")).unwrap();
+
+        let inspect = inspect_request("output");
+        let expected = json!({
+            "id":ID, "worker":config.worker, "account":config.account, "submitter":OWNER,
+            "state":"completed", "exit_code":null, "signal":6,
+            "file":{"path":"output", "size":7, "sha256":crate::digest(b"partial").unwrap(), "executable":true},
+        });
+        assert_eq!(dispatch(&config, &inspect).unwrap(), expected);
+        let chunk = output_file_request("output", 2, 3);
+        let bytes = json!({
+            "id":ID, "worker":config.worker, "account":config.account, "submitter":OWNER,
+            "path":"output", "offset":2, "data_hex":"727469",
+        });
+        for _ in 0..2 {
+            assert_eq!(dispatch(&config, &inspect).unwrap(), expected);
+            assert_eq!(dispatch(&config, &chunk).unwrap(), bytes);
+        }
+        assert_eq!(
+            dispatch(&config, &output_file_request("output", 7, 1)).unwrap()["data_hex"],
+            ""
+        );
+        for request in [
+            output_file_request("output", 8, 1),
+            output_file_request("output", 0, 0),
+            output_file_request("output", 0, MAX_OUTPUT_CHUNK as u64 + 1),
+            chunk_request("output", 0),
+            clean_request(&json!({"manifest_sha256":expected["file"]["sha256"]})),
+        ] {
+            assert!(dispatch(&config, &request).is_err(), "{request}");
+        }
+        assert!(dispatch(&config, &collect_request()).is_err());
+        assert_eq!(fs::read(control.join("receipt.json")).unwrap(), receipt);
+        assert_eq!(dispatch(&config, &watch).unwrap(), events);
+        assert!(!control.join(SEALED).exists());
+        assert!(!control.join(INCOMING).exists());
+        assert_eq!(fs::read(workspace.join("output")).unwrap(), b"partial");
+
+        let lock = control.join(super::super::STAGE_LOCK);
+        fs::remove_file(&lock).unwrap();
+        assert!(dispatch(&config, &inspect).is_err());
+        assert!(dispatch(&config, &chunk).is_err());
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn retrieve_checks_ownership_and_requires_an_established_terminal_snapshot() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        fs::write(config.workspace(ID).join("output"), b"partial").unwrap();
+        let original = owned_receipt(&config, OWNER, ID).unwrap();
+        let held = stage_lock(&control, false).unwrap();
+        for req in [
+            inspect_request("output"),
+            output_file_request("output", 0, 1),
+        ] {
+            assert!(request(&config, "other-owner", ID, &req)
+                .unwrap_err()
+                .contains("unavailable"));
+            assert!(dispatch(&config, &req).unwrap_err().contains("conflict"));
+        }
+        drop(held);
+
+        for state in [
+            "staged",
+            "running",
+            "cancelling",
+            "uncertain",
+            "cleaning",
+            "cleaned",
+        ] {
+            let mut receipt = original.clone();
+            receipt["state"] = json!(state);
+            write_receipt(&control, &receipt).unwrap();
+            for req in [
+                inspect_request("output"),
+                output_file_request("output", 0, 1),
+            ] {
+                assert!(dispatch(&config, &req).is_err(), "{state} {req}");
+            }
+        }
+        for (field, value) in [
+            ("kind", json!("lifecycle")),
+            (
+                crate::uncertainty::FIELD,
+                json!("process_group_verification_failed"),
+            ),
+            (cancel::STOP_REASON, json!("prover_timeout")),
+        ] {
+            let mut receipt = original.clone();
+            receipt["state"] = json!("cancelled");
+            receipt[field] = value;
+            write_receipt(&control, &receipt).unwrap();
+            assert!(
+                dispatch(&config, &inspect_request("output")).is_err(),
+                "{receipt}"
+            );
+        }
+
+        let mut receipt = original;
+        receipt["state"] = json!("cancelled");
+        write_receipt(&control, &receipt).unwrap();
+        let inspect = inspect_request("output");
+        let manual = dispatch(&config, &inspect).unwrap();
+        assert_eq!(manual["state"], "cancelled");
+        assert!(manual.get(cancel::STOP_REASON).is_none());
+        receipt[cancel::STOP_REASON] = json!("timeout");
+        write_receipt(&control, &receipt).unwrap();
+        let timed_out = dispatch(&config, &inspect).unwrap();
+        assert_eq!(timed_out["state"], "cancelled");
+        assert_eq!(timed_out[cancel::STOP_REASON], "timeout");
+        assert!(dispatch(&config, &collect_request()).is_err());
+    }
+
+    #[test]
+    fn retrieve_rejects_undeclared_absent_or_unsafe_workspace_outputs() {
+        let (_fixture, config) = Fixture::completed(&["missing", "unsafe/output", "oversized"]);
+        let workspace = config.workspace(ID);
+        let private = config.control(ID).join("output");
+        let parent = workspace.join("unsafe");
+        let output = parent.join("output");
+        fs::write(&private, b"synthetic private marker").unwrap();
+        fs::write(workspace.join("undeclared"), b"scratch").unwrap();
+        symlink(config.control(ID), &parent).unwrap();
+        let denied = |path| {
+            assert!(dispatch(&config, &inspect_request(path)).is_err(), "{path}");
+            assert!(
+                dispatch(&config, &output_file_request(path, 0, 1)).is_err(),
+                "{path}"
+            );
+        };
+        denied("../control");
+        denied("undeclared");
+        denied("missing");
+        denied("unsafe/output");
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        symlink(&private, &output).unwrap();
+        denied("unsafe/output");
+        fs::remove_file(&output).unwrap();
+        fs::hard_link(&private, &output).unwrap();
+        denied("unsafe/output");
+        fs::remove_file(&output).unwrap();
+        fs::create_dir(&output).unwrap();
+        denied("unsafe/output");
+        let oversized = fs::File::create(workspace.join("oversized")).unwrap();
+        oversized
+            .set_len(crate::snapshot::MAX_TOTAL_BYTES + 1)
+            .unwrap();
+        denied("oversized");
+
+        fs::rename(&workspace, workspace.with_extension("original")).unwrap();
+        private_dir(&workspace, true).unwrap();
+        fs::write(workspace.join("missing"), b"replacement workspace").unwrap();
+        denied("missing");
+    }
+
+    #[test]
+    fn retrieve_uses_a_committed_seal_and_keeps_its_absent_paths_authoritative() {
+        let (_fixture, config) = Fixture::completed(&["missing", "output"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let receipt = timeout_receipt(&config);
+        fs::write(workspace.join("output"), b"at cutoff").unwrap();
+        let (_, digest) = seal(&config, OWNER, ID, &receipt).unwrap();
+        fs::write(workspace.join("output"), b"after cutoff").unwrap();
+        fs::write(workspace.join("missing"), b"after cutoff").unwrap();
+
+        let inspect = inspect_request("output");
+        let file = dispatch(&config, &inspect).unwrap();
+        assert_eq!(file["state"], "cancelled");
+        assert_eq!(file[cancel::STOP_REASON], "prover_timeout");
+        assert_eq!(file["file"]["sha256"], crate::digest(b"at cutoff").unwrap());
+        assert_eq!(
+            dispatch(&config, &output_file_request("output", 0, 64)).unwrap()["data_hex"],
+            "6174206375746f6666"
+        );
+        assert!(dispatch(&config, &inspect_request("missing"))
+            .unwrap_err()
+            .contains("absent"));
+        assert!(dispatch(&config, &output_file_request("missing", 0, 1))
+            .unwrap_err()
+            .contains("absent"));
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+
+        let collected = dispatch(&config, &collect_request()).unwrap();
+        assert_eq!(collected["manifest_sha256"], digest);
+        assert_eq!(dispatch(&config, &inspect).unwrap(), file);
+        let published = owned_receipt(&config, OWNER, ID).unwrap();
+        let mut inconsistent = published.clone();
+        inconsistent["output_manifest_sha256"] = json!("0".repeat(64));
+        write_receipt(&control, &inconsistent).unwrap();
+        assert!(dispatch(&config, &inspect)
+            .unwrap_err()
+            .contains("does not match the job receipt"));
+        write_receipt(&control, &published).unwrap();
+        fs::remove_file(control.join(SEALED).join(payload(0))).unwrap();
+        assert!(dispatch(&config, &inspect).is_err());
+        assert!(dispatch(&config, &output_file_request("output", 0, 1)).is_err());
     }
 
     #[test]

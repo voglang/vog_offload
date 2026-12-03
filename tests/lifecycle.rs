@@ -716,7 +716,7 @@ fn staged_cancellation_prevents_execution_and_retains_history_after_discard() {
 }
 
 #[test]
-fn failed_snapshot_with_a_missing_output_can_be_discarded_after_reconnect() {
+fn failed_snapshot_with_a_missing_output_can_be_inspected_and_discarded_after_reconnect() {
     let fixture = Fixture::new();
     let (state, owner, _) = cancellation_worker(&fixture);
     stage_task(
@@ -744,6 +744,34 @@ fn failed_snapshot_with_a_missing_output_can_be_discarded_after_reconnect() {
             .contains("cannot open declared output \"second.bin\""),
         "{reply}"
     );
+    let receipt_path = state.join("control").join(FIRST).join("receipt.json");
+    let preserved_receipt = fs::read(&receipt_path).unwrap();
+    let inspect = json!({"v":1,"op":"inspect-output","id":FIRST,"path":"first.bin"});
+    let read = json!({"v":1,"op":"read-output-file","id":FIRST,"path":"first.bin",
+        "offset":0,"limit":7});
+    let report_digest = format!("{:x}", Sha256::digest(b"partial"));
+    for _ in 0..2 {
+        let metadata = rpc(&owner, inspect.clone());
+        assert_eq!(metadata["id"], FIRST);
+        assert_eq!(metadata["state"], "completed");
+        assert_eq!(metadata["exit_code"], 42);
+        assert_eq!(
+            metadata["file"],
+            json!({"path":"first.bin","size":7,"sha256":report_digest,"executable":false})
+        );
+        assert!(metadata.get("manifest_sha256").is_none(), "{metadata}");
+        let chunk = rpc(&owner, read.clone());
+        assert_eq!(chunk["data_hex"], "7061727469616c");
+        assert!(chunk.get("manifest_sha256").is_none(), "{chunk}");
+    }
+    assert_eq!(endpoint(&owner, &collect, false).unwrap(), reply);
+    let clean = json!({"v":1,"op":"clean-snapshot","id":FIRST,"manifest_sha256":report_digest});
+    assert_eq!(
+        endpoint(&owner, &clean, false).unwrap()["error"],
+        "cleanup requires the sealed output manifest SHA-256"
+    );
+    assert_eq!(fs::read(&receipt_path).unwrap(), preserved_receipt);
+
     let ordinary_discard = json!({"v":1,"op":"discard-snapshot","id":FIRST});
     let reply = endpoint(&owner, &ordinary_discard, false).unwrap();
     assert_eq!(reply["ok"], false, "{reply}");

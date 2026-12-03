@@ -47,6 +47,7 @@ On the submitter
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude --proof-room-qualification [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
+  voff retrieve JOB_ID RELPATH --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
 
@@ -65,8 +66,8 @@ Watch prints one page of your job events as JSON.
 Stage saves a directory snapshot. Discard removes a staged or cancelled snapshot and keeps its receipt.
 Discard --failed permanently removes uncollected files from a failed snapshot and keeps its receipt and logs.
 Exec starts a staged snapshot. Cancel requests cancellation and keeps job evidence.
-Collect verifies declared outputs. Clean retires the
-worker's workspace after verified collection.
+Collect verifies declared outputs. Retrieve saves one declared output for diagnosis.
+Clean retires the worker's workspace after verified collection.
 With one paired worker, job commands use it by default.
 Use --host NAME to select a worker. Use --config to select a client file.
 For a submitter relay, set VOFF_SUBMITTER_SOCKET and select --host NAME.
@@ -189,6 +190,17 @@ includes the manifest_sha256 for voff clean.
 The destination parent must exist and be protected from other users' writes.
 
   voff collect 0123456789abcdef0123456789abcdef --dest ./outputs";
+
+const RETRIEVE_USAGE: &str = "\
+Usage: voff retrieve JOB_ID RELPATH --dest DIRECTORY [--host NAME] [--config CLIENT.json]
+
+Verify one declared output from a completed or cancelled snapshot and save it
+at RELPATH under DIRECTORY. The destination parent must exist and be protected
+from other users' writes. An existing destination must match the requested file.
+The JSON receipt includes the native job outcome and the file SHA-256.
+Use voff collect to obtain the manifest digest required for cleanup.
+
+  voff retrieve 0123456789abcdef0123456789abcdef room/REPORT.md --dest ./report";
 
 const CLEAN_USAGE: &str = "\
 Usage: voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
@@ -490,12 +502,11 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     client::execution::execute(config.map(Path::new), host, request)
 }
 
-fn collect_or_clean(command: &str, id: &str, args: &[String]) -> Result<(), String> {
-    let (required, usage) = if command == "collect" {
-        ("--dest", COLLECT_USAGE)
-    } else {
-        ("--digest", CLEAN_USAGE)
-    };
+fn output_options<'a>(
+    args: &'a [String],
+    required: &str,
+    usage: &str,
+) -> Result<(Option<&'a Path>, Option<&'a str>, &'a str), String> {
     let (pairs, remainder) = args.as_chunks::<2>();
     if let [flag] = remainder {
         return Err(format!("{flag} needs a value\n{usage}"));
@@ -511,11 +522,7 @@ fn collect_or_clean(command: &str, id: &str, args: &[String]) -> Result<(), Stri
         once(slot, value, flag)?;
     }
     let parameter = parameter.ok_or_else(|| format!("missing {required}\n{usage}"))?;
-    if command == "collect" {
-        client::execution::collect(config.map(Path::new), host, id, Path::new(parameter))
-    } else {
-        client::execution::clean(config.map(Path::new), host, id, parameter)
-    }
+    Ok((config.map(Path::new), host, parameter))
 }
 
 fn submitter_serve(args: &[String]) -> Result<(), String> {
@@ -574,6 +581,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-job-deadline"
                     | "__check-prover-timeout"
                     | "__check-proof-room-handback"
+                    | "__check-retrieve-output"
             ) =>
         {
             return Ok(())
@@ -738,10 +746,11 @@ fn run(args: &[String]) -> Result<(), String> {
                 return client::execution::cancel(args.config, args.host, id);
             }
         }
-        [cmd, args @ ..] if matches!(cmd.as_str(), "exec" | "collect" | "clean") => {
+        [cmd, args @ ..] if matches!(cmd.as_str(), "exec" | "collect" | "retrieve" | "clean") => {
             let usage = match cmd.as_str() {
                 "exec" => EXEC_USAGE,
                 "collect" => COLLECT_USAGE,
+                "retrieve" => RETRIEVE_USAGE,
                 _ => CLEAN_USAGE,
             };
             let (id, opts) = leading_positional(args);
@@ -749,10 +758,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 println!("{usage}");
             } else {
                 let id = id.ok_or_else(|| format!("missing JOB_ID\n{usage}"))?;
-                return if cmd == "exec" {
-                    exec_job(id, opts)
-                } else {
-                    collect_or_clean(cmd, id, opts)
+                return match cmd.as_str() {
+                    "exec" => exec_job(id, opts),
+                    "collect" => {
+                        let (config, host, path) = output_options(opts, "--dest", usage)?;
+                        client::execution::collect(config, host, id, Path::new(path))
+                    }
+                    "retrieve" => {
+                        let (path, opts) = opts
+                            .split_first()
+                            .ok_or_else(|| format!("missing RELPATH\n{usage}"))?;
+                        let (config, host, destination) = output_options(opts, "--dest", usage)?;
+                        client::execution::retrieve(config, host, id, path, Path::new(destination))
+                    }
+                    _ => {
+                        let (config, host, digest) = output_options(opts, "--digest", usage)?;
+                        client::execution::clean(config, host, id, digest)
+                    }
                 };
             }
         }
@@ -822,6 +844,13 @@ mod tests {
     #[test]
     fn discard_failed_snapshot_capability_probe_takes_no_arguments() {
         let args = ["__check-discard-failed-snapshot".into()];
+        assert!(run(&args).is_ok());
+        assert!(run(&[args[0].clone(), "extra".into()]).is_err());
+    }
+
+    #[test]
+    fn individual_output_retrieval_capability_probe_takes_no_arguments() {
+        let args = ["__check-retrieve-output".into()];
         assert!(run(&args).is_ok());
         assert!(run(&[args[0].clone(), "extra".into()]).is_err());
     }
@@ -921,7 +950,7 @@ mod tests {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
             run(&args)
         };
-        for cmd in ["exec", "cancel", "collect", "clean"] {
+        for cmd in ["exec", "cancel", "collect", "retrieve", "clean"] {
             assert!(run_args(&[cmd, "--help"]).is_ok());
         }
         assert!(run_args(&["__check-standard-profile"]).is_ok());
@@ -998,6 +1027,12 @@ mod tests {
             (
                 vec!["collect", "invalid", "--dest", "/missing"],
                 "32 lowercase hexadecimal",
+            ),
+            (vec!["retrieve", id], "missing RELPATH"),
+            (vec!["retrieve", id, "result"], "missing --dest"),
+            (
+                vec!["retrieve", id, "../result", "--dest", "/missing"],
+                "invalid snapshot path",
             ),
             (vec!["clean", id], "missing --digest"),
             (

@@ -374,6 +374,13 @@ A declared native trace is required evidence. Collection preserves the
 observed terminal outcome so a report-only submission can be adjudicated
 as a normal completion.
 
+A submitter can retrieve one declared regular file for diagnosis after
+a snapshot completes or is cancelled, even if another declared output
+is missing. When a committed seal exists it supplies the file. Otherwise
+the worker reads the retained workspace. The submitter verifies the
+file's digest before publishing the local copy. Retrieval is read-only
+on the worker and preserves the job outcome and collection history.
+
 Stage data separately from dispatch. The caller records a job ID before
 upload so a dropped reply can be reconciled with `voff status JOB_ID`.
 Bind the staged job to the authenticated submitter, the snapshot digest

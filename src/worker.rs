@@ -309,20 +309,25 @@ fn publish_json(
 }
 
 fn stage_lock(control: &Path, create: bool) -> Result<File, String> {
-    lock_stage(control, create, true)
+    lock_stage(control, create, libc::LOCK_EX | libc::LOCK_NB)
 }
 
 fn stage_lock_wait(control: &Path) -> Result<File, String> {
-    lock_stage(control, false, false)
+    lock_stage(control, false, libc::LOCK_EX)
 }
 
-fn lock_stage(control: &Path, create: bool, nonblocking: bool) -> Result<File, String> {
+fn stage_read_lock(control: &Path) -> Result<File, String> {
+    lock_stage(control, false, libc::LOCK_SH | libc::LOCK_NB)
+}
+
+fn lock_stage(control: &Path, create: bool, operation: libc::c_int) -> Result<File, String> {
     private_dir(control, create)?;
-    let file = controlled_file(&control.join(STAGE_LOCK), true)?;
+    let exclusive = operation & libc::LOCK_EX != 0;
+    let file = controlled_file(&control.join(STAGE_LOCK), exclusive)?;
     if file.metadata().map_err(err)?.nlink() != 1 {
         return Err("unsafe job staging lock".into());
     }
-    match lock(&file, nonblocking) {
+    match flock(&file, operation) {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             Err("conflict: another workspace operation is in progress for this job ID".into())
@@ -1051,7 +1056,12 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
     }
     if matches!(
         op,
-        "collect-snapshot" | "read-output" | "clean-snapshot" | "discard-failed-snapshot"
+        "collect-snapshot"
+            | "read-output"
+            | "inspect-output"
+            | "read-output-file"
+            | "clean-snapshot"
+            | "discard-failed-snapshot"
     ) {
         return outputs::request(config, submitter, job_id(request)?, request);
     }

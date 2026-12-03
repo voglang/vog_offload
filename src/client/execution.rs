@@ -7,8 +7,8 @@ use super::{
 use crate::job_deadline;
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
-    open_optional_regular, open_root, prepare, validate_paths, Entry, Manifest, OutputManifest,
-    MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
+    open_optional_regular, open_root, prepare, validate_manifest, validate_paths, Entry, Manifest,
+    OutputManifest, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
 };
 use crate::WORKER_REQUEST_LIMIT;
 use serde::Deserialize;
@@ -494,6 +494,10 @@ pub(super) fn output_chunk(
                 .into(),
         );
     }
+    decode_output_chunk(value, length)
+}
+
+fn decode_output_chunk(value: &Value, length: usize) -> Result<Vec<u8>, String> {
     let data = value["data_hex"]
         .as_str()
         .filter(|data| !data.is_empty() && data.len() % 2 == 0 && data.len() <= length * 2)
@@ -833,6 +837,7 @@ pub(crate) fn collect(
         let discard = job_command("discard", id, &host, config, &route);
         format!(
             "{error}\nCheck status with {status} and read retained logs with {logs}.\n\
+             Use voff retrieve to save one declared output for diagnosis.\n\
              Retry collection if you can resolve the error. If status confirms a failed job and you accept \
              permanent loss of its uncollected outputs, run {discard} --failed."
         )
@@ -882,6 +887,113 @@ pub(super) fn collect_on(
         } else {
             view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
         }
+    }
+    Ok(view)
+}
+
+pub(crate) fn retrieve(
+    config: Option<&Path>,
+    host: Option<&str>,
+    id: &str,
+    path: &str,
+    destination: &Path,
+) -> Result<(), String> {
+    validate_id(id)?;
+    validate_paths(&[path.to_owned()])?;
+    let destination = Destination::open(destination)?;
+    let (route, submitter) = authenticated_route(config, host)?;
+    let view = retrieve_on(&route, &submitter, id, path, &destination, &mut ssh_command)?;
+    writeln!(io::stdout().lock(), "{view}")
+        .map_err(|error| format!("write retrieval receipt: {error}"))
+}
+
+fn retrieved_file(
+    value: &Value,
+    route: &Route,
+    submitter: &str,
+    id: &str,
+    path: &str,
+) -> Result<Manifest, String> {
+    check_identity(value, route, Some(submitter))?;
+    if value["id"].as_str() != Some(id) {
+        return Err("worker returned a different job ID".into());
+    }
+    match (value["state"].as_str(), &value["stop_reason"]) {
+        (Some("completed" | "cancelled"), Value::Null) => {}
+        (Some("cancelled"), reason) if reason == "timeout" || reason == "prover_timeout" => {}
+        _ => return Err("worker returned an invalid terminal state for retrieval".into()),
+    }
+    let code = &value["exit_code"];
+    let signal = &value["signal"];
+    if !(code.is_null() || code.as_u64().is_some_and(|code| code <= 255))
+        || !(signal.is_null()
+            || signal
+                .as_u64()
+                .is_some_and(|signal| (1..=127).contains(&signal)))
+        || (!code.is_null() && !signal.is_null())
+    {
+        return Err("worker returned an invalid native outcome for retrieval".into());
+    }
+    let file = Entry::deserialize(&value["file"]).map_err(|_| "invalid retrieved file entry")?;
+    if file.path != path {
+        return Err("worker returned a different output path".into());
+    }
+    let manifest = Manifest { files: vec![file] };
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn retrieved_chunk(
+    value: &Value,
+    route: &Route,
+    submitter: &str,
+    request: &Value,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    check_identity(value, route, Some(submitter))?;
+    if value["id"] != request["id"]
+        || value["path"] != request["path"]
+        || value["offset"] != request["offset"]
+    {
+        return Err("worker output chunk does not match the requested job, file, or offset".into());
+    }
+    decode_output_chunk(value, length)
+}
+
+fn retrieve_on(
+    route: &Route,
+    submitter: &str,
+    id: &str,
+    path: &str,
+    destination: &Destination,
+    command: &mut impl FnMut(&Route) -> Command,
+) -> Result<Value, String> {
+    let value = control(
+        route,
+        json!({"v":1,"op":"inspect-output","id":id,"path":path}),
+        VIEW_LIMIT,
+        command,
+    )?;
+    let manifest = retrieved_file(&value, route, submitter, id, path)?;
+    verify_or_create(destination, &manifest, &[], |entry, offset, length| {
+        let request = json!({"v":1,"op":"read-output-file","id":id,"path":entry.path,"offset":offset,"limit":length});
+        let value = control(
+            route,
+            request.clone(),
+            MAX_OUTPUT_CHUNK * 2 + VIEW_LIMIT,
+            command,
+        )?;
+        retrieved_chunk(&value, route, submitter, &request, length)
+    })?;
+    let entry = &manifest.files[0];
+    let mut view = json!({
+        "id":id, "worker":route.worker, "account":route.account, "submitter":submitter,
+        "state":value["state"], "exit_code":value["exit_code"], "signal":value["signal"],
+        "path":entry.path, "size":entry.size, "sha256":entry.sha256, "executable":entry.executable,
+        "destination":destination.path,
+    });
+    if let Some(reason) = value["stop_reason"].as_str() {
+        view["stop_reason"] = json!(reason);
     }
     Ok(view)
 }
@@ -1207,6 +1319,62 @@ mod tests {
         assert!(output_chunk(&reply, &route, "submitter", &hash, &request, 4).is_err());
         reply["offset"] = json!(1);
         assert!(output_chunk(&reply, &route, "submitter", &hash, &request, 1).is_err());
+    }
+
+    #[test]
+    fn retrieval_rejects_mismatched_metadata_and_chunk_replies() {
+        let route = fixture_route();
+        let source = manifest(b"\0\xff");
+        let path = &source.files[0].path;
+        let mut reply = json!({
+            "id":ID, "worker":"worker", "account":"account", "submitter":"submitter",
+            "state":"cancelled", "exit_code":null, "signal":15, "stop_reason":"timeout",
+            "file":source.files[0],
+        });
+        let verify = |reply: &Value| retrieved_file(reply, &route, "submitter", ID, path);
+        assert_eq!(verify(&reply).unwrap(), source);
+        for (field, changed) in [
+            ("id", json!("other")),
+            ("worker", json!("other")),
+            ("account", json!("other")),
+            ("submitter", json!("other")),
+            ("state", json!("uncertain")),
+            ("stop_reason", json!("unrecognized")),
+            ("exit_code", json!(1)),
+        ] {
+            let mut invalid = reply.clone();
+            invalid[field] = changed;
+            assert!(verify(&invalid).is_err(), "accepted changed {field}");
+        }
+        for (field, changed) in [
+            ("path", json!("nested/sibling")),
+            ("size", json!(crate::snapshot::MAX_TOTAL_BYTES + 1)),
+            ("sha256", json!("g".repeat(64))),
+            ("executable", json!(0)),
+        ] {
+            let mut invalid = reply.clone();
+            invalid["file"][field] = changed;
+            assert!(verify(&invalid).is_err(), "accepted changed {field}");
+        }
+
+        let request = json!({"id":ID,"path":path,"offset":1});
+        reply["path"] = json!(path);
+        reply["offset"] = json!(1);
+        reply["data_hex"] = json!("ff");
+        let read = |reply: &Value| retrieved_chunk(reply, &route, "submitter", &request, 1);
+        assert_eq!(read(&reply).unwrap(), [255]);
+        for (field, changed) in [
+            ("id", json!("other")),
+            ("submitter", json!("other")),
+            ("path", json!("nested/sibling")),
+            ("offset", json!(0)),
+            ("data_hex", json!("ffff")),
+            ("data_hex", json!("zz")),
+        ] {
+            let mut invalid = reply.clone();
+            invalid[field] = changed;
+            assert!(read(&invalid).is_err(), "accepted changed {field}");
+        }
     }
 
     #[test]

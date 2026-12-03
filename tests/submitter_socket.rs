@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -622,18 +622,21 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
 
     let failed_id = "cccccccccccccccccccccccccccccccc";
     let failed_job = Path::new(failed_id);
+    let report_path = "diagnostics/report.txt";
+    let report_bytes = b"partial report\n";
     assert_eq!(stage(failed_id)["state"], "staged");
     parse_output(
         invoke("exec", failed_job)
             .args([
                 "--output",
-                "first.bin",
+                report_path,
                 "--output",
                 "second.bin",
                 "--",
                 "/bin/sh",
                 "-c",
-                "printf partial >first.bin; printf 'synthetic failure\\n' >&2; exit 42",
+                "mkdir diagnostics && printf 'partial report\\n' >diagnostics/report.txt; \
+                 printf 'synthetic failure\\n' >&2; exit 42",
             ])
             .output()
             .unwrap(),
@@ -670,12 +673,66 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
         "{diagnostic}"
     );
     assert!(!failed_destination.exists());
+    let retrieved_destination = fixture.0.join("retrieved report");
+    let retrieve = || {
+        invoke("retrieve", failed_job)
+            .arg(report_path)
+            .arg("--dest")
+            .arg(&retrieved_destination)
+            .output()
+            .unwrap()
+    };
+    let retrieval = parse_output(retrieve());
+    let report_digest = format!("{:x}", Sha256::digest(report_bytes));
+    assert_eq!(retrieval["id"], failed_id);
+    assert_eq!(retrieval["state"], "completed");
+    assert_eq!(retrieval["exit_code"], 42);
+    assert_eq!(retrieval["path"], report_path);
+    assert_eq!(retrieval["size"], report_bytes.len());
+    assert_eq!(retrieval["sha256"], report_digest);
+    assert!(retrieval.get("manifest_sha256").is_none(), "{retrieval}");
+    assert!(
+        retrieval.get("output_manifest_sha256").is_none(),
+        "{retrieval}"
+    );
+    let local_report = retrieved_destination.join(report_path);
+    assert_eq!(fs::read(&local_report).unwrap(), report_bytes);
+    let original = fs::metadata(&local_report).unwrap();
+    assert_eq!(parse_output(retrieve()), retrieval);
+    assert_eq!(fs::read(&local_report).unwrap(), report_bytes);
+    let replayed = fs::metadata(&local_report).unwrap();
+    assert_eq!(replayed.ino(), original.ino());
+    assert_eq!(replayed.modified().unwrap(), original.modified().unwrap());
+
+    reject(
+        invoke("collect", failed_job)
+            .arg("--dest")
+            .arg(&failed_destination)
+            .output()
+            .unwrap(),
+        "cannot open declared output \"second.bin\"",
+    );
+    assert!(!failed_destination.exists());
+    reject(
+        invoke("clean", failed_job)
+            .args(["--digest", &report_digest])
+            .output()
+            .unwrap(),
+        "cleanup requires the sealed output manifest SHA-256",
+    );
+    let status = parse_output(invoke("status", failed_job).output().unwrap());
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["exit_code"], 42, "{status}");
+    assert_eq!(status["invocations"], 1, "{status}");
+    assert!(status["output_manifest_sha256"].is_null(), "{status}");
+    assert!(status["collected_ms"].is_null(), "{status}");
+
     reject(
         invoke("discard", failed_job).output().unwrap(),
         "discard requires an unlaunched snapshot or a cancelled snapshot",
     );
     let workspace = fixture.0.join("worker-state/workspaces").join(failed_id);
-    assert_eq!(fs::read(workspace.join("first.bin")).unwrap(), b"partial");
+    assert_eq!(fs::read(workspace.join(report_path)).unwrap(), report_bytes);
     let logs = || {
         let output = invoke("logs", failed_job).output().unwrap();
         assert!(output.status.success(), "{output:?}");
