@@ -481,6 +481,7 @@ pub(super) fn launch(
         isolation::SIBLING,
         proof_room_dispatch::FIELD,
         proof_room_dispatch::DEADLINE_CONTRACT,
+        proof_room_dispatch::PROVER_TIMEOUT,
         job_deadline::FIELD,
     ];
     if request
@@ -498,6 +499,7 @@ pub(super) fn launch(
     }
     let proof_room = ProofRoom::parse(request)?;
     let timeout = job_deadline::parse(request)?;
+    let prover_timeout = proof_room_dispatch::prover_timeout(request)?;
     if proof_room.is_some() && request.get(isolation::SIBLING).is_some() {
         return Err("proof-room execution cannot use isolation-smoke fixtures".into());
     }
@@ -526,6 +528,9 @@ pub(super) fn launch(
         }
         if job_deadline::parse(&receipt)? != timeout {
             return Err("conflict: snapshot execution timeout changed".into());
+        }
+        if proof_room_dispatch::prover_timeout(&receipt)? != prover_timeout {
+            return Err("conflict: snapshot prover timeout changed".into());
         }
         if !proof_room_dispatch::same_deadline_contract(&receipt, request) {
             return Err("conflict: snapshot proof-room deadline contract changed".into());
@@ -594,6 +599,9 @@ pub(super) fn launch(
     }
     if let Some(timeout) = timeout {
         receipt[job_deadline::FIELD] = json!(timeout);
+    }
+    if let Some(timeout) = prover_timeout {
+        receipt[proof_room_dispatch::PROVER_TIMEOUT] = json!(timeout);
     }
     receipt["mode"] = json!(mode);
     receipt["argv"] = json!(spec.argv);

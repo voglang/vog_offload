@@ -11,6 +11,7 @@ mod nono_ssh;
 mod proof_room;
 mod proof_room_dispatch;
 mod proof_runtime;
+mod prover_status;
 mod provision;
 mod snapshot;
 mod submitter_grants;
@@ -42,7 +43,8 @@ On the submitter
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
   voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm|codex] [--timeout-seconds N|none] [--output RELPATH]... -- PROGRAM [ARG...]
-  voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude (--proof-room | --proof-room-qualification) [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude --proof-room [--timeout-seconds N|none] [--prover-timeout-seconds N] --output RELPATH [--output RELPATH]...
+  voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude --proof-room-qualification [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
@@ -144,7 +146,11 @@ Usage: voff exec JOB_ID [--host NAME] [--config CLIENT.json]
                  [--mode standard|llm] [--provider claude|glm|codex]
                  [--timeout-seconds N|none] [--output RELPATH]... -- PROGRAM [ARG...]
        voff exec JOB_ID [--host NAME] [--config CLIENT.json]
-                 --mode llm --provider claude (--proof-room | --proof-room-qualification)
+                 --mode llm --provider claude --proof-room
+                 [--timeout-seconds N|none] [--prover-timeout-seconds N]
+                 --output RELPATH [--output RELPATH]...
+       voff exec JOB_ID [--host NAME] [--config CLIENT.json]
+                 --mode llm --provider claude --proof-room-qualification
                  [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
 
 Run a staged snapshot and print the worker's accepted job receipt. Standard mode
@@ -156,10 +162,13 @@ Specify a positive integer to give the worker a job deadline in seconds.
 --proof-room runs the worker's fixed Claude proof-room launcher. Supply at
 least one --output in room/ or harness/events.jsonl and omit program arguments
 and the -- separator.
+--prover-timeout-seconds sets a positive prover allowance for --proof-room.
+It starts when Claude is ready for the prompt. Omit --timeout-seconds or use
+--timeout-seconds none with this option.
 --proof-room-qualification selects the worker's synthetic qualification run.
 It can also collect harness/qualification.json.
 Repeat the same job ID and request after a lost reply. The worker rejects a
-different route, proof-room option, command or output list for the same execution.
+different route, proof-room option, deadline, command or output list for the same execution.
 
   voff exec 0123456789abcdef0123456789abcdef --output result.txt -- /bin/cp input.txt result.txt";
 
@@ -421,6 +430,7 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     let (mut config, mut host, mut mode, mut provider) = (None, None, None, None);
     let mut proof_room = None;
     let mut timeout = None;
+    let mut prover_timeout = None;
     let mut outputs = Vec::new();
     let mut options = options.iter();
     while let Some(flag) = options.next() {
@@ -446,6 +456,7 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
             "--mode" => once(&mut mode, value()?, flag)?,
             "--provider" => once(&mut provider, value()?, flag)?,
             "--timeout-seconds" => once(&mut timeout, value()?, flag)?,
+            "--prover-timeout-seconds" => once(&mut prover_timeout, value()?, flag)?,
             "--output" => outputs.push(value()?.as_str()),
             _ if !separator && !flag.starts_with("--") => {
                 return Err(format!("separate the command with --\n{EXEC_USAGE}"));
@@ -461,14 +472,20 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
         _ => {}
     }
     let timeout = timeout.map(job_deadline::parse_cli).transpose()?.flatten();
+    let prover_timeout = prover_timeout
+        .map(proof_room_dispatch::parse_prover_timeout_cli)
+        .transpose()?;
     let request = client::execution::exec_request_with_options(
         id,
         mode.unwrap_or("standard"),
         provider,
         &outputs,
         argv,
-        proof_room,
-        timeout,
+        client::execution::ExecOptions {
+            proof_room,
+            timeout,
+            prover_timeout,
+        },
     )?;
     client::execution::execute(config.map(Path::new), host, request)
 }
@@ -555,6 +572,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-proof-runtime-extraction"
                     | "__check-proof-tool-text-results"
                     | "__check-job-deadline"
+                    | "__check-prover-timeout"
             ) =>
         {
             return Ok(())
@@ -921,6 +939,8 @@ mod tests {
         assert!(run_args(&["__check-job-lifecycle-recovery", "extra"]).is_err());
         assert!(run_args(&["__check-job-deadline"]).is_ok());
         assert!(run_args(&["__check-job-deadline", "extra"]).is_err());
+        assert!(run_args(&["__check-prover-timeout"]).is_ok());
+        assert!(run_args(&["__check-prover-timeout", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
         assert!(run_args(&["__check-glm-broker"]).is_ok());
@@ -1077,6 +1097,68 @@ mod tests {
         assert!(run_args(&["exec", id, "--", "__proof-room"])
             .unwrap_err()
             .contains("requires a proof_room selection"));
+    }
+
+    #[test]
+    fn prover_timeout_cli_requires_a_positive_measured_allowance() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let run_args = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
+            run(&args)
+        };
+        let base = [
+            "exec",
+            id,
+            "--mode",
+            "llm",
+            "--provider",
+            "claude",
+            "--proof-room",
+            "--output",
+            "room/result.json",
+            "--config",
+            "/dev/null",
+        ];
+        for invalid in ["none", "0", "-1", "+1", "1.5", "18446744073709551616", " 1"] {
+            let mut args = base.to_vec();
+            args.extend(["--prover-timeout-seconds", invalid]);
+            assert!(run_args(&args)
+                .unwrap_err()
+                .contains("--prover-timeout-seconds must be a positive integer"));
+        }
+        let mut args = base.to_vec();
+        args.push("--prover-timeout-seconds");
+        assert!(run_args(&args)
+            .unwrap_err()
+            .contains("--prover-timeout-seconds needs a value"));
+        args.push("18446744073709551615");
+        assert_eq!(run_args(&args), run_args(&base));
+        args.extend(["--timeout-seconds", "none"]);
+        assert_eq!(run_args(&args), run_args(&base));
+        *args.last_mut().unwrap() = "1";
+        assert!(run_args(&args)
+            .unwrap_err()
+            .contains("cannot be combined with a finite --timeout-seconds"));
+        args.truncate(base.len() + 2);
+        args[6] = "--proof-room-qualification";
+        assert!(run_args(&args)
+            .unwrap_err()
+            .contains("requires a measured Claude --proof-room"));
+        args[6] = "--proof-room";
+        args.extend(["--prover-timeout-seconds", "30"]);
+        assert!(run_args(&args)
+            .unwrap_err()
+            .contains("repeated --prover-timeout-seconds"));
+        assert!(run_args(&[
+            "exec",
+            id,
+            "--prover-timeout-seconds",
+            "30",
+            "--",
+            "/bin/true"
+        ])
+        .unwrap_err()
+        .contains("requires a measured Claude --proof-room"));
     }
 
     #[test]

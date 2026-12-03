@@ -42,6 +42,15 @@ pub(crate) struct Manifest {
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct OutputManifest {
+    pub(crate) files: Vec<Entry>,
+    // Present on every prover-timeout handback, even if all outputs exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) absent: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     pub(crate) path: String,
     pub(crate) size: u64,
@@ -54,11 +63,49 @@ fn valid_component(name: &str) -> bool {
 }
 
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
-    if manifest.files.len() > MAX_FILES {
+    validate_entries(&manifest.files)
+}
+
+impl OutputManifest {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        validate_entries(&self.files)?;
+        if let Some(absent) = &self.absent {
+            if absent
+                .iter()
+                .any(|path| path == crate::proof_room_dispatch::TRACE_PATH)
+            {
+                return Err(
+                    "a declared native proof-room trace is required in the handback".into(),
+                );
+            }
+            validate_paths_in_order(absent.iter().map(String::as_str))?;
+            let declared = self.sorted_paths();
+            if declared.len() > MAX_FILES {
+                return Err("snapshot contains too many files".into());
+            }
+            validate_paths_in_order(declared)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sorted_paths(&self) -> Vec<&str> {
+        let mut paths: Vec<_> = self
+            .files
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .chain(self.absent.iter().flatten().map(String::as_str))
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+}
+
+fn validate_entries(files: &[Entry]) -> Result<(), String> {
+    if files.len() > MAX_FILES {
         return Err("snapshot contains too many files".into());
     }
     let mut total = 0;
-    for file in &manifest.files {
+    for file in files {
         if file.sha256.len() != 64
             || !file
                 .sha256
@@ -69,7 +116,7 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         }
         total = add_size(total, file.size)?;
     }
-    validate_paths_in_order(manifest.files.iter().map(|file| file.path.as_str()))
+    validate_paths_in_order(files.iter().map(|file| file.path.as_str()))
 }
 
 pub(crate) fn validate_paths(paths: &[String]) -> Result<(), String> {
@@ -429,6 +476,13 @@ pub(crate) fn prepare(root: &Path) -> Result<(Manifest, Vec<u8>), String> {
 }
 
 pub(crate) fn open_regular(root: &File, path: &str) -> io::Result<(File, Metadata)> {
+    open_optional_regular(root, path)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+}
+
+pub(crate) fn open_optional_regular(
+    root: &File,
+    path: &str,
+) -> io::Result<Option<(File, Metadata)>> {
     validate_path(path).map_err(io::Error::other)?;
     let mut directory = None::<File>;
     let mut components = path.split('/').peekable();
@@ -438,16 +492,24 @@ pub(crate) fn open_regular(root: &File, path: &str) -> io::Result<(File, Metadat
             break CString::new(component)?;
         }
         let parent = directory.as_ref().unwrap_or(root).as_raw_fd();
-        directory = Some(directory_at(parent, OsStr::new(component))?);
+        match directory_at(parent, OsStr::new(component)) {
+            Ok(opened) => directory = Some(opened),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
     };
     let parent = directory.as_ref().unwrap_or(root).as_raw_fd();
-    let observed = inspect_at(parent, &filename)?;
+    let observed = match inspect_at(parent, &filename) {
+        Ok(observed) => observed,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if observed.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(io::Error::other(
             "snapshot source entry is not a regular file",
         ));
     }
-    open_observed(parent, &filename, &observed)
+    open_observed(parent, &filename, &observed).map(Some)
 }
 
 fn read_entry(

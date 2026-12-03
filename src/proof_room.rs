@@ -4,11 +4,12 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
 
 const PROMPT_LIMIT: u64 = 128 * 1024;
@@ -28,6 +29,9 @@ const MAX_PENDING_DIAGNOSTIC_CALLS: usize = 64;
 const MAX_DIAGNOSTIC_CALL_ID_BYTES: usize = 128;
 const TOOL_SERVER: &str = include_str!("proof_tools.pl");
 const TOOL_PROFILE: &str = include_str!("proof_room_profile.json");
+pub(crate) const TIMER_ENV: &str = "VOFF_PROVER_TIMER";
+pub(crate) const TIMER_READY: [u8; 1] = [1];
+pub(crate) const TIMER_GO: [u8; 1] = [2];
 
 // This is the only MCP process in Claude's sandbox. The tool server gets
 // only stdin/stdout descriptors from the supervisor and cannot open the
@@ -305,7 +309,8 @@ fn claude_command(
     profile: &Path,
     workspace: &Path,
     harness: &Path,
-    input: File,
+    input: Stdio,
+    timed: bool,
 ) -> Result<Command, String> {
     let mcp = json!({"mcpServers": {"proof_room": {
         "type": "stdio",
@@ -323,7 +328,7 @@ fn claude_command(
         .args([
             "--print",
             "--input-format",
-            "text",
+            if timed { "stream-json" } else { "text" },
             "--output-format",
             "stream-json",
             "--verbose",
@@ -709,23 +714,27 @@ impl<'a> Trace<'a> {
         })
     }
 
+    fn next_event(&mut self) -> Result<Option<Value>, String> {
+        let remaining = EVENT_LIMIT + 1 - self.line.len() as u64;
+        let n = (&mut self.events)
+            .take(remaining)
+            .read_until(b'\n', &mut self.line)
+            .map_err(|error| at(&self.path, error))?;
+        self.bytes += n as u64;
+        if self.bytes > TRACE_LIMIT || self.line.len() as u64 > EVENT_LIMIT {
+            return Err("Claude proof-room trace exceeds its size limit".into());
+        }
+        if n == 0 || self.line.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        let event = serde_json::from_slice(&self.line)
+            .map_err(|_| "Claude proof-room trace contains an invalid event")?;
+        self.line.clear();
+        Ok(Some(event))
+    }
+
     fn observe(&mut self, harness: &Path) -> Result<(), String> {
-        loop {
-            let remaining = EVENT_LIMIT + 1 - self.line.len() as u64;
-            let n = (&mut self.events)
-                .take(remaining)
-                .read_until(b'\n', &mut self.line)
-                .map_err(|error| at(&self.path, error))?;
-            self.bytes += n as u64;
-            if self.bytes > TRACE_LIMIT || self.line.len() as u64 > EVENT_LIMIT {
-                return Err("Claude proof-room trace exceeds its size limit".into());
-            }
-            if n == 0 || self.line.last() != Some(&b'\n') {
-                return Ok(());
-            }
-            let event: Value = serde_json::from_slice(&self.line)
-                .map_err(|_| "Claude proof-room trace contains an invalid event")?;
-            self.line.clear();
+        while let Some(event) = self.next_event()? {
             if let Some(diagnostic) = &mut self.diagnostic {
                 diagnostic.observe(&event);
             }
@@ -754,6 +763,7 @@ impl<'a> Trace<'a> {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn finish(mut self, harness: &Path) -> Result<Session, String> {
@@ -767,6 +777,163 @@ impl<'a> Trace<'a> {
     }
 }
 
+fn timer_channel() -> Result<Option<UnixStream>, String> {
+    if std::env::var_os(TIMER_ENV).is_none() {
+        return Ok(None);
+    }
+    // The worker passes its private timing socket as the supervisor's stdin.
+    // Close this endpoint on exec so no sandbox can request or delay a start.
+    let descriptor = libc::STDIN_FILENO;
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(format!(
+            "cannot protect the proof-room timing socket: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(Some(unsafe { UnixStream::from_raw_fd(descriptor) }))
+}
+
+fn write_input(stdin: &mut ChildStdin, event: &Value) -> Result<(), String> {
+    serde_json::to_writer(&mut *stdin, event)
+        .map_err(|error| format!("cannot write Claude proof-room request: {error}"))?;
+    stdin
+        .write_all(b"\n")
+        .map_err(|error| format!("cannot finish Claude proof-room request: {error}"))
+}
+
+struct ClaudeStartup<'a, 'trace> {
+    claude: &'a mut ManagedChild,
+    tools: &'a mut ManagedChild,
+    trace: &'a mut Trace<'trace>,
+}
+
+impl ClaudeStartup<'_, '_> {
+    fn request(
+        &mut self,
+        stdin: &mut ChildStdin,
+        id: &str,
+        subtype: &str,
+    ) -> Result<Value, String> {
+        write_input(
+            stdin,
+            &json!({"type": "control_request", "request_id": id, "request": {"subtype": subtype}}),
+        )?;
+        loop {
+            while let Some(event) = self.trace.next_event()? {
+                let response = &event["response"];
+                if event["type"] == "control_response" && response["request_id"] == id {
+                    if response["subtype"] != "success" || !response["response"].is_object() {
+                        return Err(format!("Claude proof-room startup rejected {subtype}"));
+                    }
+                    return Ok(response["response"].clone());
+                }
+                if matches!(
+                    event["type"].as_str(),
+                    Some("user" | "assistant" | "result")
+                ) {
+                    return Err("Claude proof-room emitted a turn before prompt release".into());
+                }
+            }
+            for (child, label) in [
+                (&mut self.claude, "Claude"),
+                (&mut self.tools, "tool server"),
+            ] {
+                if let Some(status) = child
+                    .0
+                    .try_wait()
+                    .map_err(|error| format!("cannot observe proof-room {label}: {error}"))?
+                {
+                    return Err(format!(
+                        "proof-room {label} exited before prompt release ({status})"
+                    ));
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn ready(&mut self, stdin: &mut ChildStdin) -> Result<(), String> {
+        let init = self.request(stdin, "voff-proof-room-init", "initialize")?;
+        if init["claude_code_version"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            return Err("Claude proof-room startup omitted its installed version".into());
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let status = self.request(
+                stdin,
+                &format!("voff-proof-room-mcp-{attempt}"),
+                "mcp_status",
+            )?;
+            let Some([server]) = status["mcpServers"].as_array().map(Vec::as_slice) else {
+                return Err(
+                    "Claude startup did not report exactly one proof-room MCP server".into(),
+                );
+            };
+            if server["name"] != "proof_room" {
+                return Err("Claude startup reported the wrong proof-room MCP server".into());
+            }
+            match server["status"].as_str() {
+                Some("pending") => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Some("connected")
+                    if server["tools"].as_array().is_some_and(|tools| {
+                        tools.len() == MCP_TOOLS.len()
+                            && MCP_TOOLS.iter().all(|name| {
+                                name.strip_prefix("mcp__proof_room__")
+                                    .is_some_and(|short_name| {
+                                        tools.iter().any(|tool| tool["name"] == short_name)
+                                    })
+                            })
+                    }) =>
+                {
+                    return Ok(())
+                }
+                _ => {
+                    return Err(
+                        "Claude startup did not connect the four proof-room MCP tools".into(),
+                    )
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, prompt: String, mut timer: UnixStream) -> Result<(), String> {
+        let mut stdin = self
+            .claude
+            .0
+            .stdin
+            .take()
+            .ok_or("missing Claude input pipe")?;
+        self.ready(&mut stdin)?;
+        let mut message = serde_json::to_vec(&json!({
+            "type": "user",
+            "message": {"role": "user", "content": prompt},
+            "session_id": "",
+            "parent_tool_use_id": null,
+        }))
+        .map_err(|error| format!("cannot frame Claude proof-room prompt: {error}"))?;
+        message.push(b'\n');
+        // The worker starts its clock before replying. Keep the prompt out of
+        // Claude until the timer is armed, even if worker scheduling is slow.
+        let mut answer = [0];
+        timer
+            .write_all(&TIMER_READY)
+            .and_then(|_| timer.read_exact(&mut answer))
+            .map_err(|error| format!("cannot arm proof-room prover timer: {error}"))?;
+        if answer != TIMER_GO {
+            return Err("invalid proof-room prover timer acknowledgement".into());
+        }
+        stdin
+            .write_all(&message)
+            .map_err(|error| format!("cannot release Claude proof-room prompt: {error}"))
+    }
+}
+
 pub(crate) fn run(
     workspace: &Path,
     launcher: &Path,
@@ -774,7 +941,13 @@ pub(crate) fn run(
     qualification: bool,
 ) -> Result<(), String> {
     let mut diagnostic = qualification.then(QualificationTrace::default);
-    let outcome = run_session(workspace, launcher, profile, diagnostic.as_mut());
+    let outcome = run_session(
+        workspace,
+        launcher,
+        profile,
+        diagnostic.as_mut(),
+        timer_channel()?,
+    );
     if outcome.is_err() {
         if let Some(diagnostic) = diagnostic {
             let _ = write!(io::stderr().lock(), "{diagnostic}");
@@ -788,6 +961,7 @@ fn run_session(
     launcher: &Path,
     profile: &Path,
     diagnostic: Option<&mut QualificationTrace>,
+    timer: Option<UnixStream>,
 ) -> Result<(), String> {
     validate(workspace)?;
     let nono = launcher
@@ -816,7 +990,7 @@ fn run_session(
     // no pre-opened descriptors for its scratch state or the Lean subtree.
     let (request_read, _request_writer) = fifo_ends(&harness.join("requests"))?;
     let (_response_reader, response_write) = fifo_ends(&harness.join("responses"))?;
-    let tools = ManagedChild::spawn(
+    let mut tools = ManagedChild::spawn(
         tool_command(
             &nono,
             &harness,
@@ -827,9 +1001,31 @@ fn run_session(
         )?,
         "tool sandbox",
     )?;
-    let command = claude_command(launcher, profile, workspace, &harness, prompt)?;
+    let timed = timer.is_some();
+    let (input, stream_prompt) = if timed {
+        let mut text = String::new();
+        prompt
+            .take(PROMPT_LIMIT + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| at(&workspace.join("prompt.txt"), error))?;
+        if text.is_empty() || text.len() as u64 > PROMPT_LIMIT {
+            return Err("invalid timed proof-room prompt size".into());
+        }
+        (Stdio::piped(), Some(text))
+    } else {
+        (Stdio::from(prompt), None)
+    };
+    let command = claude_command(launcher, profile, workspace, &harness, input, timed)?;
     let mut trace = Trace::open(harness.join("events.jsonl"), diagnostic)?;
-    let claude = ManagedChild::spawn(command, "Claude launcher")?;
+    let mut claude = ManagedChild::spawn(command, "Claude launcher")?;
+    if let Some((timer, prompt)) = timer.zip(stream_prompt) {
+        ClaudeStartup {
+            claude: &mut claude,
+            tools: &mut tools,
+            trace: &mut trace,
+        }
+        .release(prompt, timer)?;
+    }
     let mut trace_failed = false;
     let outcome = supervise(claude, tools, || {
         if let Err(error) = trace.observe(&harness) {
@@ -907,8 +1103,18 @@ die "Wrong tool flags" unless parameter('--tools') eq ''
     && (grep { $_ eq '--strict-mcp-config' } @ARGV)
     && (grep { $_ eq '--restricted' } @ARGV)
     && (grep { $_ eq '--no-session-persistence' } @ARGV);
-my $prompt = do { local $/; <STDIN> };
-die "Prompt must reach stdin unmodified" unless $prompt eq "--help; printf shell\n";
+my $timed = parameter('--input-format') eq 'stream-json';
+$| = 1;
+sub control {
+    my ($subtype, $answer) = @_;
+    my $message = decode_json(scalar <STDIN>);
+    die "Wrong control request" unless $message->{type} eq 'control_request'
+        && $message->{request}{subtype} eq $subtype;
+    print encode_json({type => 'control_response', response => {
+        request_id => $message->{request_id}, subtype => 'success', response => $answer,
+    }}) . "\n";
+}
+control('initialize', {claude_code_version => '2.1.334'}) if $timed;
 my $config = decode_json(parameter('--mcp-config'))->{mcpServers};
 die "Wrong MCP config" unless keys(%$config) == 1;
 my $server = $config->{proof_room};
@@ -931,6 +1137,19 @@ die "Wrong MCP protocol" unless $init->{protocolVersion} eq '2025-06-18';
 rpc({method => 'notifications/initialized'});
 my $tools = rpc({id => 2, method => 'tools/list'})->{tools};
 die "Wrong MCP tools" unless join(',', map { $_->{name} } @$tools) eq 'read,write,edit,bash';
+my $prompt;
+if ($timed) {
+    control('mcp_status', {mcpServers => [{name => 'proof_room', status => 'pending'}]});
+    control('mcp_status', {mcpServers => [{name => 'proof_room', status => 'connected', tools => $tools}]});
+    my $user = decode_json(scalar <STDIN>);
+    die "Wrong user envelope" unless $user->{type} eq 'user' && $user->{message}{role} eq 'user';
+    $prompt = $user->{message}{content};
+    open(my $released, '>', "$harness/prompt-released") or die "Cannot record test prompt release";
+    close($released);
+} else {
+    $prompt = do { local $/; <STDIN> };
+}
+die "Prompt must reach stdin unmodified" unless $prompt eq "--help; printf shell\n";
 my $result = rpc({id => 3, method => 'tools/call', params => {
     name => 'bash', arguments => {command => 'test -z "${FAKE_BROKER+x}" && lean'}
 }});
@@ -1054,6 +1273,41 @@ print qq({"type":"result","is_error":false,"session_id":"$session"}\n);
         assert_eq!(
             fs::read_to_string(workspace.join("room/result.txt")).unwrap(),
             "fixture"
+        );
+    }
+
+    #[test]
+    fn timed_session_releases_prompt_only_after_mcp_and_controller_are_ready() {
+        let fixture = Fixture::new();
+        let workspace = fixture.workspace();
+        let marker = workspace.join("harness/prompt-released");
+        let (mut controller, supervisor) = UnixStream::pair().unwrap();
+        controller
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        std::thread::scope(|scope| {
+            let gate = scope.spawn(|| {
+                let mut request = [0];
+                controller.read_exact(&mut request).unwrap();
+                assert_eq!(request, TIMER_READY);
+                std::thread::sleep(Duration::from_millis(150));
+                assert!(!marker.exists());
+                controller.write_all(&TIMER_GO).unwrap();
+            });
+            run_session(
+                &workspace,
+                &fixture.0.join("launch-claude"),
+                &fixture.0.join("claude-profile.json"),
+                None,
+                Some(supervisor),
+            )
+            .unwrap();
+            gate.join().unwrap();
+        });
+        assert!(marker.is_file());
+        assert_eq!(
+            fs::read(workspace.join("room/result.txt")).unwrap(),
+            b"fixture"
         );
     }
 

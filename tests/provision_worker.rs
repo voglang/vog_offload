@@ -2686,6 +2686,11 @@ fn worker_upgrades_a_0_1_42_controller_without_job_deadlines() {
     assert_controller_upgrade("__check-job-deadline", "submitter job deadlines");
 }
 
+#[test]
+fn worker_upgrades_a_0_1_43_controller_without_prover_timeouts() {
+    assert_controller_upgrade("__check-prover-timeout", "measured prover timeouts");
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

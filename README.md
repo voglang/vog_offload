@@ -284,6 +284,28 @@ with the same job ID. The receipt identifies the accepted profile by
 
 ## Run an isolated Claude proof room
 
+For a measured run with a prover-time allowance, use voff 0.1.44 on both
+ends. Pass `--prover-timeout-seconds` and declare each artifact needed
+for adjudication. For example, a two-hour run can use:
+
+```sh
+voff exec "$job" --host "$worker" --mode llm --provider claude \
+  --proof-room --prover-timeout-seconds 7200 \
+  --output room/Proof.lean --output room/REPORT.md --output harness/events.jsonl
+```
+
+This clock excludes runtime preparation and Claude/tool initialization.
+It covers elapsed time after the worker authorizes prompt delivery,
+including model responses and tool calls. Choose one finite clock per
+run. The ordinary `--timeout-seconds` clock includes setup.
+
+At prover-time expiry the worker stops the job and verifies shutdown
+before sealing the declared files that exist. Use `voff collect` and
+digest-verified `voff clean` on that handback. Check the recorded
+paths in the collection receipt's `absent` list before grading.
+The terminal job retains `stop_reason: "prover_timeout"`. A collected proof still needs the
+experiment's normal checker, and the trace may end mid-turn.
+
 Experiments that prohibit access to Claude's own project store can select
 `--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.43
 or later and authorize the submitter for Claude. Stage the prompt as

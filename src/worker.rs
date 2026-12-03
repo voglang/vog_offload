@@ -309,12 +309,20 @@ fn publish_json(
 }
 
 fn stage_lock(control: &Path, create: bool) -> Result<File, String> {
+    lock_stage(control, create, true)
+}
+
+fn stage_lock_wait(control: &Path) -> Result<File, String> {
+    lock_stage(control, false, false)
+}
+
+fn lock_stage(control: &Path, create: bool, nonblocking: bool) -> Result<File, String> {
     private_dir(control, create)?;
     let file = controlled_file(&control.join(STAGE_LOCK), true)?;
     if file.metadata().map_err(err)?.nlink() != 1 {
         return Err("unsafe job staging lock".into());
     }
-    match lock(&file, true) {
+    match lock(&file, nonblocking) {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             Err("conflict: another workspace operation is in progress for this job ID".into())
@@ -664,6 +672,7 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             return Err("execution receipt changed before claim".into());
         }
         let timeout_seconds = crate::job_deadline::parse(&receipt)?;
+        let prover_timeout_seconds = crate::proof_room_dispatch::prover_timeout(&receipt)?;
         private_dir(&workspace, false)?;
         let submitter = field(&receipt, "submitter")?.to_owned();
         let mut command = if let Some(prepared) = prepared {
@@ -709,7 +718,23 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let deadline = timeout_seconds.map(cancel::Deadline::start);
+        let deadline = match prover_timeout_seconds {
+            Some(limit) => match cancel::ProverTimer::attach(&mut command, limit) {
+                Ok(timer) => Some(cancel::ExecutionDeadline::Prover(timer)),
+                Err(error) => {
+                    return registry.uncertain(
+                        id,
+                        &mut receipt,
+                        Uncertainty::ExecutionPreparationFailed,
+                        Some(&format!(
+                            "cannot prepare the proof-room timing socket: {error}"
+                        )),
+                    );
+                }
+            },
+            None => timeout_seconds
+                .map(|limit| cancel::ExecutionDeadline::Job(cancel::Deadline::start(limit))),
+        };
         let mut launcher = match cancel::spawn(&mut command) {
             Ok(child) => child,
             Err(error) => {
@@ -798,6 +823,13 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
         }
     }
     if receipt["state"] == "cancelling" {
+        if cancel::StopReason::read(&receipt) == Some(cancel::StopReason::ProverTimeout) {
+            receipt[outputs::PROVER_STOP_VERIFIED_MS] = json!(finished);
+            cancel::publish_cancelled(&registry, id, &mut receipt)?;
+            // Workspace operations acquire the job lock before the registry.
+            drop(registry);
+            return outputs::seal_prover_timeout(config, &submitter, id);
+        }
         cancel::publish_cancelled(&registry, id, &mut receipt)
     } else {
         receipt["state"] = json!("completed");
@@ -1388,11 +1420,19 @@ exec "$@"
 
     #[test]
     fn proof_room_dispatch_pins_the_choice_and_cannot_replay_as_legacy_claude() {
-        use crate::proof_room_dispatch::{ProofRoom, DEADLINE_CONTRACT, FIELD, PROGRAM};
+        use crate::proof_room_dispatch::{
+            ProofRoom, DEADLINE_CONTRACT, FIELD, PROGRAM, PROVER_TIMEOUT,
+        };
 
-        for (selection, operation, other) in [
-            (ProofRoom::Run, "run", ProofRoom::Qualification),
-            (ProofRoom::Qualification, "qualify", ProofRoom::Run),
+        for (selection, operation, other, prover_timeout) in [
+            (ProofRoom::Run, "run", ProofRoom::Qualification, None),
+            (
+                ProofRoom::Run,
+                "run",
+                ProofRoom::Qualification,
+                Some(u64::MAX),
+            ),
+            (ProofRoom::Qualification, "qualify", ProofRoom::Run, None),
         ] {
             let fixture = Fixture::new();
             let config = fixture.config();
@@ -1435,6 +1475,10 @@ exec "$@"
                 dispatch[DEADLINE_CONTRACT] = json!(true);
                 dispatch["timeout_seconds"] = json!(30);
             }
+            if let Some(timeout) = prover_timeout {
+                dispatch[DEADLINE_CONTRACT] = json!(true);
+                dispatch[PROVER_TIMEOUT] = json!(timeout);
+            }
             assert!(execution::launch(&config, &basic, ID, &dispatch)
                 .unwrap_err()
                 .contains("administrator must grant llm mode"));
@@ -1459,6 +1503,7 @@ exec "$@"
                 accepted.get("timeout_seconds"),
                 dispatch.get("timeout_seconds")
             );
+            assert_eq!(accepted.get(PROVER_TIMEOUT), dispatch.get(PROVER_TIMEOUT));
             let stored = read_receipt(&config, ID).unwrap();
             let command = execution::command(&config, ID, &stored).unwrap();
             let args: Vec<_> = command.get_args().collect();
@@ -1479,7 +1524,7 @@ exec "$@"
             assert_eq!(retry[FIELD], dispatch[FIELD]);
             assert_eq!(retry["accepted_ms"], accepted["accepted_ms"]);
             let mut switched_contract = dispatch.clone();
-            if selection == ProofRoom::Run {
+            if selection == ProofRoom::Run && prover_timeout.is_none() {
                 switched_contract[DEADLINE_CONTRACT] = json!(true);
                 let historical_retry =
                     execution::launch(&config, &granted, ID, &switched_contract).unwrap();
@@ -1511,7 +1556,38 @@ exec "$@"
                 status.get("timeout_seconds"),
                 dispatch.get("timeout_seconds")
             );
+            assert_eq!(status.get(PROVER_TIMEOUT), dispatch.get(PROVER_TIMEOUT));
+            if selection == ProofRoom::Run {
+                for change in [Some(30), None] {
+                    if change == prover_timeout {
+                        continue;
+                    }
+                    let mut changed = dispatch.clone();
+                    if let Some(timeout) = change {
+                        changed[PROVER_TIMEOUT] = json!(timeout);
+                    } else {
+                        changed.as_object_mut().unwrap().remove(PROVER_TIMEOUT);
+                    }
+                    assert_eq!(
+                        execution::launch(&config, &granted, ID, &changed).unwrap_err(),
+                        "conflict: snapshot prover timeout changed"
+                    );
+                }
+            }
+            let watch = super::dispatch(&config, &json!({"v":1,"op":"watch"})).unwrap();
+            let events = watch["events"].as_array().unwrap();
+            let staged = events
+                .iter()
+                .find(|event| event["state"] == "staged")
+                .unwrap();
+            assert!(staged.get(PROVER_TIMEOUT).is_none());
+            let running = events
+                .iter()
+                .find(|event| event["state"] == "running")
+                .unwrap();
+            assert_eq!(running.get(PROVER_TIMEOUT), dispatch.get(PROVER_TIMEOUT));
             let mut changed = dispatch.clone();
+            changed.as_object_mut().unwrap().remove(PROVER_TIMEOUT);
             changed[FIELD] = other.wire_value();
             assert_eq!(
                 execution::launch(&config, &granted, ID, &changed).unwrap_err(),
@@ -2957,6 +3033,75 @@ printf 'voff-claude-profile-v1\n'
     }
 
     #[test]
+    fn prover_deadline_excludes_setup_and_stops_writes_without_term_grace() {
+        let fixture = Fixture::new();
+        let (config, _lease) = accept_runtime_fixture(
+            &fixture,
+            r#"#!/usr/bin/perl
+use strict;
+use warnings;
+sub write_marker {
+    open(my $out, '>', $_[0]) or die "cannot write fixture marker";
+    close($out) or die "cannot close fixture marker";
+}
+$SIG{TERM} = sub { write_marker('term-grace'); };
+select(undef, undef, undef, 1.25);
+open(my $timer, '+<&', 0) or die "cannot access fixture timing socket";
+syswrite($timer, "\x01") == 1 or die "cannot arm fixture timer";
+my $ack;
+sysread($timer, $ack, 1) == 1 && $ack eq "\x02" or die "wrong timer acknowledgement";
+my $child = fork();
+defined($child) or die "cannot fork fixture writer";
+if ($child) {
+    waitpid($child, 0);
+    exit;
+}
+select(undef, undef, undef, 0.6);
+write_marker('in-budget-proof');
+select(undef, undef, undef, 0.65);
+write_marker('past-cutoff');
+"#,
+            1,
+        );
+        let mut receipt = read_receipt(&config, ID).unwrap();
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::job_deadline::FIELD);
+        receipt[crate::proof_room_dispatch::FIELD] = json!(true);
+        receipt[crate::proof_room_dispatch::PROVER_TIMEOUT] = json!(1);
+        receipt["mode"] = json!("llm");
+        receipt["provider"] = json!("claude");
+        registry(&config).unwrap().publish(ID, &receipt).unwrap();
+        let workspace = config.workspace(ID);
+        let mut command = Command::new(&config.launcher);
+        command.current_dir(&workspace);
+        let timer = cancel::ProverTimer::attach(&mut command, 1.try_into().unwrap()).unwrap();
+        let setup = std::time::Instant::now();
+        let mut launcher = cancel::spawn(&mut command).unwrap();
+        let outcome = cancel::monitor(
+            &config,
+            ID,
+            "fixture-user",
+            &mut launcher,
+            true,
+            Some(cancel::ExecutionDeadline::Prover(timer)),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.native.signal(), Some(libc::SIGKILL));
+        assert_eq!(outcome.receipt[cancel::STOP_REASON], "prover_timeout");
+        assert!(outcome.receipt["prover_started_ms"].is_u64());
+        assert!(outcome.receipt["prover_timeout_expired_ms"].is_u64());
+        assert!(outcome.receipt["prover_elapsed_ms"].as_u64().unwrap() >= 1000);
+        assert!(setup.elapsed() >= std::time::Duration::from_millis(2250));
+        assert!(workspace.join("in-budget-proof").exists());
+        assert!(!workspace.join("term-grace").exists());
+        assert!(!workspace.join("past-cutoff").exists());
+    }
+
+    #[test]
     fn runtime_deadline_stops_descendants_after_the_launcher_exits() {
         let fixture = Fixture::new();
         let (config, lease) = accept_runtime_fixture(
@@ -3033,7 +3178,7 @@ exit 17
             "fixture-user",
             &mut launcher,
             false,
-            Some(deadline),
+            Some(cancel::ExecutionDeadline::Job(deadline)),
             || false,
         )
         .unwrap();

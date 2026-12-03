@@ -7,8 +7,8 @@ use super::{
 use crate::job_deadline;
 use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
-    prepare, validate_manifest, validate_paths, Entry, Manifest, MAX_MANIFEST_BYTES,
-    MAX_OUTPUT_CHUNK,
+    open_optional_regular, open_root, prepare, validate_paths, Entry, Manifest, OutputManifest,
+    MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
 };
 use crate::WORKER_REQUEST_LIMIT;
 use serde::Deserialize;
@@ -101,7 +101,14 @@ pub(super) fn exec_request(
     outputs: &[&str],
     argv: &[String],
 ) -> Result<Value, String> {
-    exec_request_with_options(id, mode, provider, outputs, argv, None, None)
+    exec_request_with_options(id, mode, provider, outputs, argv, ExecOptions::default())
+}
+
+#[derive(Default)]
+pub(crate) struct ExecOptions {
+    pub(crate) proof_room: Option<ProofRoom>,
+    pub(crate) timeout: Option<NonZeroU64>,
+    pub(crate) prover_timeout: Option<NonZeroU64>,
 }
 
 pub(crate) fn exec_request_with_options(
@@ -110,8 +117,7 @@ pub(crate) fn exec_request_with_options(
     provider: Option<&str>,
     outputs: &[&str],
     argv: &[String],
-    proof_room: Option<ProofRoom>,
-    timeout: Option<NonZeroU64>,
+    options: ExecOptions,
 ) -> Result<Value, String> {
     validate_id(id)?;
     match (mode, provider) {
@@ -122,10 +128,13 @@ pub(crate) fn exec_request_with_options(
         _ => return Err("--mode must be standard or llm".into()),
     }
     let mut request = json!({"v":1,"op":"exec-snapshot","id":id,"mode":mode,"outputs":outputs});
-    if let Some(timeout) = timeout {
+    if let Some(timeout) = options.timeout {
         request[job_deadline::FIELD] = json!(timeout);
     }
-    if let Some(selection) = proof_room {
+    if let Some(timeout) = options.prover_timeout {
+        request[proof_room_dispatch::PROVER_TIMEOUT] = json!(timeout);
+    }
+    if let Some(selection) = options.proof_room {
         if !argv.is_empty() {
             return Err("proof-room execution takes no program arguments".into());
         }
@@ -144,6 +153,7 @@ pub(crate) fn exec_request_with_options(
         request["provider"] = json!(provider);
     }
     ProofRoom::parse(&request)?;
+    proof_room_dispatch::prover_timeout(&request)?;
     check_request_size(&request, EXEC_ARGUMENTS_LIMIT)?;
     validate_paths(
         &outputs
@@ -325,6 +335,8 @@ fn execution_view(
         || value["argv"] != request["argv"]
         || view.get(proof_room_dispatch::FIELD) != request.get(proof_room_dispatch::FIELD)
         || view.get(job_deadline::FIELD) != request.get(job_deadline::FIELD)
+        || view.get(proof_room_dispatch::PROVER_TIMEOUT)
+            != request.get(proof_room_dispatch::PROVER_TIMEOUT)
         || !proof_room_dispatch::same_deadline_contract(&view, request)
         || value.get(crate::worker::isolation::SIBLING)
             != request.get(crate::worker::isolation::SIBLING)
@@ -418,23 +430,31 @@ pub(super) fn output_manifest(
     route: &Route,
     submitter: &str,
     id: &str,
-) -> Result<(Manifest, String), String> {
+) -> Result<(OutputManifest, String), String> {
     check_identity(value, route, Some(submitter))?;
     if value["id"].as_str() != Some(id) {
         return Err("worker returned a different job ID".into());
     }
-    let manifest = Manifest {
+    let manifest = OutputManifest {
         files: Vec::<Entry>::deserialize(&value["files"])
             .map_err(|_| "invalid worker output manifest")?,
+        absent: value
+            .get("absent")
+            .map(Vec::<String>::deserialize)
+            .transpose()
+            .map_err(|_| "invalid absent paths in worker output manifest")?,
     };
-    validate_manifest(&manifest)?;
+    if manifest.absent.is_some() != (value["stop_reason"] == "prover_timeout") {
+        return Err("worker output manifest does not match the recorded stop reason".into());
+    }
+    manifest.validate()?;
     let encoded = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
     if encoded.len() > MAX_MANIFEST_BYTES {
         return Err("worker output manifest exceeds the size limit".into());
     }
     let hash = crate::digest(&encoded)?;
     if value["manifest_sha256"].as_str() != Some(&hash) {
-        return Err("worker output manifest digest does not match its files".into());
+        return Err("worker output manifest digest does not match".into());
     }
     Ok((manifest, hash))
 }
@@ -612,7 +632,25 @@ fn output_directories(manifest: &Manifest) -> HashSet<&Path> {
         .collect()
 }
 
-fn verify_existing(path: &Path, manifest: &Manifest) -> Result<(), String> {
+fn verify_absent(path: &Path, absent: &[String]) -> Result<(), String> {
+    if absent.is_empty() {
+        return Ok(());
+    }
+    let root = open_root(path)?;
+    for missing in absent {
+        if open_optional_regular(&root, missing)
+            .map_err(|error| format!("cannot verify absent output {missing:?}: {error}"))?
+            .is_some()
+        {
+            return Err(format!(
+                "declared absent output {missing:?} exists at the collection destination"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_existing(path: &Path, manifest: &Manifest, absent: &[String]) -> Result<(), String> {
     private_dir(path)?;
     protected_parent(path)?;
     let directories = output_directories(manifest);
@@ -656,17 +694,18 @@ fn verify_existing(path: &Path, manifest: &Manifest) -> Result<(), String> {
             "existing collection at {path:?} differs from the worker manifest"
         ));
     }
-    Ok(())
+    verify_absent(path, absent)
 }
 
 fn verify_or_create(
     destination: &Destination,
     manifest: &Manifest,
+    absent: &[String],
     mut read: impl FnMut(&Entry, u64, usize) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     destination.unchanged_parent()?;
     match fs::symlink_metadata(&destination.path) {
-        Ok(_) => return verify_existing(&destination.path, manifest),
+        Ok(_) => return verify_existing(&destination.path, manifest, absent),
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             return Err(format!("inspect collection destination: {error}"))
         }
@@ -719,6 +758,7 @@ fn verify_or_create(
             .and_then(|()| file.sync_all())
             .map_err(|error| format!("finish private output {:?}: {error}", entry.path))?;
     }
+    verify_absent(&temp, absent)?;
     let mut directories: Vec<_> = output_directories(manifest).into_iter().collect();
     directories.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
     for directory in directories
@@ -734,7 +774,7 @@ fn verify_or_create(
     match publish(&destination.parent, &temp, &destination.path) {
         Ok(()) => staging.0 = None,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return verify_existing(&destination.path, manifest)
+            return verify_existing(&destination.path, manifest, absent)
         }
         Err(error) => {
             return Err(format!(
@@ -798,21 +838,32 @@ pub(super) fn collect_on(
         MAX_MANIFEST_BYTES + VIEW_LIMIT,
         command,
     )?;
-    let (manifest, hash) = output_manifest(&value, route, submitter, id)?;
-    verify_or_create(destination, &manifest, |entry, offset, length| {
-        let request = json!({"v":1,"op":"read-output","id":id,"path":entry.path,"offset":offset,"limit":MAX_OUTPUT_CHUNK});
-        let value = control(
-            route,
-            request.clone(),
-            MAX_OUTPUT_CHUNK * 2 + VIEW_LIMIT,
-            command,
-        )?;
-        output_chunk(&value, route, submitter, &hash, &request, length)
-    })?;
-    Ok(json!({
+    let (OutputManifest { files, absent }, hash) = output_manifest(&value, route, submitter, id)?;
+    let manifest = Manifest { files };
+    verify_or_create(
+        destination,
+        &manifest,
+        absent.as_deref().unwrap_or_default(),
+        |entry, offset, length| {
+            let request = json!({"v":1,"op":"read-output","id":id,"path":entry.path,"offset":offset,"limit":MAX_OUTPUT_CHUNK});
+            let value = control(
+                route,
+                request.clone(),
+                MAX_OUTPUT_CHUNK * 2 + VIEW_LIMIT,
+                command,
+            )?;
+            output_chunk(&value, route, submitter, &hash, &request, length)
+        },
+    )?;
+    let mut view = json!({
         "id":id, "worker":route.worker, "account":route.account, "submitter":submitter,
         "manifest_sha256":hash, "files":manifest.files, "destination":destination.path,
-    }))
+    });
+    if let Some(absent) = absent {
+        view["absent"] = json!(absent);
+        view["stop_reason"] = json!("prover_timeout");
+    }
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -994,7 +1045,7 @@ mod tests {
         let data = b"\x00\xffout\n";
         let manifest = manifest(data);
         let mut calls = 0;
-        verify_or_create(&destination, &manifest, |_, offset, _| {
+        verify_or_create(&destination, &manifest, &[], |_, offset, _| {
             calls += 1;
             let offset = offset as usize;
             Ok(data[offset..(offset + 2).min(data.len())].to_vec())
@@ -1007,16 +1058,54 @@ mod tests {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
         let no_download =
             |_: &Entry, _offset, _length| panic!("downloaded into an existing collection");
-        verify_or_create(&destination, &manifest, no_download).unwrap();
+        verify_or_create(&destination, &manifest, &[], no_download).unwrap();
 
         fs::create_dir(destination.path.join("extra-empty")).unwrap();
-        assert!(verify_or_create(&destination, &manifest, no_download).is_err());
+        assert!(verify_or_create(&destination, &manifest, &[], no_download).is_err());
         fs::remove_dir(destination.path.join("extra-empty")).unwrap();
         let renamed = temp.0.join("symlink-target");
         fs::rename(&file, &renamed).unwrap();
         symlink(&renamed, &file).unwrap();
-        assert!(verify_or_create(&destination, &manifest, no_download).is_err());
+        assert!(verify_or_create(&destination, &manifest, &[], no_download).is_err());
         assert_eq!(fs::read(renamed).unwrap(), data);
+    }
+
+    #[test]
+    fn proof_handback_checks_absence_on_the_destination_volume() {
+        let temp = Temp::new();
+        let probe = temp.0.join("Ä.lean");
+        fs::write(&probe, b"").unwrap();
+        let folds_case = temp.0.join("ä.lean").exists();
+        fs::remove_file(probe).unwrap();
+
+        let destination = Destination::open(&temp.0.join("collected")).unwrap();
+        let data = b"partial proof";
+        let mut manifest = manifest(data);
+        manifest.files[0].path = "nested/Ä.lean".into();
+        let absent = vec!["nested/ä.lean".into()];
+        let read = |_: &Entry, _: u64, _: usize| Ok(data.to_vec());
+
+        let initial = verify_or_create(&destination, &manifest, &absent, read);
+        if folds_case {
+            assert!(initial.unwrap_err().contains("declared absent output"));
+            assert!(!destination.path.exists());
+            verify_or_create(&destination, &manifest, &[], read).unwrap();
+        } else {
+            initial.unwrap();
+            assert!(!destination.path.join(&absent[0]).exists());
+        }
+        let no_download =
+            |_: &Entry, _: u64, _: usize| panic!("downloaded into an existing collection");
+        let replay = verify_or_create(&destination, &manifest, &absent, no_download);
+        if folds_case {
+            assert!(replay.unwrap_err().contains("declared absent output"));
+        } else {
+            replay.unwrap();
+        }
+        assert_eq!(
+            fs::read(destination.path.join(&manifest.files[0].path)).unwrap(),
+            data
+        );
     }
 
     #[test]
@@ -1024,16 +1113,18 @@ mod tests {
         let temp = Temp::new();
         let destination = Destination::open(&temp.0.join("collected")).unwrap();
         let manifest = manifest(b"expected");
-        let bad_digest =
-            verify_or_create(&destination, &manifest, |_, _, length| Ok(vec![42; length]));
+        let bad_digest = verify_or_create(&destination, &manifest, &[], |_, _, length| {
+            Ok(vec![42; length])
+        });
         assert!(bad_digest.unwrap_err().contains("digest differs"));
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
-        let lost_reply =
-            verify_or_create(&destination, &manifest, |_, _, _| Err("lost reply".into()));
+        let lost_reply = verify_or_create(&destination, &manifest, &[], |_, _, _| {
+            Err("lost reply".into())
+        });
         assert_eq!(lost_reply.unwrap_err(), "lost reply");
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
 
-        let raced = verify_or_create(&destination, &manifest, |_, _, _| {
+        let raced = verify_or_create(&destination, &manifest, &[], |_, _, _| {
             DirBuilder::new()
                 .mode(0o700)
                 .create(&destination.path)
@@ -1099,6 +1190,34 @@ mod tests {
     }
 
     #[test]
+    fn proof_handback_digest_authenticates_absent_paths() {
+        let route = fixture_route();
+        let manifest = OutputManifest {
+            files: manifest(b"binary").files,
+            absent: Some(vec!["room/Proof.lean".into()]),
+        };
+        let hash = crate::digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let mut reply = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "files":manifest.files,"absent":manifest.absent,"stop_reason":"prover_timeout",
+            "manifest_sha256":hash,
+        });
+        assert_eq!(
+            output_manifest(&reply, &route, "submitter", ID).unwrap().0,
+            manifest
+        );
+        reply["absent"] = json!(["room/REPORT.md"]);
+        assert!(output_manifest(&reply, &route, "submitter", ID).is_err());
+        reply["absent"] = json!(["harness/events.jsonl"]);
+        assert!(output_manifest(&reply, &route, "submitter", ID)
+            .unwrap_err()
+            .contains("trace"));
+        reply["absent"] = json!(["room/Proof.lean"]);
+        reply["stop_reason"] = json!("timeout");
+        assert!(output_manifest(&reply, &route, "submitter", ID).is_err());
+    }
+
+    #[test]
     fn provider_is_part_of_the_acknowledged_execution_request() {
         let route = Route {
             worker: "worker".into(),
@@ -1156,8 +1275,18 @@ mod tests {
             assert!(unlimited.get("timeout_seconds").is_none());
             assert_eq!(job_deadline::parse_cli("none").unwrap(), None);
             let timeout = job_deadline::parse_cli("18446744073709551615").unwrap();
-            let mut request =
-                exec_request_with_options(ID, mode, provider, &[], &argv, None, timeout).unwrap();
+            let mut request = exec_request_with_options(
+                ID,
+                mode,
+                provider,
+                &[],
+                &argv,
+                ExecOptions {
+                    timeout,
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap();
             assert_eq!(request["timeout_seconds"], u64::MAX);
             let profile = dispatch_profile(&request).unwrap();
             request["profile"] = json!(profile.contents);
@@ -1206,8 +1335,10 @@ mod tests {
                 Some("claude"),
                 &["room/result.json"],
                 &[],
-                Some(option),
-                None,
+                ExecOptions {
+                    proof_room: Some(option),
+                    ..ExecOptions::default()
+                },
             )
             .unwrap();
             assert_eq!(
@@ -1244,6 +1375,65 @@ mod tests {
                 public_job(&view, &route, "submitter", Some(ID)).unwrap()["proof_room"],
                 selection
             );
+        }
+    }
+
+    #[test]
+    fn prover_timeout_dispatch_requires_the_worker_to_acknowledge_the_exact_allowance() {
+        let mut request = exec_request_with_options(
+            ID,
+            "llm",
+            Some("claude"),
+            &["room/result.json"],
+            &[],
+            ExecOptions {
+                proof_room: Some(ProofRoom::Run),
+                prover_timeout: NonZeroU64::new(u64::MAX),
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(request[proof_room_dispatch::PROVER_TIMEOUT], u64::MAX);
+        assert!(request.get(job_deadline::FIELD).is_none());
+        request["profile"] = json!(CLAUDE_PROFILE.contents);
+        let mut reply = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "kind":"snapshot","state":"running","accepted_ms":0,"mode":"llm",
+            "provider":"claude","proof_room":true,"submitter_deadline":true,
+            "argv":request["argv"],"outputs":request["outputs"],
+            "policy_sha256":crate::digest(CLAUDE_PROFILE.contents.as_bytes()).unwrap(),
+        });
+        let route = fixture_route();
+        let view = |reply: &Value| {
+            execution_view(reply, &route, "submitter", &request, CLAUDE_PROFILE.name)
+        };
+        assert!(view(&reply).is_err());
+        for invalid in [json!(0), json!(null), json!(u64::MAX - 1)] {
+            reply[proof_room_dispatch::PROVER_TIMEOUT] = invalid;
+            assert!(view(&reply).is_err());
+        }
+        reply[proof_room_dispatch::PROVER_TIMEOUT] = json!(u64::MAX);
+        assert_eq!(
+            view(&reply).unwrap()[proof_room_dispatch::PROVER_TIMEOUT],
+            u64::MAX
+        );
+        reply["state"] = json!("cancelled");
+        reply["stop_reason"] = json!("prover_timeout");
+        reply["prover_started_ms"] = json!(100);
+        reply["prover_elapsed_ms"] = json!(u64::MAX);
+        reply["prover_timeout_expired_ms"] = json!(u64::MAX);
+        reply["prover_stop_verified_ms"] = json!(u64::MAX);
+        reply["prover_outputs_seal_failed"] = json!(true);
+        let view = view(&reply).unwrap();
+        for field in [
+            "stop_reason",
+            "prover_started_ms",
+            "prover_elapsed_ms",
+            "prover_timeout_expired_ms",
+            "prover_stop_verified_ms",
+            "prover_outputs_seal_failed",
+        ] {
+            assert_eq!(view[field], reply[field], "{field}");
         }
     }
 

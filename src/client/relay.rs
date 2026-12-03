@@ -309,6 +309,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             "profile",
             crate::proof_room_dispatch::FIELD,
             crate::proof_room_dispatch::DEADLINE_CONTRACT,
+            crate::proof_room_dispatch::PROVER_TIMEOUT,
             crate::job_deadline::FIELD,
         ],
         "read-output" => &["id", "path", "offset", "limit"],
@@ -329,6 +330,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
     if op == "exec-snapshot" {
         crate::proof_room_dispatch::ProofRoom::parse(request)?;
         crate::job_deadline::parse(request)?;
+        crate::proof_room_dispatch::prover_timeout(request)?;
     }
     Ok(op)
 }
@@ -969,6 +971,43 @@ mod tests {
         assert!(request_fields(&request)
             .unwrap_err()
             .contains("unexpected field"));
+    }
+
+    #[test]
+    fn relay_forwards_only_positive_prover_timeouts_on_measured_proof_rooms() {
+        let mut request = json!({
+            "v":1,"op":"exec-snapshot","mode":"llm","provider":"claude",
+            "proof_room":true,"argv":["__proof-room"],"outputs":["room/result.json"],
+        });
+        for invalid in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(true),
+        ] {
+            request["prover_timeout_seconds"] = invalid;
+            assert!(request_fields(&request)
+                .unwrap_err()
+                .contains("prover_timeout_seconds"));
+        }
+        request["prover_timeout_seconds"] = json!(u64::MAX);
+        assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
+        request["timeout_seconds"] = json!(30);
+        assert!(request_fields(&request)
+            .unwrap_err()
+            .contains("finite --timeout-seconds"));
+        request.as_object_mut().unwrap().remove("timeout_seconds");
+        request["proof_room"] = json!("qualification");
+        assert!(request_fields(&request)
+            .unwrap_err()
+            .contains("measured Claude --proof-room"));
+        request.as_object_mut().unwrap().remove("proof_room");
+        request["argv"] = json!(["/bin/true"]);
+        assert!(request_fields(&request)
+            .unwrap_err()
+            .contains("measured Claude --proof-room"));
     }
 
     #[test]

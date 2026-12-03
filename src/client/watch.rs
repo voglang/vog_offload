@@ -41,10 +41,18 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
             )
         })
         .ok_or("invalid state in worker watch event")?;
+    let prover_status = crate::prover_status::ProverStatus::read(event)?;
+    let prover_timeout = event["stop_reason"] == "prover_timeout";
+    let prover_collected = state == "cancelled"
+        && prover_timeout
+        && prover_status.stop_verified()
+        && event["collected"] == true;
     let kind = event["kind"]
         .as_str()
         .filter(|kind| {
-            *kind == state || *kind == "baseline" || (*kind == "collected" && state == "completed")
+            *kind == state
+                || *kind == "baseline"
+                || (*kind == "collected" && (state == "completed" || prover_collected))
         })
         .ok_or("invalid kind in worker watch event")?;
     let observed_ms = event["observed_ms"]
@@ -77,6 +85,10 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
         "event_id": event_id, "job_id": job_id, "kind": kind, "state": state,
         "observed_ms": observed_ms, "exit_code": exit_code, "signal": signal,
     });
+    prover_status.expose(&mut view);
+    if prover_timeout {
+        view["stop_reason"] = json!("prover_timeout");
+    }
     if let Some(reason) = Uncertainty::read(event) {
         reason.expose(&mut view);
     }
@@ -350,6 +362,47 @@ mod tests {
         let page = fetch(&mut |_, _| Ok(response.clone()), &route(), "fixture", None).unwrap();
         assert_eq!(page["events"][0]["uncertainty_reason"], "unrecorded");
         assert!(!page.to_string().contains("synthetic-private"));
+    }
+
+    #[test]
+    fn watch_keeps_prover_outcome_and_rejects_invalid_allowances() {
+        let mut event = response()["result"]["events"][0].clone();
+        event["state"] = json!("cancelled");
+        event["kind"] = json!("cancelled");
+        event["exit_code"] = Value::Null;
+        event["signal"] = json!(9);
+        event["stop_reason"] = json!("prover_timeout");
+        assert!(event_view(&event, "event").is_err());
+        for invalid in [json!(0), json!(null), json!("30"), json!(0.5), json!(-1)] {
+            event["prover_timeout_seconds"] = invalid;
+            assert!(event_view(&event, "event").is_err());
+        }
+        event["prover_timeout_seconds"] = json!(30);
+        event["prover_started_ms"] = json!(100);
+        event["prover_elapsed_ms"] = json!(30_000);
+        event["prover_timeout_expired_ms"] = json!(30_100);
+        event["prover_stop_verified_ms"] = json!(30_150);
+        event["prover_outputs_sealed_ms"] = json!(30_200);
+        let view = event_view(&event, "event").unwrap();
+        for field in [
+            "stop_reason",
+            "prover_timeout_seconds",
+            "prover_started_ms",
+            "prover_elapsed_ms",
+            "prover_timeout_expired_ms",
+            "prover_stop_verified_ms",
+            "prover_outputs_sealed_ms",
+        ] {
+            assert_eq!(view[field], event[field], "{field}");
+        }
+        event["kind"] = json!("collected");
+        event["collected"] = json!(true);
+        assert_eq!(event_view(&event, "event").unwrap()["kind"], "collected");
+        event
+            .as_object_mut()
+            .unwrap()
+            .remove("prover_stop_verified_ms");
+        assert!(event_view(&event, "event").is_err());
     }
 
     #[test]

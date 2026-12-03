@@ -491,6 +491,12 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
         Some(entry) if !entry["output_manifest_sha256"].is_null() => {
             return Err("collected snapshot outputs require voff clean --digest".into())
         }
+        Some(entry) if super::outputs::verified_prover_timeout(&entry) => {
+            return Err(
+                "verified prover timeout outputs require voff collect, then voff clean --digest"
+                    .into(),
+            )
+        }
         Some(entry) if entry["state"] == "cleaned" && reservation.discard_ms.is_some() => {
             return Ok(result(&entry))
         }

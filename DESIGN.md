@@ -358,6 +358,15 @@ deadline through its cancellation mechanism. Receipts identify timeout as
 the stop reason and preserve the observed native outcome. Qualification
 drivers can choose a finite duration for their own synthetic jobs.
 
+Measured Claude proof rooms can instead bind a prover-time allowance to
+dispatch. The worker arms this clock at prompt release after the Claude
+process and proof-room tools are ready. The receipt distinguishes setup
+from elapsed prover time. A verified prover cutoff preserves the native
+outcome and seals the present declared outputs, with explicit evidence
+for missing submissions. Unverified shutdown cannot establish the set
+of files at cutoff. The submitter collects the sealed manifest and uses
+its digest for cleanup.
+
 Stage data separately from dispatch. The caller records a job ID before
 upload so a dropped reply can be reconciled with `voff status JOB_ID`.
 Bind the staged job to the authenticated submitter, the snapshot digest

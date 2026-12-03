@@ -1389,6 +1389,8 @@ fn public_job(
     }
     crate::proof_room_dispatch::ProofRoom::selection(value)?;
     crate::job_deadline::parse(value)?;
+    crate::proof_room_dispatch::prover_timeout(value)?;
+    let prover_status = crate::prover_status::ProverStatus::read(value)?;
     let mut view = serde_json::Map::new();
     for field in [
         "id",
@@ -1442,6 +1444,10 @@ fn public_job(
     }
     view.insert("activity".into(), status::public_activity(value)?);
     let mut view = Value::Object(view);
+    prover_status.expose(&mut view);
+    if value["stop_reason"] == "prover_timeout" {
+        view["stop_reason"] = json!("prover_timeout");
+    }
     if let Some(reason) = crate::uncertainty::Reason::read(value) {
         reason.expose(&mut view);
     }

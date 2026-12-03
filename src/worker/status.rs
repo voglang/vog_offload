@@ -3,6 +3,7 @@ use super::{
     read_receipt, Config,
 };
 use crate::job_deadline;
+use crate::proof_room_dispatch;
 use crate::uncertainty::Reason as Uncertainty;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -134,6 +135,7 @@ struct Job {
     state: &'static str,
     activity: Activity,
     timeout_seconds: Option<u64>,
+    prover_timeout_seconds: Option<u64>,
     stop_reason: Option<cancel::StopReason>,
     uncertainty_reason: Option<Uncertainty>,
     control_kib: Result<u64, String>,
@@ -215,6 +217,7 @@ fn read_job(
         state,
         activity,
         timeout_seconds: receipt[job_deadline::FIELD].as_u64(),
+        prover_timeout_seconds: receipt[proof_room_dispatch::PROVER_TIMEOUT].as_u64(),
         stop_reason: cancel::StopReason::read(&receipt),
         uncertainty_reason: Uncertainty::read(&receipt),
         control_kib: allocated_kib(&config.control(id)),
@@ -332,14 +335,19 @@ pub(super) fn report(config: &Config, install: Option<&Path>) -> String {
                 writeln!(output, "    Requested by {requested_by:?}").unwrap();
             }
             writeln!(output, "    Reason {:?}", job.reason).unwrap();
-            match (job.timeout_seconds, job.stop_reason) {
-                (Some(seconds), Some(cancel::StopReason::Timeout)) => {
+            if let Some(seconds) = job.timeout_seconds {
+                if job.stop_reason == Some(cancel::StopReason::Timeout) {
                     writeln!(output, "    Execution time limit reached ({seconds}s)").unwrap();
-                }
-                (Some(seconds), None) => {
+                } else {
                     writeln!(output, "    Execution time limit ({seconds}s)").unwrap();
                 }
-                (None, _) => {}
+            }
+            if let Some(seconds) = job.prover_timeout_seconds {
+                if job.stop_reason == Some(cancel::StopReason::ProverTimeout) {
+                    writeln!(output, "    Prover time limit reached ({seconds}s)").unwrap();
+                } else {
+                    writeln!(output, "    Prover time limit ({seconds}s)").unwrap();
+                }
             }
             if let Some(reason) = job.uncertainty_reason {
                 writeln!(output, "    {}", reason.description()).unwrap();
