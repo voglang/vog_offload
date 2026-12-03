@@ -139,12 +139,13 @@ the same ID, directory contents and metadata.
 const DISCARD_USAGE: &str = "\
 Usage: voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
 
-Remove snapshot files for one of your staged or cancelled jobs and print its
-retained receipt as JSON. Pass --failed to confirm permanent loss of uncollected
-files from a verified not_started job or a completed job with a nonzero exit
-or signal. A verified prover timeout with a failed output seal also requires
---failed. Retrieve any declared files you need first. The worker keeps its
-receipt and retained logs. Collect sealed outputs, then run voff clean --digest.
+Remove snapshot files for one of your staged or manually cancelled jobs and
+print its retained receipt as JSON. Pass --failed to confirm permanent loss
+of uncollected files from a verified not_started job or a completed job with
+a nonzero exit or signal. A verified runtime deadline stop or a verified prover
+timeout with a failed output seal also requires --failed. Retrieve any declared
+files you need first. The worker keeps its receipt and retained logs. Collect
+sealed outputs, then run voff clean --digest.
 Use a new job ID to stage another snapshot.
 
   voff discard 0123456789abcdef0123456789abcdef --host lab";

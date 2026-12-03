@@ -361,8 +361,13 @@ proof rooms, default to unlimited runtime. A submitter may set a positive
 duration in seconds at dispatch. This choice is immutable for the job ID.
 The worker measures elapsed time from launch and enforces the requested
 deadline through its cancellation mechanism. Receipts identify timeout as
-the stop reason and preserve the observed native outcome. Qualification
-drivers can choose a finite duration for their own synthetic jobs.
+the stop reason and preserve the observed native outcome. After a
+verified runtime deadline stop, preserve declared files for individual
+retrieval. The owner explicitly confirms loss of the uncollected
+workspace with `voff discard JOB_ID --failed` once the execution lease
+is idle. An earlier staged discard reservation does not authorize
+deletion of a deadline-stopped job. Qualification drivers can choose a
+finite duration for their own synthetic jobs.
 
 Measured Claude proof rooms can instead bind a prover-time allowance to
 dispatch. The worker arms this clock at prompt release after the Claude
@@ -387,8 +392,15 @@ A submitter can retrieve one declared regular file for diagnosis after
 a snapshot completes or is cancelled, even if another declared output
 is missing. When a committed seal exists it supplies the file. Otherwise
 the worker reads the retained workspace. The submitter verifies the
-file's digest before publishing the local copy. Retrieval is read-only
-on the worker and preserves the job outcome and collection history.
+file's digest before publishing the local copy. Retrieval preserves the
+job outcome and collection history.
+
+During handback and removal, the worker restores its reserved workspace
+root to mode `0700` if the owner retains read, write and search permission
+and the root grants only extra read or search permission. The worker verifies
+the device, inode and owner on the opened directory before changing its mode.
+This repair applies only to the snapshot workspace root after the job stops
+or when discarding an unlaunched snapshot.
 
 Stage data separately from dispatch. The caller records a job ID before
 upload so a dropped reply can be reconciled with `voff status JOB_ID`.

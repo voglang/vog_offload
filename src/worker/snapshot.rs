@@ -1,17 +1,18 @@
-use super::cancel::StopReason;
+use super::cancel::{StopReason, STOP_REASON};
 use super::{
-    controlled_file, display, err, field, hex, job_id, lease_is_live, millis, owned_receipt,
-    private_dir, publish_json, registry, remove_workspace, result, stage_lock, sync_dir, Config,
-    JOB_UNAVAILABLE, REQUEST_LIMIT, STAGE_LOCK,
+    controlled_file, display, effective_uid, err, field, hex, job_id, lease_is_live, millis,
+    owned_receipt, private_dir, publish_json, registry, remove_workspace, result, stage_lock,
+    sync_dir, Config, JOB_UNAVAILABLE, REQUEST_LIMIT, STAGE_LOCK,
 };
-use crate::snapshot::{validate_manifest, Manifest, MAX_MANIFEST_BYTES};
+use crate::job_deadline;
+use crate::snapshot::{open_resolved_root, validate_manifest, Manifest, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const RESERVATION: &str = "snapshot-reservation.json";
@@ -157,6 +158,43 @@ fn remove_promoted_workspace(path: &Path, reservation: &Reservation) -> Result<(
     Ok(())
 }
 
+fn open_inactive_promotion(path: &Path, reservation: &Reservation) -> Result<Option<File>, String> {
+    let directory = match open_resolved_root(path) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot open snapshot workspace {path:?}: {error}")),
+    };
+    let metadata = directory.metadata().map_err(err)?;
+    if !metadata.is_dir()
+        || reservation.promotion.as_ref() != Some(&WorkspaceIdentity::from(&metadata))
+    {
+        return Err("conflict: workspace does not belong to the snapshot promotion".into());
+    }
+    let mode = metadata.mode() & 0o7777;
+    let shared_access = mode & 0o077 != 0;
+    // A job can add read/search access to its workspace root. Repair only
+    // this ordinary mode change after verifying the opened directory itself.
+    if metadata.uid() != effective_uid()
+        || mode & 0o7000 != 0
+        || (shared_access && mode & !0o055 != 0o700)
+    {
+        return Err(format!("unsafe private directory: {}", path.display()));
+    }
+    if shared_access {
+        directory
+            .set_permissions(Permissions::from_mode(0o700))
+            .map_err(err)?;
+    }
+    Ok(Some(directory))
+}
+
+fn remove_inactive_promotion(path: &Path, reservation: &Reservation) -> Result<(), String> {
+    if let Some(_directory) = open_inactive_promotion(path, reservation)? {
+        remove_promoted_workspace(path, reservation)?;
+    }
+    Ok(())
+}
+
 fn checked_reservation(config: &Config, submitter: &str, id: &str) -> Result<Reservation, String> {
     let reservation = owned_reservation(&config.control(id), submitter)?.ok_or(JOB_UNAVAILABLE)?;
     reservation.binding.check_worker(config, id)?;
@@ -187,13 +225,28 @@ pub(super) fn verify_workspace(
     private_dir(&workspace, false)
 }
 
+// The caller holds the job lock and has checked handback eligibility.
+pub(super) fn open_inactive_workspace(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    receipt: &Value,
+) -> Result<File, String> {
+    let reservation = checked_reservation(config, submitter, id)?;
+    if reservation.discard_ms.is_some() && !job_deadline::verified_stop(receipt) {
+        return Err("conflict: snapshot has been discarded".into());
+    }
+    open_inactive_promotion(&config.workspace(id), &reservation)?
+        .ok_or_else(|| "snapshot workspace is missing".into())
+}
+
 pub(super) fn remove_owned_workspace(
     config: &Config,
     submitter: &str,
     id: &str,
 ) -> Result<(), String> {
     let reservation = checked_reservation(config, submitter, id)?;
-    remove_promoted_workspace(&config.workspace(id), &reservation)
+    remove_inactive_promotion(&config.workspace(id), &reservation)
 }
 
 fn snapshot_receipt(
@@ -504,6 +557,22 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
                     .into(),
             )
         }
+        Some(entry) if job_deadline::has_stop_evidence(&entry) || !entry[STOP_REASON].is_null() => {
+            if !job_deadline::verified_stop(&entry) {
+                return Err("discard requires verified shutdown after a runtime deadline".into());
+            }
+            match (entry["state"].as_str(), reservation.discard_ms) {
+                (Some("cleaned"), Some(discard_ms)) if entry["cleaned_ms"] == discard_ms => {
+                    return Ok(result(&entry))
+                }
+                // An older worker had already recorded the ordinary cleanup.
+                (Some("cleaning"), Some(_)) => entry,
+                _ => return Err(
+                    "the runtime deadline stopped this job. Use voff retrieve JOB_ID RELPATH --dest DIRECTORY to save a declared file, then voff discard JOB_ID --failed if you accept losing the remaining files"
+                        .into(),
+                ),
+            }
+        }
         Some(entry) if crate::not_started::Reason::verified_receipt(&entry).is_some() => {
             return Err("not_started snapshot discard requires voff discard JOB_ID --failed".into())
         }
@@ -526,7 +595,7 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
         receipt["state"] = json!("cleaning");
         registry.publish(id, &receipt)?;
     }
-    remove_promoted_workspace(&config.workspace(id), &reservation)?;
+    remove_inactive_promotion(&config.workspace(id), &reservation)?;
     remove_workspace(&control.join(INCOMING))?;
     let registry = registry(config)?;
     receipt["state"] = json!("cleaned");

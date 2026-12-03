@@ -19,6 +19,7 @@ pub(crate) fn has_timeout_handback(receipt: &Value) -> bool {
 pub(crate) fn verified_timeout(receipt: &Value) -> bool {
     receipt["kind"] == "snapshot"
         && receipt["stop_reason"] == "prover_timeout"
+        && !crate::job_deadline::has_stop_evidence(receipt)
         && proof_room_dispatch::prover_timeout(receipt).is_ok_and(|timeout| timeout.is_some())
         && receipt[STOP_VERIFIED_MS].is_u64()
         && receipt[crate::uncertainty::FIELD].is_null()

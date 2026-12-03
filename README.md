@@ -45,7 +45,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff retrieve JOB_ID RELPATH --dest DIRECTORY` | Save one declared file from a completed or cancelled snapshot and verify its SHA-256. |
 | Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
 | Submitter | `voff cancel JOB_ID` | Stop your staged or running job and print the current receipt. |
-| Submitter | `voff discard JOB_ID` | Remove a staged or cancelled snapshot and retain its receipt. |
+| Submitter | `voff discard JOB_ID` | Remove a staged or manually cancelled snapshot and retain its receipt. |
 | Submitter | `voff discard JOB_ID --failed` | Permanently remove a failed snapshot’s workspace and uncollected outputs. Keep its receipt and logs. |
 | Submitter | `voff watch [--after CURSOR]` | Read one page of job events for the paired submitter. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
@@ -180,7 +180,7 @@ If the controller cannot verify shutdown or the job's output pipes stay
 open after shutdown, the worker reports `uncertain`.
 
 Cancellation retains the job's receipt, logs and workspace. To remove a
-cancelled snapshot's workspace, run `voff discard "$JOB_ID" --host FGX`.
+manually cancelled snapshot's workspace, run `voff discard "$JOB_ID" --host FGX`.
 Apply `sudo voff worker provision` on the worker to enable cancellation
 for newly launched jobs. Jobs running under the previous controller
 must finish with that controller.
@@ -217,7 +217,11 @@ voff discard "$JOB_ID" --failed --host FGX
 
 For a snapshot you own, `--failed` accepts a completed job with a nonzero
 exit or terminating signal. Starting with voff 0.2.1 it also accepts a
-job whose worker verified that the workload never started. A cancelled
+job whose worker verified that the workload never started. When an
+ordinary runtime deadline stops a job, use `voff retrieve` for individual
+declared files. Full collection is unavailable for that outcome. After
+verified shutdown and release of the execution lease, use `--failed`
+when you accept losing the files that remain in the workspace. A cancelled
 proof room is eligible when the worker verified the prover timeout
 shutdown, recorded a failed output seal and holds no live execution
 lease. Use `voff retrieve` first to save any declared files you still need.

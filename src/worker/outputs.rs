@@ -207,17 +207,6 @@ fn sealed_payload(root: &File, index: usize, entry: &Entry) -> Result<File, Stri
     Ok(file)
 }
 
-fn open_workspace(config: &Config, submitter: &str, id: &str) -> Result<File, String> {
-    let source = open_root(&config.workspace(id))?;
-    snapshot::verify_workspace(
-        config,
-        submitter,
-        id,
-        Some(&source.metadata().map_err(err)?),
-    )?;
-    Ok(source)
-}
-
 fn has_recorded_seal(receipt: &Value) -> bool {
     collected(receipt)
         || !receipt[PROVER_OUTPUTS_SEALED_MS].is_null()
@@ -247,7 +236,7 @@ fn seal(
             return Err("sealed snapshot outputs are missing".into());
         }
         let paths = declared_paths(receipt)?;
-        let source = open_workspace(config, submitter, id)?;
+        let source = snapshot::open_inactive_workspace(config, submitter, id, receipt)?;
         let incoming = control.join(INCOMING);
         remove_workspace(&incoming)?;
         DirBuilder::new()
@@ -513,8 +502,12 @@ fn retrieve(
 ) -> Result<Value, String> {
     let reason = &receipt[cancel::STOP_REASON];
     let terminal = match (receipt["state"].as_str(), cancel::StopReason::read(receipt)) {
-        (Some("completed" | "cancelled"), None) => reason.is_null(),
-        (Some("cancelled"), Some(cancel::StopReason::Timeout)) => true,
+        (Some("completed" | "cancelled"), None) => {
+            reason.is_null() && !crate::job_deadline::has_stop_evidence(receipt)
+        }
+        (Some("cancelled"), Some(cancel::StopReason::Timeout)) => {
+            crate::job_deadline::verified_stop(receipt)
+        }
         (Some("cancelled"), Some(cancel::StopReason::ProverTimeout)) => {
             verified_prover_timeout(receipt)
         }
@@ -555,7 +548,7 @@ fn retrieve(
         {
             return Err("output path is not declared for this job".into());
         }
-        let source = open_workspace(config, submitter, id)?;
+        let source = snapshot::open_inactive_workspace(config, submitter, id, receipt)?;
         let (file, metadata) = open_optional_regular(&source, path)
             .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?
             .ok_or_else(|| format!("declared output {path:?} is absent"))?;
@@ -618,7 +611,7 @@ fn clean(
             if actual != digest {
                 return Err("sealed output digest does not match the job receipt".into());
             }
-            snapshot::verify_workspace(config, submitter, id, None)?;
+            snapshot::open_inactive_workspace(config, submitter, id, receipt)?;
             let registry = registry(config)?;
             receipt["state"] = json!("cleaning");
             registry.publish(id, receipt)?;
@@ -648,7 +641,7 @@ fn discard_failed(
     id: &str,
     receipt: &mut Value,
 ) -> Result<Value, String> {
-    let required = "failed discard requires a verified not_started snapshot, a completed snapshot with a known failed outcome, or a verified prover timeout with a failed output seal";
+    let required = "failed discard requires a verified not_started snapshot, a completed snapshot with a known failed outcome, a verified runtime deadline stop, or a verified prover timeout with a failed output seal";
     let control = config.control(id);
     if collected(receipt) {
         return Err("collected snapshot outputs require voff clean --digest".into());
@@ -667,21 +660,28 @@ fn discard_failed(
         return Err("snapshot receipt records a seal without an output digest".into());
     }
     let state = receipt["state"].as_str();
-    let not_started = not_started::Reason::verified_receipt(receipt).is_some();
-    let failed_timeout = matches!(state, Some("cancelled" | "cleaning" | "cleaned"))
-        && prover_status::failed_unsealed_timeout(receipt);
+    let no_stop_evidence = receipt[cancel::STOP_REASON].is_null()
+        && !crate::job_deadline::has_stop_evidence(receipt)
+        && !prover_status::has_timeout_handback(receipt);
+    let not_started = no_stop_evidence && not_started::Reason::verified_receipt(receipt).is_some();
+    let runtime_timeout = crate::job_deadline::verified_stop(receipt);
+    let failed_timeout = runtime_timeout
+        || (matches!(state, Some("cancelled" | "cleaning" | "cleaned"))
+            && prover_status::failed_unsealed_timeout(receipt));
     let failed_execution = matches!(state, Some("completed" | "cleaning" | "cleaned"))
         && receipt[not_started::FIELD].is_null()
-        && !prover_status::has_timeout_handback(receipt)
+        && no_stop_evidence
         && known_failed_outcome(receipt);
     if !not_started && !failed_execution && !failed_timeout {
         return Err(required.into());
     }
-    if snapshot::discard_pending(config, submitter, id)? {
+    let replaces_staged_discard =
+        runtime_timeout && (state == Some("cancelled") || receipt[DISCARDED_FAILED] == true);
+    if snapshot::discard_pending(config, submitter, id)? && !replaces_staged_discard {
         return Err("resume ordinary snapshot discard with voff discard JOB_ID".into());
     }
     // The controller can still hold its lease after publishing a prelaunch
-    // failure or verifying a prover stop. Hold the idle probe through removal.
+    // failure or verifying a deadline stop. Hold the idle probe through removal.
     let lease = control.join("lease.lock");
     let _lease = if state != Some("cleaned") && (failed_timeout || not_started) {
         if snapshot::exists(&lease)? {
@@ -697,7 +697,7 @@ fn discard_failed(
             }
             Some(lease)
         } else if failed_timeout {
-            return Err("verified prover timeout is missing its execution lease".into());
+            return Err("verified deadline stop is missing its execution lease".into());
         } else {
             None
         }
@@ -709,7 +709,7 @@ fn discard_failed(
     }
     match state {
         Some("completed" | "not_started" | "cancelled") if receipt[DISCARDED_FAILED].is_null() => {
-            snapshot::verify_workspace(config, submitter, id, None)?;
+            snapshot::open_inactive_workspace(config, submitter, id, receipt)?;
             receipt["state"] = json!("cleaning");
             receipt[DISCARDED_FAILED] = json!(true);
             registry(config)?.publish(id, receipt)?;
@@ -762,6 +762,12 @@ pub(super) fn request(
     match receipt["state"].as_str() {
         Some("completed") => {}
         Some("cancelled") if verified_prover_timeout(&receipt) => {}
+        Some("cancelled") if crate::job_deadline::verified_stop(&receipt) => {
+            return Err(
+                "full collection is unavailable after a runtime deadline stop. Use voff retrieve JOB_ID RELPATH --dest DIRECTORY to save a declared file"
+                    .into(),
+            )
+        }
         Some("cleaning" | "cleaned") => {
             return Err("snapshot outputs are being cleaned or have been cleaned".into())
         }
@@ -944,6 +950,26 @@ mod tests {
         receipt
     }
 
+    fn runtime_timeout_receipt(config: &Config) -> Value {
+        let mut receipt = owned_receipt(config, OWNER, ID).unwrap();
+        receipt["state"] = json!("cancelled");
+        receipt["mode"] = json!("standard");
+        receipt[crate::job_deadline::FIELD] = json!(1);
+        receipt[cancel::STOP_REASON] = json!("timeout");
+        receipt["started_ms"] = json!(100);
+        receipt["timeout_expired_ms"] = json!(1100);
+        receipt["finished_ms"] = json!(1101);
+        write_receipt(&config.control(ID), &receipt).unwrap();
+        receipt
+    }
+
+    fn set_ordinary_discard_time(config: &Config, discard_ms: u64) {
+        let path = config.control(ID).join("snapshot-reservation.json");
+        let mut reservation: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        reservation["discard_ms"] = json!(discard_ms);
+        fs::write(path, serde_json::to_vec(&reservation).unwrap()).unwrap();
+    }
+
     fn timeout_receipt(config: &Config) -> Value {
         let mut receipt = owned_receipt(config, OWNER, ID).unwrap();
         receipt["state"] = json!("cancelled");
@@ -1087,6 +1113,8 @@ mod tests {
         assert!(manual.get(cancel::STOP_REASON).is_none());
         receipt[cancel::STOP_REASON] = json!("timeout");
         write_receipt(&control, &receipt).unwrap();
+        assert!(dispatch(&config, &inspect).is_err());
+        runtime_timeout_receipt(&config);
         let timed_out = dispatch(&config, &inspect).unwrap();
         assert_eq!(timed_out["state"], "cancelled");
         assert_eq!(timed_out[cancel::STOP_REASON], "timeout");
@@ -1519,6 +1547,100 @@ mod tests {
             dispatch(&config, &clean_request(&handback)).unwrap()["state"],
             "cleaned"
         );
+    }
+
+    #[test]
+    fn staged_discard_intent_cannot_delete_a_later_runtime_timeout() {
+        let (_fixture, config) = Fixture::completed(&["report"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let receipt = runtime_timeout_receipt(&config);
+        set_ordinary_discard_time(&config, 99);
+        fs::write(workspace.join("report"), b"recoverable report").unwrap();
+
+        let ordinary = json!({"v":1,"op":"discard-snapshot","id":ID});
+        assert!(dispatch(&config, &ordinary)
+            .unwrap_err()
+            .contains("--failed"));
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+        assert_eq!(
+            dispatch(&config, &inspect_request("report")).unwrap()["file"]["sha256"],
+            crate::digest(b"recoverable report").unwrap()
+        );
+        let discard = failed_discard_request();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("missing its execution lease"));
+        let lease_path = control.join("lease.lock");
+        let lease = controlled_file(&lease_path, true).unwrap();
+        super::super::lock(&lease, true).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("still holds the execution lease"));
+        drop(lease);
+        let alias = control.join("lease-alias");
+        fs::hard_link(&lease_path, &alias).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("unsafe execution lease"));
+        fs::remove_file(alias).unwrap();
+        assert!(workspace.is_dir());
+
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned[DISCARDED_FAILED], true);
+        assert_eq!(cleaned["timeout_expired_ms"], receipt["timeout_expired_ms"]);
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+        assert!(dispatch(&config, &ordinary)
+            .unwrap_err()
+            .contains("--failed"));
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn ordinary_discard_can_resume_a_preupgrade_confirmed_timeout_cleanup() {
+        let (_fixture, config) = Fixture::completed(&["report"]);
+        let mut confirmed = runtime_timeout_receipt(&config);
+        confirmed["state"] = json!("cleaning");
+        set_ordinary_discard_time(&config, 1102);
+        write_receipt(&config.control(ID), &confirmed).unwrap();
+        let ordinary = json!({"v":1,"op":"discard-snapshot","id":ID});
+        let cleaned = dispatch(&config, &ordinary).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert_eq!(cleaned["cleaned_ms"], 1102);
+        assert!(cleaned[DISCARDED_FAILED].is_null());
+        assert!(!config.workspace(ID).exists());
+        assert_eq!(dispatch(&config, &ordinary).unwrap(), cleaned);
+    }
+
+    #[test]
+    fn malformed_runtime_deadline_receipts_do_not_authorize_discard() {
+        let (_fixture, config) = Fixture::completed(&["report"]);
+        let control = config.control(ID);
+        let original = runtime_timeout_receipt(&config);
+        controlled_file(&control.join("lease.lock"), true).unwrap();
+        let ordinary = json!({"v":1,"op":"discard-snapshot","id":ID});
+        let failed = failed_discard_request();
+        for (field, invalid) in [
+            (cancel::STOP_REASON, Value::Null),
+            (cancel::STOP_REASON, json!("unknown")),
+            (crate::job_deadline::FIELD, json!("1")),
+            ("timeout_expired_ms", Value::Null),
+            ("started_ms", Value::Null),
+            ("finished_ms", Value::Null),
+            ("cancel_requested_ms", json!(1100)),
+            ("signal", Value::Null),
+            (crate::uncertainty::FIELD, json!("controller_lease_lost")),
+            ("state", json!("uncertain")),
+        ] {
+            let mut receipt = original.clone();
+            receipt[field] = invalid;
+            write_receipt(&control, &receipt).unwrap();
+            assert!(dispatch(&config, &ordinary).is_err(), "{field}");
+            assert!(dispatch(&config, &failed).is_err(), "{field}");
+            assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+            assert!(config.workspace(ID).is_dir());
+        }
     }
 
     #[test]
@@ -2015,6 +2137,7 @@ mod tests {
             ("invocations", json!(1)),
             ("exit_code", json!(7)),
             ("signal", json!(9)),
+            ("timeout_expired_ms", json!(124)),
             (crate::uncertainty::FIELD, json!("controller_lease_lost")),
             ("state", json!("uncertain")),
         ] {
@@ -2371,7 +2494,9 @@ mod tests {
     #[test]
     fn an_uncertain_snapshot_never_seals_declared_outputs() {
         let (_fixture, config) = Fixture::completed(&["output"]);
-        fs::write(config.workspace(ID).join("output"), b"not terminal").unwrap();
+        let workspace = config.workspace(ID);
+        fs::write(workspace.join("output"), b"not terminal").unwrap();
+        fs::set_permissions(&workspace, Permissions::from_mode(0o755)).unwrap();
         let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
         receipt["state"] = json!("uncertain");
         write_receipt(&config.control(ID), &receipt).unwrap();
@@ -2379,6 +2504,63 @@ mod tests {
             .unwrap_err()
             .contains("terminal completed"));
         assert!(!config.control(ID).join(SEALED).exists());
+        assert_eq!(workspace.metadata().unwrap().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn output_operations_restore_the_owned_workspace_root_to_private_mode() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let workspace = config.workspace(ID);
+        let nested = workspace.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::set_permissions(&nested, Permissions::from_mode(0o755)).unwrap();
+        fs::write(workspace.join("output"), b"verified output").unwrap();
+        let broaden_mode = |mode| {
+            fs::set_permissions(&workspace, Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+
+        broaden_mode(0o755);
+        let inspected = dispatch(&config, &inspect_request("output")).unwrap();
+        assert_eq!(
+            inspected["file"]["sha256"],
+            crate::digest(b"verified output").unwrap()
+        );
+        assert_eq!(mode(&workspace), 0o700);
+        assert_eq!(mode(&nested), 0o755);
+
+        broaden_mode(0o750);
+        let collected = dispatch(&config, &collect_request()).unwrap();
+        assert_eq!(collected["files"][0]["sha256"], inspected["file"]["sha256"]);
+        assert_eq!(mode(&workspace), 0o700);
+        assert_eq!(mode(&nested), 0o755);
+
+        dispatch(&config, &ack_request(&collected)).unwrap();
+        broaden_mode(0o711);
+        let cleaned = dispatch(&config, &clean_request(&collected)).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn handback_refuses_shared_write_permissions_and_workspace_symlinks() {
+        let (fixture, config) = Fixture::completed(&["output"]);
+        let workspace = config.workspace(ID);
+        let mode = |path: &Path| path.metadata().unwrap().mode() & 0o7777;
+        fs::write(workspace.join("output"), b"verified output").unwrap();
+        fs::set_permissions(&workspace, Permissions::from_mode(0o777)).unwrap();
+        assert!(dispatch(&config, &inspect_request("output"))
+            .unwrap_err()
+            .contains("unsafe private directory"));
+        assert_eq!(mode(&workspace), 0o777);
+
+        let moved = fixture.0.join("original-workspace");
+        fs::rename(&workspace, &moved).unwrap();
+        fs::set_permissions(&moved, Permissions::from_mode(0o755)).unwrap();
+        symlink(&moved, &workspace).unwrap();
+        assert!(dispatch(&config, &collect_request()).is_err());
+        assert_eq!(mode(&moved), 0o755);
+        assert!(fs::symlink_metadata(&workspace).unwrap().is_symlink());
     }
 
     #[test]
@@ -2390,6 +2572,7 @@ mod tests {
         dispatch(&config, &ack_request(&collected)).unwrap();
         fs::rename(&workspace, fixture.0.join("original-workspace")).unwrap();
         private_dir(&workspace, true).unwrap();
+        fs::set_permissions(&workspace, Permissions::from_mode(0o755)).unwrap();
         assert!(request(&config, OWNER, ID, &clean_request(&collected))
             .unwrap_err()
             .contains("snapshot promotion"));
@@ -2398,6 +2581,7 @@ mod tests {
             "completed"
         );
         assert!(workspace.is_dir());
+        assert_eq!(workspace.metadata().unwrap().mode() & 0o7777, 0o755);
         assert!(config.control(ID).join(SEALED).is_dir());
     }
 }

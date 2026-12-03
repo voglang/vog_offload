@@ -311,6 +311,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             crate::proof_room_dispatch::DEADLINE_CONTRACT,
             crate::proof_room_dispatch::PROVER_TIMEOUT,
             crate::job_deadline::FIELD,
+            crate::job_timing::FIELD,
         ],
         "inspect-output" => &["id", "path"],
         "read-output" | "read-output-file" => &["id", "path", "offset", "limit"],
@@ -332,6 +333,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
         crate::proof_room_dispatch::ProofRoom::parse(request)?;
         crate::job_deadline::parse(request)?;
         crate::proof_room_dispatch::prover_timeout(request)?;
+        crate::job_timing::requested(request)?;
     }
     Ok(op)
 }
@@ -973,6 +975,39 @@ mod tests {
         assert!(request_fields(&request)
             .unwrap_err()
             .contains("destination"));
+    }
+
+    #[test]
+    fn relay_forwards_timing_sensitive_only_as_an_execution_option() {
+        let standard = json!({
+            "v":1,"op":"exec-snapshot","id":"a".repeat(32),"mode":"standard",
+            "argv":["/bin/true"],"outputs":[],"profile":"{}",
+        });
+        let mut llm = standard.clone();
+        llm["mode"] = json!("llm");
+        llm["provider"] = json!("claude");
+        for mut request in [standard, llm] {
+            assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
+            for marker in [true, false] {
+                request["timing_sensitive"] = json!(marker);
+                assert_eq!(request_fields(&request).unwrap(), "exec-snapshot");
+            }
+            for invalid in [Value::Null, json!("true"), json!(1)] {
+                request["timing_sensitive"] = invalid;
+                assert!(request_fields(&request)
+                    .unwrap_err()
+                    .contains("must be a boolean"));
+            }
+            request["timing_sensitive"] = json!(true);
+            request["timing"] = json!({"other_executions_at_start":0});
+            assert!(request_fields(&request)
+                .unwrap_err()
+                .contains("unexpected field \"timing\""));
+        }
+        let status = json!({"v":1,"op":"status","id":"a".repeat(32),"timing_sensitive":true});
+        assert!(request_fields(&status)
+            .unwrap_err()
+            .contains("unexpected field \"timing_sensitive\""));
     }
 
     #[test]

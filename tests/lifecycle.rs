@@ -1068,6 +1068,82 @@ fn controller_death_with_a_durable_unclaimed_launch_recovers_as_not_started() {
 }
 
 #[test]
+fn runtime_timeout_preserves_declared_outputs_until_explicit_discard() {
+    let fixture = Fixture::new();
+    let (state, owner, foreign) = cancellation_worker(&fixture);
+    stage_task(
+        &owner,
+        FIRST,
+        b"printf partial >report.txt\nprintf 'deadline fixture\n' >&2\nexec /bin/sleep 30\n",
+    );
+    rpc(
+        &owner,
+        json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],
+        "timeout_seconds":1,"outputs":["report.txt","missing.txt"]}),
+    );
+    let before = wait_for_receipt(&state, FIRST, "cancelled");
+    assert_eq!(before["stop_reason"], "timeout");
+    let ordinary = json!({"v":1,"op":"discard-snapshot","id":FIRST});
+    let response = endpoint(&owner, &ordinary, false).unwrap();
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(response["error"]
+        .as_str()
+        .unwrap()
+        .contains("voff retrieve"));
+    let collect = json!({"v":1,"op":"collect-snapshot","id":FIRST});
+    let response = endpoint(&owner, &collect, false).unwrap();
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(response["error"]
+        .as_str()
+        .unwrap()
+        .contains("voff retrieve"));
+    let inspect = json!({"v":1,"op":"inspect-output","id":FIRST,"path":"report.txt"});
+    assert_eq!(
+        rpc(&owner, inspect)["file"]["sha256"],
+        format!("{:x}", Sha256::digest(b"partial"))
+    );
+    let logs = json!({"v":1,"op":"logs","id":FIRST});
+    let before_logs = rpc(&owner, logs.clone());
+    assert_eq!(before_logs["stderr"]["text"], "deadline fixture\n");
+
+    let discard = json!({"v":1,"op":"discard-failed-snapshot","id":FIRST});
+    assert_eq!(endpoint(&foreign, &discard, false).unwrap()["ok"], false);
+    // The controller may still hold its lease immediately after publishing.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let cleaned = loop {
+        let response = endpoint(&owner, &discard, false).unwrap();
+        if response["ok"] == true {
+            break response["result"].clone();
+        }
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("still holds the execution lease"),
+            "{response}"
+        );
+        assert!(Instant::now() < deadline, "{response}");
+        sleep(Duration::from_millis(20));
+    };
+    assert_eq!(cleaned["state"], "cleaned");
+    assert_eq!(cleaned["discarded_failed"], true);
+    for field in [
+        "stop_reason",
+        "timeout_expired_ms",
+        "started_ms",
+        "finished_ms",
+        "exit_code",
+        "signal",
+    ] {
+        assert_eq!(cleaned[field], before[field], "{field}");
+    }
+    assert!(!state.join("workspaces").join(FIRST).exists());
+    assert_eq!(rpc(&owner, discard), cleaned);
+    assert_eq!(rpc(&owner, logs), before_logs);
+}
+
+#[test]
 fn failed_snapshot_with_a_missing_output_can_be_inspected_and_discarded_after_reconnect() {
     let fixture = Fixture::new();
     let (state, owner, _) = cancellation_worker(&fixture);

@@ -385,9 +385,12 @@ fn discarded_view(
     if failed {
         let known_outcome = if crate::prover_status::has_timeout_handback(value) {
             crate::prover_status::failed_unsealed_timeout(value)
+        } else if crate::job_deadline::has_stop_evidence(value) {
+            crate::job_deadline::verified_stop(value)
         } else {
-            crate::not_started::Reason::read(value).is_some()
-                || (value[crate::not_started::FIELD].is_null() && known_failed_outcome(value))
+            value["stop_reason"].is_null()
+                && (crate::not_started::Reason::read(value).is_some()
+                    || (value[crate::not_started::FIELD].is_null() && known_failed_outcome(value)))
         };
         if view["discarded_failed"] != true
             || !known_outcome
@@ -404,6 +407,10 @@ fn discarded_view(
         }
     } else if !value["discarded_failed"].is_null() {
         return Err("worker acknowledged a failed snapshot discard without --failed".into());
+    } else if (!value["stop_reason"].is_null() || crate::job_deadline::has_stop_evidence(value))
+        && !crate::job_deadline::verified_stop(value)
+    {
+        return Err("worker acknowledged a discard with unverified stop evidence".into());
     }
     Ok(view)
 }
@@ -586,6 +593,59 @@ mod tests {
         let mut unknown_native_outcome = receipt;
         unknown_native_outcome["signal"] = Value::Null;
         assert!(view(&unknown_native_outcome).is_ok());
+    }
+
+    #[test]
+    fn failed_discard_acknowledgment_requires_verified_runtime_timeout() {
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker-fixture".into(),
+            account: "worker-account".into(),
+            relay: None,
+            nono: None,
+        };
+        let receipt = json!({
+            "worker":route.worker,"account":route.account,"submitter":SUBMITTER,
+            "id":ID,"kind":"snapshot","state":"cleaned","manifest_sha256":"a".repeat(64),
+            "file_count":1,"snapshot_bytes":8,"cleaned_ms":4,"topic":"fixture",
+            "reason":"fixture child-only timeout","exit_code":0,"signal":null,
+            "discarded_failed":true,"started_ms":1,"timeout_expired_ms":2,"finished_ms":3,
+            "timeout_seconds":1,"stop_reason":"timeout","mode":"standard",
+        });
+        let view = |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, true);
+        let accepted = view(&receipt).unwrap();
+        assert_eq!(accepted["stop_reason"], "timeout");
+        assert_eq!(accepted["timeout_expired_ms"], 2);
+        assert_eq!(accepted["exit_code"], 0);
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        for (field, replacement) in [
+            ("stop_reason", json!("unexpected")),
+            ("timeout_seconds", json!(0)),
+            ("started_ms", Value::Null),
+            ("finished_ms", Value::Null),
+            ("timeout_expired_ms", Value::Null),
+            (
+                "uncertainty_reason",
+                json!("process_group_verification_failed"),
+            ),
+            ("exit_code", Value::Null),
+            ("signal", json!(9)),
+        ] {
+            let mut malformed = receipt.clone();
+            if field != "exit_code" && field != "signal" {
+                malformed["exit_code"] = json!(7);
+            }
+            malformed[field] = replacement;
+            assert!(view(&malformed).is_err(), "{field}");
+        }
+        let mut legacy = receipt;
+        legacy.as_object_mut().unwrap().remove("discarded_failed");
+        assert!(view(&legacy).is_err());
+        assert_eq!(
+            discarded_view(&legacy, &route, SUBMITTER, ID, false).unwrap()["stop_reason"],
+            "timeout"
+        );
     }
 
     #[test]
