@@ -44,7 +44,8 @@ pub(crate) struct Manifest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutputManifest {
     pub(crate) files: Vec<Entry>,
-    // Present on every prover-timeout handback, even if all outputs exist.
+    // Present on new successful measured room seals and verified prover cutoffs,
+    // even if all declared outputs exist. Older successful seals omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) absent: Option<Vec<String>>,
 }

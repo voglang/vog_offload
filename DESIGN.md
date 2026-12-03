@@ -367,6 +367,13 @@ for missing submissions. Unverified shutdown cannot establish the set
 of files at cutoff. The submitter collects the sealed manifest and uses
 its digest for cleanup.
 
+On successful measured proof-room completion, the prover may submit a
+proof, a counterexample report, or both. Seal the declared room files that
+exist and authenticate missing room paths in the manifest's `absent` list.
+A declared native trace is required evidence. Collection preserves the
+observed terminal outcome so a report-only submission can be adjudicated
+as a normal completion.
+
 Stage data separately from dispatch. The caller records a job ID before
 upload so a dropped reply can be reconciled with `voff status JOB_ID`.
 Bind the staged job to the authenticated submitter, the snapshot digest

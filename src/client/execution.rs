@@ -444,8 +444,24 @@ pub(super) fn output_manifest(
             .transpose()
             .map_err(|_| "invalid absent paths in worker output manifest")?,
     };
-    if manifest.absent.is_some() != (value["stop_reason"] == "prover_timeout") {
-        return Err("worker output manifest does not match the recorded stop reason".into());
+    match (
+        value.get(proof_room_dispatch::FIELD),
+        value.get("stop_reason"),
+        manifest.absent.is_some(),
+    ) {
+        (None, None, false) => {}
+        (None, Some(reason), true) if reason == "prover_timeout" => {}
+        (Some(Value::Bool(true)), None, true) => {
+            let paths = manifest.sorted_paths();
+            if paths.is_empty()
+                || paths.iter().any(|path| {
+                    !path.starts_with("room/") && *path != proof_room_dispatch::TRACE_PATH
+                })
+            {
+                return Err("invalid output paths in successful proof-room handback".into());
+            }
+        }
+        _ => return Err("worker output manifest does not match the recorded handback".into()),
     }
     manifest.validate()?;
     let encoded = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
@@ -861,7 +877,11 @@ pub(super) fn collect_on(
     });
     if let Some(absent) = absent {
         view["absent"] = json!(absent);
-        view["stop_reason"] = json!("prover_timeout");
+        if let Some(reason) = value.get("stop_reason") {
+            view["stop_reason"] = reason.clone();
+        } else {
+            view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
+        }
     }
     Ok(view)
 }
@@ -1215,6 +1235,126 @@ mod tests {
         reply["absent"] = json!(["room/Proof.lean"]);
         reply["stop_reason"] = json!("timeout");
         assert!(output_manifest(&reply, &route, "submitter", ID).is_err());
+    }
+
+    #[test]
+    fn successful_proof_handback_requires_an_explicit_valid_manifest() {
+        let route = fixture_route();
+        let mut entry = manifest(b"counterexample").files.remove(0);
+        entry.path = "room/REPORT.md".into();
+        let mut manifest = OutputManifest {
+            files: vec![entry],
+            absent: Some(vec!["room/Proof.lean".into()]),
+        };
+        let reply_for = |manifest: &OutputManifest| {
+            let hash = crate::digest(&serde_json::to_vec(manifest).unwrap()).unwrap();
+            json!({
+                "id":ID, "worker":"worker", "account":"account", "submitter":"submitter",
+                "proof_room":true, "files":manifest.files, "absent":manifest.absent,
+                "manifest_sha256":hash,
+            })
+        };
+        let verify = |reply: &Value| output_manifest(reply, &route, "submitter", ID);
+        let reply = reply_for(&manifest);
+        assert_eq!(verify(&reply).unwrap().0, manifest);
+
+        let mut malformed = reply.clone();
+        malformed["absent"] = json!(["room/Changed.lean"]);
+        assert!(verify(&malformed).unwrap_err().contains("digest"));
+        malformed = reply.clone();
+        malformed["stop_reason"] = json!("prover_timeout");
+        assert!(verify(&malformed).is_err());
+        malformed = reply.clone();
+        malformed["proof_room"] = json!("qualification");
+        assert!(verify(&malformed).is_err());
+        malformed = reply.clone();
+        malformed.as_object_mut().unwrap().remove("proof_room");
+        assert!(verify(&malformed).is_err());
+        malformed = reply.clone();
+        malformed.as_object_mut().unwrap().remove("absent");
+        assert!(verify(&malformed).is_err());
+
+        for path in ["harness/events.jsonl", "run.log", "room/REPORT.md"] {
+            manifest.absent = Some(vec![path.into()]);
+            assert!(verify(&reply_for(&manifest)).is_err(), "{path}");
+        }
+        manifest.absent = Some(vec![]);
+        assert_eq!(verify(&reply_for(&manifest)).unwrap().0, manifest);
+        manifest.files[0].path = "harness/qualification.json".into();
+        assert!(verify(&reply_for(&manifest)).is_err());
+    }
+
+    #[test]
+    fn collection_keeps_normal_proof_room_handback_on_replay() {
+        let temp = Temp::new();
+        let destination = Destination::open(&temp.0.join("outputs")).unwrap();
+        let route = fixture_route();
+        let mut report = manifest(b"report").files.remove(0);
+        report.path = "room/REPORT.md".into();
+        let mut trace = manifest(b"trace").files.remove(0);
+        trace.path = proof_room_dispatch::TRACE_PATH.into();
+        let manifest = OutputManifest {
+            files: vec![trace, report],
+            absent: Some(vec!["room/Proof.lean".into()]),
+        };
+        let hash = crate::digest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let identity =
+            json!({"id":ID, "worker":"worker", "account":"account", "submitter":"submitter"});
+        let mut collected = identity.clone();
+        collected["proof_room"] = json!(true);
+        collected["files"] = json!(manifest.files);
+        collected["absent"] = json!(manifest.absent);
+        collected["manifest_sha256"] = json!(hash);
+        let chunk = |path: &str, data_hex: &str| {
+            let mut response = identity.clone();
+            response["manifest_sha256"] = json!(hash);
+            response["path"] = json!(path);
+            response["offset"] = json!(0);
+            response["data_hex"] = json!(data_hex);
+            response
+        };
+        let mut responses = [
+            collected.clone(),
+            chunk(proof_room_dispatch::TRACE_PATH, "7472616365"),
+            chunk("room/REPORT.md", "7265706f7274"),
+            collected,
+        ]
+        .into_iter();
+        let mut command = |_: &Route| {
+            let response = json!({"v":1,"ok":true,"result":responses.next().unwrap()});
+            let mut process = Command::new("/bin/sh");
+            process
+                .args([
+                    "-c",
+                    "read -r request && printf '%s' \"$1\"",
+                    "fixture",
+                    &response.to_string(),
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            process
+        };
+
+        let view = collect_on(&route, "submitter", ID, &destination, &mut command).unwrap();
+        assert_eq!(view["manifest_sha256"], hash);
+        assert_eq!(view["proof_room"], true);
+        assert!(view.get("stop_reason").is_none());
+        assert_eq!(view["absent"], json!(["room/Proof.lean"]));
+        assert!(!destination.path.join("room/Proof.lean").exists());
+        assert_eq!(
+            fs::read(destination.path.join("room/REPORT.md")).unwrap(),
+            b"report"
+        );
+        assert_eq!(
+            fs::read(destination.path.join(proof_room_dispatch::TRACE_PATH)).unwrap(),
+            b"trace"
+        );
+        assert_eq!(
+            collect_on(&route, "submitter", ID, &destination, &mut command).unwrap(),
+            view
+        );
+        assert!(responses.next().is_none());
     }
 
     #[test]

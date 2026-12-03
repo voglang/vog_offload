@@ -2,7 +2,7 @@ use super::{
     cancel, collected, effective_uid, err, field, hex, millis, owned_receipt, private_dir,
     registry, remove_workspace, result, snapshot, stage_lock, stage_lock_wait, sync_dir, Config,
 };
-use crate::proof_room_dispatch;
+use crate::proof_room_dispatch::{self, ProofRoom};
 use crate::snapshot::{
     add_size, executable, known_failed_outcome, open_optional_regular, open_regular, open_root,
     read_file, validate_paths, Entry, OutputManifest, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
@@ -32,6 +32,15 @@ pub(super) fn verified_prover_timeout(receipt: &Value) -> bool {
         && cancel::StopReason::read(receipt) == Some(cancel::StopReason::ProverTimeout)
         && receipt[PROVER_STOP_VERIFIED_MS].is_u64()
         && receipt[crate::uncertainty::FIELD].is_null()
+}
+
+fn successful_proof_room(receipt: &Value) -> bool {
+    receipt["state"] == "completed"
+        && receipt["exit_code"].as_u64() == Some(0)
+        && receipt["signal"].is_null()
+        && receipt[cancel::STOP_REASON].is_null()
+        && receipt[crate::uncertainty::FIELD].is_null()
+        && ProofRoom::parse(receipt) == Ok(Some(ProofRoom::Run))
 }
 
 fn declared_paths(receipt: &Value) -> Result<Vec<String>, String> {
@@ -92,7 +101,7 @@ fn capture(
     source: &File,
     paths: Vec<String>,
     incoming: &Path,
-    handback: bool,
+    allow_absent: bool,
 ) -> Result<(OutputManifest, String), String> {
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut total = 0;
@@ -100,7 +109,7 @@ fn capture(
     let mut absent = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
-        let opened = if handback {
+        let opened = if allow_absent {
             open_optional_regular(source, &path)
         } else {
             open_regular(source, &path).map(Some)
@@ -134,7 +143,7 @@ fn capture(
     }
     let manifest = OutputManifest {
         files,
-        absent: handback.then_some(absent),
+        absent: allow_absent.then_some(absent),
     };
     manifest.validate()?;
     let bytes = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
@@ -163,11 +172,19 @@ fn sealed_manifest(root: &File, receipt: &Value) -> Result<(OutputManifest, Stri
     let manifest: OutputManifest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid sealed output manifest: {error}"))?;
     manifest.validate()?;
+    let cutoff = verified_prover_timeout(receipt);
+    let absence_matches_receipt = if manifest.absent.is_some() {
+        cutoff || successful_proof_room(receipt)
+    } else {
+        // Before normal proof-room collection recorded absence, every declared
+        // output had to exist. Preserve that seal even if its digest is unpublished.
+        !cutoff
+    };
     if !manifest
         .sorted_paths()
         .into_iter()
         .eq(declared_paths(receipt)?)
-        || manifest.absent.is_some() != verified_prover_timeout(receipt)
+        || !absence_matches_receipt
     {
         return Err("sealed output manifest does not match the declared paths".into());
     }
@@ -230,7 +247,8 @@ fn seal(
             .mode(0o700)
             .create(&incoming)
             .map_err(err)?;
-        let verified = match capture(&source, paths, &incoming, verified_prover_timeout(receipt)) {
+        let allow_absent = verified_prover_timeout(receipt) || successful_proof_room(receipt);
+        let verified = match capture(&source, paths, &incoming, allow_absent) {
             Ok(verified) => verified,
             Err(error) => {
                 if let Err(cleanup) = remove_workspace(&incoming) {
@@ -296,7 +314,7 @@ fn collect(
         let registry = registry(config)?;
         receipt["output_manifest_sha256"] = json!(digest);
         receipt["collected_ms"] = json!(millis());
-        if manifest.absent.is_some() {
+        if verified_prover_timeout(receipt) {
             record_handback_seal(receipt);
         }
         registry.publish(id, receipt)?;
@@ -308,7 +326,11 @@ fn collect(
     view["files"] = json!(manifest.files);
     if let Some(absent) = manifest.absent {
         view["absent"] = json!(absent);
-        view["stop_reason"] = json!(cancel::StopReason::ProverTimeout);
+        if verified_prover_timeout(receipt) {
+            view["stop_reason"] = json!(cancel::StopReason::ProverTimeout);
+        } else {
+            view[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
+        }
     }
     Ok(view)
 }
@@ -332,7 +354,11 @@ fn read_chunk(control: &Path, receipt: &Value, request: &Value) -> Result<Value,
                     .binary_search_by(|entry| entry.as_str().cmp(path))
                     .is_ok()
             }) {
-                "declared output was absent when the prover timeout stopped the job"
+                if verified_prover_timeout(receipt) {
+                    "declared output was absent when the prover timeout stopped the job"
+                } else {
+                    "declared output was absent when the proof room completed"
+                }
             } else {
                 "output path is not declared for this job"
             }
@@ -595,6 +621,207 @@ mod tests {
         receipt[PROVER_STOP_VERIFIED_MS] = json!(123);
         write_receipt(&config.control(ID), &receipt).unwrap();
         receipt
+    }
+
+    fn successful_room_receipt(config: &Config) -> Value {
+        let mut receipt = owned_receipt(config, OWNER, ID).unwrap();
+        receipt["mode"] = json!("llm");
+        receipt["provider"] = json!("claude");
+        receipt["argv"] = json!([proof_room_dispatch::PROGRAM]);
+        receipt[proof_room_dispatch::FIELD] = ProofRoom::Run.wire_value();
+        receipt["exit_code"] = json!(0);
+        receipt["signal"] = Value::Null;
+        receipt
+    }
+
+    #[test]
+    fn completed_proof_room_seals_and_cleans_report_only_or_proof_only_submissions() {
+        let trace = proof_room_dispatch::TRACE_PATH;
+        let proof = "room/Proof.lean";
+        let report = "room/REPORT.md";
+        for (present, absent, prover_timeout) in [(report, proof, Some(10)), (proof, report, None)]
+        {
+            let (_fixture, config) = Fixture::completed(&[report, proof, trace]);
+            let control = config.control(ID);
+            let workspace = config.workspace(ID);
+            let mut receipt = successful_room_receipt(&config);
+            if let Some(seconds) = prover_timeout {
+                receipt[proof_room_dispatch::PROVER_TIMEOUT] = json!(seconds);
+            }
+            write_receipt(&control, &receipt).unwrap();
+            fs::create_dir(workspace.join("room")).unwrap();
+            fs::create_dir(workspace.join("harness")).unwrap();
+            fs::write(workspace.join(trace), b"{}\n").unwrap();
+            fs::write(workspace.join(present), b"answer").unwrap();
+            fs::write(workspace.join("room/scratch"), b"undeclared").unwrap();
+            let incoming = control.join(INCOMING);
+            private_dir(&incoming, true).unwrap();
+            fs::write(incoming.join(payload(0)), b"interrupted copy").unwrap();
+
+            let collected = dispatch(&config, &collect_request()).unwrap();
+            assert_eq!(collected[proof_room_dispatch::FIELD], true);
+            assert!(collected.get(cancel::STOP_REASON).is_none());
+            assert_eq!(collected["absent"], json!([absent]));
+            let paths: Vec<_> = collected["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(paths, [trace, present]);
+            assert!(!incoming.exists());
+            let receipt = owned_receipt(&config, OWNER, ID).unwrap();
+            assert_eq!(receipt["state"], "completed");
+            assert_eq!(receipt["exit_code"], 0);
+            assert!(receipt[PROVER_OUTPUTS_SEALED_MS].is_null());
+            assert!(receipt[cancel::STOP_REASON].is_null());
+
+            fs::write(workspace.join(absent), b"written after sealing").unwrap();
+            fs::write(workspace.join(present), b"changed after sealing").unwrap();
+            assert_eq!(dispatch(&config, &collect_request()).unwrap(), collected);
+            let chunk = dispatch(&config, &chunk_request(present, 0)).unwrap();
+            assert_eq!(chunk["manifest_sha256"], collected["manifest_sha256"]);
+            assert_eq!(chunk["data_hex"], "616e73776572");
+            assert!(dispatch(&config, &chunk_request(absent, 0))
+                .unwrap_err()
+                .contains("absent when the proof room completed"));
+            assert!(dispatch(&config, &chunk_request("room/scratch", 0)).is_err());
+
+            let clean = clean_request(&collected);
+            let cleaned = dispatch(&config, &clean).unwrap();
+            assert_eq!(cleaned["state"], "cleaned");
+            assert_eq!(
+                cleaned["output_manifest_sha256"],
+                collected["manifest_sha256"]
+            );
+            assert_eq!(dispatch(&config, &clean).unwrap(), cleaned);
+            assert!(!control.join(SEALED).exists());
+            assert!(!workspace.exists());
+        }
+    }
+
+    #[test]
+    fn completed_proof_room_requires_the_declared_trace_and_rejects_unsafe_outputs() {
+        let trace = proof_room_dispatch::TRACE_PATH;
+        let proof = "room/Proof.lean";
+        let (_fixture, config) = Fixture::completed(&[trace, proof]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let receipt = successful_room_receipt(&config);
+        write_receipt(&control, &receipt).unwrap();
+        let collect = || dispatch(&config, &collect_request());
+        assert!(collect().unwrap_err().contains("native proof-room trace"));
+
+        fs::create_dir(workspace.join("harness")).unwrap();
+        let trace_file = workspace.join(trace);
+        let room = workspace.join("room");
+        let proof_file = workspace.join(proof);
+        let nonexistent = workspace.join("nonexistent");
+        symlink(&nonexistent, &trace_file).unwrap();
+        assert!(collect().unwrap_err().contains(trace));
+        fs::remove_file(&trace_file).unwrap();
+        fs::write(&trace_file, b"{}\n").unwrap();
+
+        symlink(&nonexistent, &room).unwrap();
+        assert!(collect().unwrap_err().contains(proof));
+        fs::remove_file(&room).unwrap();
+        fs::create_dir(&room).unwrap();
+        fs::create_dir(&proof_file).unwrap();
+        assert!(collect().unwrap_err().contains(proof));
+        fs::remove_dir(&proof_file).unwrap();
+        symlink(&nonexistent, &proof_file).unwrap();
+        assert!(collect().unwrap_err().contains(proof));
+        fs::remove_file(&proof_file).unwrap();
+        fs::hard_link(&trace_file, &proof_file).unwrap();
+        assert!(collect().unwrap_err().contains("hard link"));
+        assert!(!control.join(SEALED).exists());
+        assert!(!control.join(INCOMING).exists());
+        assert!(owned_receipt(&config, OWNER, ID).unwrap()["output_manifest_sha256"].is_null());
+
+        fs::remove_file(&proof_file).unwrap();
+        fs::write(&proof_file, b"proof").unwrap();
+        let collected = collect().unwrap();
+        assert_eq!(collected["absent"], json!([]));
+        assert_eq!(collected["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_successfully_completed_measured_rooms_allow_missing_outputs() {
+        let proof = "room/Proof.lean";
+        let (_fixture, config) = Fixture::completed(&[proof]);
+        let control = config.control(ID);
+        let successful = successful_room_receipt(&config);
+        for (field, value) in [
+            (proof_room_dispatch::FIELD, Value::Null),
+            (
+                proof_room_dispatch::FIELD,
+                ProofRoom::Qualification.wire_value(),
+            ),
+            ("exit_code", json!(1)),
+            ("exit_code", Value::Null),
+            ("signal", json!(6)),
+            (crate::uncertainty::FIELD, json!("legacy_uncertain")),
+            ("state", json!("uncertain")),
+            ("state", json!("cancelled")),
+            (cancel::STOP_REASON, json!("timeout")),
+        ] {
+            let mut receipt = successful.clone();
+            if value.is_null() {
+                receipt.as_object_mut().unwrap().remove(field);
+            } else {
+                receipt[field] = value;
+            }
+            write_receipt(&control, &receipt).unwrap();
+            assert!(dispatch(&config, &collect_request()).is_err(), "{receipt}");
+            assert!(!control.join(SEALED).exists());
+            assert!(!control.join(INCOMING).exists());
+        }
+    }
+
+    #[test]
+    fn completed_proof_room_replays_pre_upgrade_seals_with_or_without_recorded_digest() {
+        let proof = "room/Proof.lean";
+        for published in [false, true] {
+            let (_fixture, config) = Fixture::completed(&[proof]);
+            let control = config.control(ID);
+            let workspace = config.workspace(ID);
+            let mut receipt = successful_room_receipt(&config);
+            fs::create_dir(workspace.join("room")).unwrap();
+            let proof_file = workspace.join(proof);
+            fs::write(&proof_file, b"pre-upgrade proof").unwrap();
+            let incoming = control.join(INCOMING);
+            private_dir(&incoming, true).unwrap();
+            let (_, digest) = capture(
+                &open_root(&workspace).unwrap(),
+                vec![proof.into()],
+                &incoming,
+                false,
+            )
+            .unwrap();
+            let sealed = control.join(SEALED);
+            fs::rename(incoming, &sealed).unwrap();
+            let original = fs::read(sealed.join(MANIFEST)).unwrap();
+            if published {
+                receipt["output_manifest_sha256"] = json!(digest);
+                receipt["collected_ms"] = json!(100);
+            }
+            write_receipt(&control, &receipt).unwrap();
+            fs::remove_file(&proof_file).unwrap();
+
+            let collected = dispatch(&config, &collect_request()).unwrap();
+            assert_eq!(collected["manifest_sha256"], digest);
+            assert!(collected.get("absent").is_none());
+            assert!(collected.get(proof_room_dispatch::FIELD).is_none());
+            assert_eq!(fs::read(sealed.join(MANIFEST)).unwrap(), original);
+            assert_eq!(
+                dispatch(&config, &chunk_request(proof, 0)).unwrap()["data_hex"],
+                "7072652d757067726164652070726f6f66"
+            );
+            let clean = clean_request(&collected);
+            let cleaned = dispatch(&config, &clean).unwrap();
+            assert_eq!(cleaned["state"], "cleaned");
+            assert_eq!(dispatch(&config, &clean).unwrap(), cleaned);
+        }
     }
 
     #[test]

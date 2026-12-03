@@ -2691,6 +2691,14 @@ fn worker_upgrades_a_0_1_43_controller_without_prover_timeouts() {
     assert_controller_upgrade("__check-prover-timeout", "measured prover timeouts");
 }
 
+#[test]
+fn worker_upgrades_a_0_1_44_controller_without_successful_proof_room_handback() {
+    assert_controller_upgrade(
+        "__check-proof-room-handback",
+        "successful proof-room handback",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

@@ -573,6 +573,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-proof-tool-text-results"
                     | "__check-job-deadline"
                     | "__check-prover-timeout"
+                    | "__check-proof-room-handback"
             ) =>
         {
             return Ok(())
@@ -941,6 +942,8 @@ mod tests {
         assert!(run_args(&["__check-job-deadline", "extra"]).is_err());
         assert!(run_args(&["__check-prover-timeout"]).is_ok());
         assert!(run_args(&["__check-prover-timeout", "extra"]).is_err());
+        assert!(run_args(&["__check-proof-room-handback"]).is_ok());
+        assert!(run_args(&["__check-proof-room-handback", "extra"]).is_err());
         assert!(run_args(&["__check-claude-broker"]).is_ok());
         assert!(run_args(&["__check-claude-broker", "extra"]).is_err());
         assert!(run_args(&["__check-glm-broker"]).is_ok());

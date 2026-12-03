@@ -306,6 +306,13 @@ paths in the collection receipt's `absent` list before grading.
 The terminal job retains `stop_reason: "prover_timeout"`. A collected proof still needs the
 experiment's normal checker, and the trace may end mid-turn.
 
+Starting with voff 0.1.45, the same declarations also support a normal
+exit with a report alone. For example, a prover can submit a counterexample
+in `room/REPORT.md`. Collection returns the report and the declared native
+trace, and lists `room/Proof.lean` in `absent`. Declare
+`harness/events.jsonl` when the experiment needs trace evidence. If the
+declared trace is missing, collection fails.
+
 Experiments that prohibit access to Claude's own project store can select
 `--proof-room` on a Claude LLM job. Provision the worker with voff 0.1.43
 or later and authorize the submitter for Claude. Stage the prompt as
