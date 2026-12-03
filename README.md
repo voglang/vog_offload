@@ -138,8 +138,9 @@ checks the profile against its permission limits before it starts the job.
 The receipt's `policy_sha256` identifies the accepted bytes. Retries use the
 saved profile even if a newer submitter has a different default.
 
-With voff 0.1.43 on the submitter and worker, `voff exec` runs until the
-job finishes or you cancel it. To set a deadline on any STANDARD or LLM
+`voff exec` returns the worker's acceptance receipt. The job continues
+on the worker if the submitter disconnects. Use `voff status` or
+`voff watch` to learn its outcome. To set a deadline on any STANDARD or LLM
 job, pass `--timeout-seconds 7200` for two hours, for example. Omit the
 flag or pass `--timeout-seconds none` for unlimited runtime. The duration
 starts at launch and is bound to the job ID. On expiry the worker uses
@@ -191,10 +192,12 @@ requires collection acknowledgment, `output_sealed_ms` means the worker
 saved a stable copy. `collection_verified_ms` means the submitter
 confirmed the local copy. After a disconnect, repeat the same collect
 command with the same destination. It can verify the files already there
-and finish the acknowledgment. Older workers use `collected_ms` when they
+and finish the acknowledgment. If another program has added files to
+the destination, such as Finder's `.DS_Store`, collect into a fresh
+destination to keep the existing folder intact.
+Older workers use `collected_ms` when they
 seal files and cannot confirm that the submitter received them.
-After verifying the
-local results, use the **output** manifest digest from collection with
+After verifying the local results, use the **output** manifest digest from collection with
 `voff clean "$JOB_ID" --host FGX --digest "$OUTPUT_SHA256"`. The job
 receipt remains available.
 
@@ -230,7 +233,15 @@ If status shows `not_started`, check `not_started_reason`, correct the
 cause and stage the inputs under a fresh job ID to retry. Discard the
 original workspace when you are done inspecting it. If status shows
 `uncertain`, the workload may have run. Preserve that workspace and
-investigate before deciding whether to run the work again.
+investigate before deciding whether to run the work again. The worker
+administrator can locate its workspace and control directory with
+`sudo voff worker status`. A dead controller lease alone gives no proof
+that a tool child stopped. Keep any inspection copy separate from a
+verified handback.
+
+If a STANDARD job exits zero with a missing declared output, retrieve
+the other declared files you need. The CLI currently retains that
+unsealed workspace even after retrieval.
 
 ### Provision the pinned Vog build tools on macOS
 

@@ -283,3 +283,39 @@ suite at the first fix passed 430 tests with four ignored. All 32 worker
 output tests and the client provenance regression passed on the
 follow-up. A shell-transport lost-reply test ran here; the private
 Unix socket test took its environment skip.
+
+### GLM independent pass
+
+GLM 5.4 at high effort inspected committed snapshot `b8e6b2e` through
+the read-only Pi tools on FGX, job `1bfbd3cb99694aa9b48113a428aceb8b`.
+The submitter collected the report and cleaned the job. The reviewer
+confirmed the three Codex dispositions and the pre-launch claim guard.
+
+1. **Exit zero with an incomplete handback — accepted-deferred.**
+   A typo in a required output can leave a completed STANDARD workspace
+   that cannot be collected or retired. The owner can retrieve valid
+   declared files first. The failed-discard eligibility test explicitly
+   protects successful exits. A future owner-directed abandonment operation
+   should make loss of uncollected successful work explicit and preserve
+   its receipt. This is a practical backlog item for a single laptop.
+2. **Uncertain job recovery — accepted-deferred.** The current CLI
+   preserves the workspace; the admin can locate it through worker
+   status. The controller-death fixture demonstrates that a workload
+   can have run even when the lease is gone. Using the idle lease alone
+   to authorize deletion is rejected. The practical backlog is diagnostic
+   copying with explicit provenance and an administrator recovery decision
+   backed by evidence that the writer has stopped.
+3. **Blocking exec wording — accepted-fixed.** The guide now distinguishes
+   the dispatch reply from the eventual worker outcome.
+4. **Modified collect destination — accepted with documented recovery.**
+   Exact-directory verification deliberately refuses extra entries.
+   Collect into a fresh destination when Finder or another program has
+   modified the original. Existing files remain intact. The cleanup error
+   now leads with recollection; a version upgrade is conditional.
+
+Reference backlog: a half-open SSH upload holding a stage lock across an
+address change warrants a sleep/wake rehearsal if observed; consider transfer
+cost if repeated restaging of large inputs becomes common. Deadline accounting
+across worker sleep needs a specific clock requirement before changing it.
+A deliberately detached new session falls outside the current macOS session
+guarantee; revisit containment if a real tool needs that behavior.

@@ -612,7 +612,7 @@ fn clean(
             if receipt["state"] == "completed" || verified_prover_timeout(receipt) =>
         {
             if !receipt[COLLECTION_VERIFIED_MS].is_u64() {
-                return Err("cleanup requires verified collection. Upgrade the submitter and its relay to the current voff release, then repeat voff collect JOB_ID --dest DIRECTORY before retrying clean".into());
+                return Err("cleanup requires verified collection. Repeat voff collect JOB_ID --dest DIRECTORY before retrying clean. If the submitter or relay predates collection confirmation, upgrade it first".into());
             }
             let (_, actual) = sealed_manifest(&sealed_root(&control)?, receipt)?;
             if actual != digest {
