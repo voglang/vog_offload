@@ -909,6 +909,16 @@ pub(crate) fn collect(
         &mut super::ssh_command,
     )
     .map_err(|error| {
+        if error.starts_with(
+            "worker rejected request: \"declared outputs are missing from this completed STANDARD snapshot",
+        ) {
+            let status = job_command("status", id, &host, config, &route);
+            let discard = job_command("discard", id, &host, config, &route);
+            return format!(
+                "{error}\nCheck the outcome with {status}. Use voff retrieve to save each declared output you need.\n\
+                 To accept permanent loss of the uncollected workspace, run {discard} --incomplete."
+            );
+        }
         if !error.starts_with("worker rejected request: \"cannot open declared output ")
             && !error.starts_with("worker rejected request: \"cannot seal prover timeout handback:")
         {

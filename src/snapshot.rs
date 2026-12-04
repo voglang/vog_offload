@@ -20,6 +20,9 @@ pub(crate) const MAX_OUTPUT_CHUNK: usize = 4 * 1024 * 1024;
 pub(crate) const OUTPUT_SEALED_MS: &str = "output_sealed_ms";
 pub(crate) const COLLECTION_VERIFIED_MS: &str = "collection_verified_ms";
 pub(crate) const COLLECTION_ACK_REQUIRED: &str = "collection_ack_required";
+pub(crate) const DISCARDED_INCOMPLETE: &str = "discarded_incomplete";
+pub(crate) const INCOMPLETE_PRESENT: &str = "incomplete_present";
+pub(crate) const INCOMPLETE_ABSENT: &str = "incomplete_absent";
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_COMPONENTS: usize = 128;
 const MAX_DIRECTORIES: usize = 32_768;
@@ -44,6 +47,55 @@ pub(crate) fn known_failed_outcome(receipt: &Value) -> bool {
             && signal
                 .as_u64()
                 .is_some_and(|signal| (1..=127).contains(&signal)))
+}
+
+pub(crate) fn successful_standard_outcome(receipt: &Value) -> bool {
+    receipt["kind"] == "snapshot"
+        && receipt["mode"] == "standard"
+        && receipt["exit_code"].as_u64() == Some(0)
+        && receipt.get("signal") == Some(&Value::Null)
+        && receipt["invocations"].as_u64() == Some(1)
+        && receipt["started_ms"].is_u64()
+        && receipt["finished_ms"].is_u64()
+        && !crate::job_deadline::has_stop_evidence(receipt)
+        && !crate::prover_status::has_timeout_handback(receipt)
+        && [
+            "provider",
+            "stop_reason",
+            "cancel_requested_ms",
+            crate::not_started::FIELD,
+            crate::uncertainty::FIELD,
+            crate::proof_room_dispatch::FIELD,
+            crate::proof_room_dispatch::PROVER_TIMEOUT,
+        ]
+        .iter()
+        .all(|field| receipt[*field].is_null())
+}
+
+pub(crate) fn incomplete_output_paths(receipt: &Value) -> Result<(), String> {
+    let paths = |field: &str| -> Result<Vec<String>, String> {
+        serde_json::from_value(receipt[field].clone())
+            .map_err(|_| format!("invalid {field} path list"))
+    };
+    let mut declared = paths("outputs")?;
+    validate_paths(&declared)?;
+    declared.sort_unstable();
+    let present = paths(INCOMPLETE_PRESENT)?;
+    let absent = paths(INCOMPLETE_ABSENT)?;
+    if absent.is_empty() {
+        return Err("incomplete discard requires a missing declared output".into());
+    }
+    if !present.windows(2).all(|pair| pair[0] < pair[1])
+        || !absent.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err("incomplete discard path lists must be sorted and unique".into());
+    }
+    let mut observed: Vec<_> = present.into_iter().chain(absent).collect();
+    observed.sort_unstable();
+    if observed != declared {
+        return Err("incomplete discard path lists must cover each declared output once".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]

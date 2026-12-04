@@ -448,6 +448,7 @@ fn result(receipt: &Value) -> Value {
         glm_profile::PINNED.receipt_field,
         codex_profile::PINNED.receipt_field,
         cancel::CONTROLLER_CAPABILITY,
+        cancel::COMPLETION_VERIFIED_MS,
         timing::CAPABILITY,
         timing::ADMITTED_NS,
         timing::TRACKING,
@@ -974,6 +975,11 @@ fn execute_accepted(config: &Config, id: &str, _lease: File) -> Result<(), Strin
     } else {
         receipt["state"] = json!("completed");
         receipt["finished_ms"] = json!(finished);
+        if receipt["kind"] == "snapshot" && receipt["mode"] == "standard" && native.success() {
+            // This monitor verified process shutdown and drained the logs
+            // before reaping. Older completion records cannot establish that.
+            receipt[cancel::COMPLETION_VERIFIED_MS] = json!(finished);
+        }
         registry.publish(id, &receipt)
     }
 }
@@ -1198,6 +1204,7 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
             | "read-output-file"
             | "clean-snapshot"
             | "discard-failed-snapshot"
+            | "discard-incomplete-snapshot"
     ) {
         return outputs::request(config, submitter, job_id(request)?, request);
     }

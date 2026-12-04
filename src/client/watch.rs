@@ -129,6 +129,23 @@ fn event_view(event: &Value, event_id: &str) -> Result<Value, String> {
     if view[COLLECTION_VERIFIED_MS].is_u64() && view["collected"] != true {
         return Err("worker watch event confirms an uncollected output".into());
     }
+    if let Some(discarded) = event.get(crate::snapshot::DISCARDED_INCOMPLETE) {
+        if discarded != true
+            || !matches!(state, "cleaning" | "cleaned")
+            || exit_code != Some(0)
+            || signal.is_some()
+            || !event["stop_reason"].is_null()
+            || !event["discarded_failed"].is_null()
+            || !event[crate::not_started::FIELD].is_null()
+            || !event[crate::uncertainty::FIELD].is_null()
+            || event["collected"] == true
+            || !event[OUTPUT_SEALED_MS].is_null()
+            || !event[COLLECTION_VERIFIED_MS].is_null()
+        {
+            return Err("invalid incomplete snapshot discard in worker watch event".into());
+        }
+        view[crate::snapshot::DISCARDED_INCOMPLETE] = json!(true);
+    }
     for (field, limit) in [("topic", 120), ("reason", 480), ("requested_by", 120)] {
         if let Some(value) = event.get(field) {
             let valid = value.is_null()
@@ -437,6 +454,29 @@ mod tests {
         assert_eq!(page["events"][0]["kind"], "uncertain");
         assert_eq!(page["events"][0].get("exit_code"), Some(&Value::Null));
         assert!(!page.to_string().contains("synthetic-private"));
+    }
+
+    #[test]
+    fn watch_retains_incomplete_discard_for_successful_cleanup_events() {
+        let mut event = response()["result"]["events"][0].clone();
+        event["state"] = json!("cleaned");
+        event["kind"] = json!("cleaned");
+        event["exit_code"] = json!(0);
+        event[crate::snapshot::DISCARDED_INCOMPLETE] = json!(true);
+        event[crate::snapshot::INCOMPLETE_ABSENT] = json!(["path"]);
+        let view = event_view(&event, "event").unwrap();
+        assert_eq!(view[crate::snapshot::DISCARDED_INCOMPLETE], true);
+        assert!(view.get(crate::snapshot::INCOMPLETE_ABSENT).is_none());
+        for (field, value) in [
+            ("exit_code", json!(1)),
+            ("collected", json!(true)),
+            ("stop_reason", json!("timeout")),
+            (crate::snapshot::DISCARDED_INCOMPLETE, json!("true")),
+        ] {
+            let mut invalid = event.clone();
+            invalid[field] = value;
+            assert!(event_view(&invalid, "event").is_err(), "{invalid}");
+        }
     }
 
     #[test]

@@ -2722,6 +2722,14 @@ fn worker_upgrades_a_controller_without_session_completion_checks() {
     );
 }
 
+#[test]
+fn worker_upgrades_a_0_2_2_controller_without_incomplete_snapshot_discard() {
+    assert_controller_upgrade(
+        "__check-discard-incomplete-snapshot",
+        "discarding incomplete snapshots",
+    );
+}
+
 fn assert_controller_upgrade(missing_check: &str, missing_policy: &str) {
     let fixture = WorkerFixture::new();
     let initial = fixture.run(None);

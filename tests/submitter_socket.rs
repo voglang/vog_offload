@@ -514,6 +514,7 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
         let info =
             json!({"v":1,"ok":true,"result":{"host":HOST,"worker":WORKER,"account":account}});
         let mut lose_collection_reply = true;
+        let mut lose_incomplete_discard_reply = true;
         while !stop.load(Ordering::Relaxed) {
             let (mut stream, _) = match listener.accept() {
                 Ok(connection) => connection,
@@ -541,6 +542,11 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
             if request["op"] == "verify-collection" && lose_collection_reply {
                 assert_eq!(reply["ok"], true, "{reply}");
                 lose_collection_reply = false;
+                continue;
+            }
+            if request["op"] == "discard-incomplete-snapshot" && lose_incomplete_discard_reply {
+                assert_eq!(reply["ok"], true, "{reply}");
+                lose_incomplete_discard_reply = false;
                 continue;
             }
             write_frame(&mut stream, &json!({"reply":reply}));
@@ -700,8 +706,7 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
         "{diagnostic}"
     );
     assert!(
-        diagnostic
-            .contains("If the job failed and you accept permanent loss of its uncollected outputs")
+        diagnostic.contains("If status confirms a failed job")
             && diagnostic.contains(&format!("voff discard {failed_id} --host {HOST} --failed")),
         "{diagnostic}"
     );
@@ -800,6 +805,97 @@ fn unpaired_client_runs_the_snapshot_lifecycle_through_the_socket() {
     ] {
         assert_eq!(status[field], discarded[field], "{field}: {status}");
     }
+
+    let incomplete_id = "dddddddddddddddddddddddddddddddd";
+    let incomplete_job = Path::new(incomplete_id);
+    assert_eq!(stage(incomplete_id)["state"], "staged");
+    parse_output(
+        invoke("exec", incomplete_job)
+            .args([
+                "--output",
+                "report.txt",
+                "--output",
+                "missing.txt",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf 'report\\n' >report.txt; printf 'synthetic success\\n'",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = parse_output(invoke("status", incomplete_job).output().unwrap());
+        if status["state"] == "completed" {
+            assert_eq!(status["exit_code"], 0, "{status}");
+            break;
+        }
+        assert_eq!(status["state"], "running", "{status}");
+        assert!(Instant::now() < deadline, "synthetic job did not complete");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let destination = fixture.0.join("incomplete collection");
+    let error = invoke("collect", incomplete_job)
+        .arg("--dest")
+        .arg(&destination)
+        .output()
+        .unwrap();
+    assert!(!error.status.success(), "{error:?}");
+    let diagnostic = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        diagnostic.contains(&format!(
+            "voff discard {incomplete_id} --host {HOST} --incomplete"
+        )),
+        "{diagnostic}"
+    );
+    assert!(!destination.exists());
+
+    let saved = fixture.0.join("incomplete report");
+    let retrieved = parse_output(
+        invoke("retrieve", incomplete_job)
+            .args(["report.txt", "--dest"])
+            .arg(&saved)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(retrieved["exit_code"], 0, "{retrieved}");
+    assert_eq!(fs::read(saved.join("report.txt")).unwrap(), b"report\n");
+    let discard = || {
+        invoke("discard", incomplete_job)
+            .arg("--incomplete")
+            .output()
+            .unwrap()
+    };
+    reject(
+        discard(),
+        &format!("voff discard {incomplete_id} --host {HOST} --incomplete"),
+    );
+    let discarded = parse_output(discard());
+    assert_eq!(discarded["state"], "cleaned", "{discarded}");
+    assert_eq!(discarded["exit_code"], 0, "{discarded}");
+    assert_eq!(discarded["discarded_incomplete"], true, "{discarded}");
+    assert_eq!(discarded["incomplete_present"], json!(["report.txt"]));
+    assert_eq!(discarded["incomplete_absent"], json!(["missing.txt"]));
+    assert_eq!(parse_output(discard()), discarded);
+    let status = parse_output(invoke("status", incomplete_job).output().unwrap());
+    for field in [
+        "state",
+        "discarded_incomplete",
+        "incomplete_present",
+        "incomplete_absent",
+    ] {
+        assert_eq!(status[field], discarded[field], "{field}: {status}");
+    }
+    let watch = parse_output(client(&fixture, &socket, "watch").output().unwrap());
+    assert!(
+        watch["events"].as_array().unwrap().iter().any(|event| {
+            event["job_id"] == incomplete_id
+                && event["kind"] == "cleaned"
+                && event["discarded_incomplete"] == true
+        }),
+        "{watch}"
+    );
 
     assert!(!fixture.0.join("empty-client-config").exists());
     done.store(true, Ordering::Relaxed);

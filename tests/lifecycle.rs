@@ -1226,6 +1226,101 @@ fn failed_snapshot_with_a_missing_output_can_be_inspected_and_discarded_after_re
 }
 
 #[test]
+fn successful_standard_snapshot_with_a_missing_output_can_be_retrieved_and_discarded() {
+    let fixture = Fixture::new();
+    let (state, owner, foreign) = cancellation_worker(&fixture);
+    stage_task(
+        &owner,
+        FIRST,
+        b"printf 'report\n' >report.txt\nprintf 'fixture complete\n' >&2\n",
+    );
+    let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,
+        "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],
+        "outputs":["report.txt","missing.txt"]});
+    rpc(&owner, execute.clone());
+    let before = wait_exit(&owner, FIRST);
+
+    let collect = json!({"v":1,"op":"collect-snapshot","id":FIRST});
+    let reply = endpoint(&owner, &collect, false).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("Present paths [\"report.txt\"]"), "{reply}");
+    assert!(error.contains("Missing paths [\"missing.txt\"]"), "{reply}");
+
+    let inspect = json!({"v":1,"op":"inspect-output","id":FIRST,"path":"report.txt"});
+    let read = json!({"v":1,"op":"read-output-file","id":FIRST,"path":"report.txt",
+        "offset":0,"limit":7});
+    let report_digest = format!("{:x}", Sha256::digest(b"report\n"));
+    let metadata = rpc(&owner, inspect);
+    assert_eq!(
+        metadata["file"],
+        json!({"path":"report.txt","size":7,"sha256":report_digest,"executable":false})
+    );
+    assert_eq!(rpc(&owner, read)["data_hex"], "7265706f72740a");
+
+    for op in ["discard-snapshot", "discard-failed-snapshot"] {
+        let reply = endpoint(&owner, &json!({"v":1,"op":op,"id":FIRST}), false).unwrap();
+        assert_eq!(reply["ok"], false, "{op}: {reply}");
+    }
+    let discard = json!({"v":1,"op":"discard-incomplete-snapshot","id":FIRST});
+    let refused = endpoint(&foreign, &discard, false).unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"],
+        "job is unavailable to this submitter and worker"
+    );
+    let workspace = state.join("workspaces").join(FIRST);
+    assert_eq!(fs::read(workspace.join("report.txt")).unwrap(), b"report\n");
+    let logs = json!({"v":1,"op":"logs","id":FIRST});
+    let before_logs = rpc(&owner, logs.clone());
+    assert_eq!(before_logs["stderr"]["text"], "fixture complete\n");
+    let watch = json!({"v":1,"op":"watch"});
+    let before_watch = rpc(&owner, watch.clone());
+
+    // The terminal receipt can become visible before the controller releases its lease.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let cleaned = loop {
+        let reply = endpoint(&owner, &discard, false).unwrap();
+        if reply["ok"] == true {
+            break reply["result"].clone();
+        }
+        assert!(
+            Instant::now() < deadline
+                && reply["error"].as_str().unwrap().contains("execution lease"),
+            "{reply}"
+        );
+        sleep(Duration::from_millis(20));
+    };
+    assert_eq!(cleaned["state"], "cleaned", "{cleaned}");
+    assert_eq!(cleaned["discarded_incomplete"], true, "{cleaned}");
+    assert_eq!(cleaned["incomplete_present"], json!(["report.txt"]));
+    assert_eq!(cleaned["incomplete_absent"], json!(["missing.txt"]));
+    assert!(cleaned["output_manifest_sha256"].is_null(), "{cleaned}");
+    for field in ["exit_code", "signal", "invocations", "finished_ms"] {
+        assert_eq!(cleaned[field], before[field], "{field}: {cleaned}");
+    }
+    assert!(!workspace.exists());
+    assert_eq!(rpc(&owner, discard), cleaned);
+    assert_eq!(rpc(&owner, execute), cleaned);
+    assert_eq!(rpc(&owner, logs), before_logs);
+    let mut status = rpc(&owner, json!({"v":1,"op":"status","id":FIRST}));
+    let activity = status.as_object_mut().unwrap().remove("activity").unwrap();
+    assert_eq!(activity["live"], false);
+    assert_eq!(status, cleaned);
+    let after_watch = rpc(&owner, watch);
+    let before_events = before_watch["events"].as_array().unwrap();
+    let after_events = after_watch["events"].as_array().unwrap();
+    assert_eq!(&after_events[..before_events.len()], before_events);
+    let cleanup_events = &after_events[before_events.len()..];
+    assert_eq!(cleanup_events.len(), 2);
+    for (event, state) in cleanup_events.iter().zip(["cleaning", "cleaned"]) {
+        assert_eq!(event["state"], state);
+        assert_eq!(event["discarded_incomplete"], true);
+        assert_eq!(event["exit_code"], 0);
+    }
+}
+
+#[test]
 fn watch_recovers_job_outcomes_after_all_endpoints_disconnect() {
     let fixture = Fixture::new();
     let launcher = fixture.write(

@@ -361,11 +361,11 @@ binding. The worker on FGX still runs the original 0.2.1 build.
 
 ### Remaining priorities
 
-The two practical recovery policies from GLM are open: explicit
-abandonment of an exit-zero job with an incomplete handback, and
-diagnostic copying or retirement of an uncertain job when its writer
-may still be alive. Local recovery from a malformed stored receipt that
-blocks a watch page or listing also remains open from the prior review.
+The 0.2.3 follow-up adds owner-directed discard for an exit-zero STANDARD
+job with missing outputs. Diagnostic copying or retirement of an uncertain
+job remains open when its writer may still be alive. Local recovery from
+a malformed stored receipt that blocks a watch page or listing also
+remains open from the prior review.
 
 Reference backlog from the closing pass: a large interrupted download
 restarts at the beginning; abrupt submitter termination can leave private

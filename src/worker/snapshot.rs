@@ -539,6 +539,9 @@ pub(super) fn discard(config: &Config, submitter: &str, id: &str) -> Result<Valu
     let binding = &reservation.binding;
     binding.check_worker(config, id)?;
     let mut receipt = match existing {
+        Some(entry) if super::outputs::has_incomplete_discard(&entry) => {
+            return Err("incomplete snapshot discard requires voff discard JOB_ID --incomplete".into())
+        }
         Some(entry) if entry[super::outputs::DISCARDED_FAILED] == true => {
             return Err("failed snapshot discard requires voff discard JOB_ID --failed".into())
         }

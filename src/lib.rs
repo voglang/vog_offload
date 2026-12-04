@@ -43,7 +43,7 @@ On the submitter
   voff logs JOB_ID [--host NAME] [--config CLIENT.json]
   voff watch [--after CURSOR] [--host NAME] [--config CLIENT.json]
   voff stage DIRECTORY --id JOB_ID --topic TEXT --reason TEXT --requested-by NAME [--host NAME] [--config CLIENT.json]
-  voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
+  voff discard JOB_ID [--failed | --incomplete] [--host NAME] [--config CLIENT.json]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] [--mode standard|llm] [--provider claude|glm|codex] [--timeout-seconds N|none] [--output RELPATH]... -- PROGRAM [ARG...]
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude --proof-room [--timeout-seconds N|none] [--prover-timeout-seconds N] --output RELPATH [--output RELPATH]...
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude --proof-room-qualification [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
@@ -137,15 +137,18 @@ the same ID, directory contents and metadata.
   voff stage ./input --id 0123456789abcdef0123456789abcdef --topic build --reason 'Stage release inputs' --requested-by release-team";
 
 const DISCARD_USAGE: &str = "\
-Usage: voff discard JOB_ID [--failed] [--host NAME] [--config CLIENT.json]
+Usage: voff discard JOB_ID [--failed | --incomplete] [--host NAME] [--config CLIENT.json]
 
 Remove snapshot files for one of your staged or manually cancelled jobs and
 print its retained receipt as JSON. Pass --failed to confirm permanent loss
 of uncollected files from a verified not_started job or a completed job with
 a nonzero exit or signal. A verified runtime deadline stop or a verified prover
-timeout with a failed output seal also requires --failed. Retrieve any declared
-files you need first. The worker keeps its receipt and retained logs. Collect
-sealed outputs, then run voff clean --digest.
+timeout with a failed output seal also requires --failed. Pass --incomplete
+to confirm permanent loss of the uncollected workspace of a successful
+STANDARD job with missing declared outputs. Retrieve any declared files you
+need first. The worker keeps its receipt and retained logs. Collect sealed
+outputs, then run voff clean --digest. If the discard reply is lost, repeat
+the same command for the same job on the same worker.
 Use a new job ID to stage another snapshot.
 
   voff discard 0123456789abcdef0123456789abcdef --host lab";
@@ -421,17 +424,28 @@ fn stage_directory(directory: &str, args: &[String]) -> Result<(), String> {
 }
 
 fn discard_job(id: &str, args: &[String]) -> Result<(), String> {
-    let (mut config, mut host, mut failed) = (None, None, false);
+    use client::snapshot::Discard;
+    let (mut config, mut host, mut confirmation) = (None, None, None);
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
             "--config" => &mut config,
             "--host" => &mut host,
-            "--failed" => {
-                if failed {
-                    return Err("repeated --failed".into());
+            "--failed" | "--incomplete" => {
+                let mode = if flag == "--failed" {
+                    Discard::Failed
+                } else {
+                    Discard::Incomplete
+                };
+                match confirmation {
+                    Some(previous) if previous == mode => {
+                        return Err(format!("repeated {flag}"));
+                    }
+                    Some(_) => {
+                        return Err("--failed and --incomplete are mutually exclusive".into())
+                    }
+                    None => confirmation = Some(mode),
                 }
-                failed = true;
                 continue;
             }
             _ => return Err(format!("unknown option {flag}\n{DISCARD_USAGE}")),
@@ -442,7 +456,12 @@ fn discard_job(id: &str, args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("{flag} needs a value\n{DISCARD_USAGE}"))?;
         once(slot, value, flag)?;
     }
-    client::snapshot::discard(config.map(Path::new), host, id, failed)
+    client::snapshot::discard(
+        config.map(Path::new),
+        host,
+        id,
+        confirmation.unwrap_or(Discard::Ordinary),
+    )
 }
 
 fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
@@ -596,6 +615,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-claude-profile"
                     | "__check-job-lifecycle-recovery"
                     | "__check-discard-failed-snapshot"
+                    | "__check-discard-incomplete-snapshot"
                     | "__check-proof-room"
                     | "__check-proof-runtime-extraction"
                     | "__check-proof-tool-text-results"
@@ -874,10 +894,14 @@ mod tests {
     }
 
     #[test]
-    fn discard_failed_snapshot_capability_probe_takes_no_arguments() {
-        let args = ["__check-discard-failed-snapshot".into()];
-        assert!(run(&args).is_ok());
-        assert!(run(&[args[0].clone(), "extra".into()]).is_err());
+    fn discard_capability_probes_take_no_arguments() {
+        for probe in [
+            "__check-discard-failed-snapshot",
+            "__check-discard-incomplete-snapshot",
+        ] {
+            assert!(run(&[probe.into()]).is_ok());
+            assert!(run(&[probe.into(), "extra".into()]).is_err());
+        }
     }
 
     #[test]
@@ -928,19 +952,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_discard_accepts_one_standalone_confirmation_only() {
+    fn discard_accepts_one_standalone_confirmation_only() {
         let run_args = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(|arg| (*arg).into()).collect();
             run(&args)
         };
-        for options in [
-            ["--failed", "--host", "lab", "--config", "client.json"],
-            ["--host", "lab", "--failed", "--config", "client.json"],
-            ["--host", "lab", "--config", "client.json", "--failed"],
-        ] {
-            let mut args = vec!["discard", "invalid"];
-            args.extend(options);
-            assert!(run_args(&args).unwrap_err().contains("32 lowercase"));
+        for flag in ["--failed", "--incomplete"] {
+            for options in [
+                [flag, "--host", "lab", "--config", "client.json"],
+                ["--host", "lab", flag, "--config", "client.json"],
+                ["--host", "lab", "--config", "client.json", flag],
+            ] {
+                let mut args = vec!["discard", "invalid"];
+                args.extend(options);
+                assert!(run_args(&args).unwrap_err().contains("32 lowercase"));
+            }
         }
         let id = "0123456789abcdef0123456789abcdef";
         for (args, diagnostic) in [
@@ -948,6 +974,18 @@ mod tests {
             (
                 vec!["discard", id, "--failed", "--failed"],
                 "repeated --failed",
+            ),
+            (
+                vec!["discard", id, "--incomplete", "--incomplete"],
+                "repeated --incomplete",
+            ),
+            (
+                vec!["discard", id, "--failed", "--incomplete"],
+                "mutually exclusive",
+            ),
+            (
+                vec!["discard", id, "--incomplete", "--failed"],
+                "mutually exclusive",
             ),
             (
                 vec!["discard", id, "--failed", "true"],

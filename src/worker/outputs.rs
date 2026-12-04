@@ -13,13 +13,14 @@ use crate::prover_status::{
     OUTPUTS_SEAL_FAILED as PROVER_OUTPUTS_SEAL_FAILED,
 };
 use crate::snapshot::{
-    add_size, executable, known_failed_outcome, open_optional_regular, open_regular, open_root,
-    read_file, validate_paths, Entry, OutputManifest, COLLECTION_ACK_REQUIRED,
-    COLLECTION_VERIFIED_MS, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK, OUTPUT_SEALED_MS,
+    add_size, executable, incomplete_output_paths, known_failed_outcome, open_optional_regular,
+    open_regular, open_root, read_file, successful_standard_outcome, validate_paths, Entry,
+    OutputManifest, COLLECTION_ACK_REQUIRED, COLLECTION_VERIFIED_MS, DISCARDED_INCOMPLETE,
+    INCOMPLETE_ABSENT, INCOMPLETE_PRESENT, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK, OUTPUT_SEALED_MS,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -29,6 +30,24 @@ const INCOMING: &str = "snapshot-outputs.new";
 const MANIFEST: &str = "manifest.json";
 const CHUNK_BYTES: usize = 64 * 1024;
 pub(super) const DISCARDED_FAILED: &str = "discarded_failed";
+
+pub(super) fn has_incomplete_discard(receipt: &Value) -> bool {
+    [DISCARDED_INCOMPLETE, INCOMPLETE_PRESENT, INCOMPLETE_ABSENT]
+        .into_iter()
+        .any(|field| receipt.get(field).is_some())
+}
+
+fn verified_standard_completion(receipt: &Value) -> bool {
+    successful_standard_outcome(receipt)
+        && receipt[cancel::COMPLETION_VERIFIED_MS] == receipt["finished_ms"]
+        && receipt["accepted_ms"].is_u64()
+        && receipt["claimed"] == true
+        && receipt["claimed_ms"].is_u64()
+        && receipt["launcher_outcome"].is_null()
+        && crate::job_deadline::parse(receipt).is_ok()
+        && ProofRoom::parse(receipt) == Ok(None)
+        && prover_status::ProverStatus::read(receipt).is_ok()
+}
 
 fn successful_proof_room(receipt: &Value) -> bool {
     receipt["state"] == "completed"
@@ -93,45 +112,100 @@ fn open_sealed(root: &File, path: &str) -> Result<(File, u64), String> {
     Ok((file, metadata.len()))
 }
 
+fn check_output_link(
+    path: &str,
+    metadata: &Metadata,
+    seen: &mut HashSet<(u64, u64)>,
+) -> Result<(), String> {
+    if metadata.nlink() != 1 || !seen.insert((metadata.dev(), metadata.ino())) {
+        return Err(format!(
+            "declared output {path:?} is a hard link or aliases another output"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct InspectedPaths<'a> {
+    present: Vec<&'a str>,
+    absent: Vec<&'a str>,
+}
+
+fn inspect_declared_outputs<'a>(
+    source: &File,
+    paths: &'a [String],
+) -> Result<InspectedPaths<'a>, String> {
+    let mut seen = HashSet::new();
+    let mut total = 0;
+    let mut inspected = InspectedPaths::default();
+    for path in paths {
+        let opened = open_optional_regular(source, path)
+            .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?;
+        if let Some((_, metadata)) = opened {
+            check_output_link(path, &metadata, &mut seen)?;
+            total = add_size(total, metadata.len())?;
+            inspected.present.push(path);
+        } else {
+            inspected.absent.push(path);
+        }
+    }
+    Ok(inspected)
+}
+
+#[derive(PartialEq, Eq)]
+enum MissingOutput {
+    Reject,
+    Report,
+    Seal,
+}
+
 fn capture(
     source: &File,
     paths: Vec<String>,
     incoming: &Path,
-    allow_absent: bool,
+    missing: MissingOutput,
 ) -> Result<(OutputManifest, String), String> {
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut total = 0;
     let mut files = Vec::with_capacity(paths.len());
     let mut absent = Vec::new();
     let mut seen = HashSet::new();
-    for path in paths {
-        let opened = if allow_absent {
-            open_optional_regular(source, &path)
-        } else {
-            open_regular(source, &path).map(Some)
-        }
-        .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?;
+    for path in &paths {
+        let opened = open_optional_regular(source, path)
+            .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?;
         let Some((source_file, metadata)) = opened else {
-            if path == proof_room_dispatch::TRACE_PATH {
-                return Err(format!(
-                    "declared native proof-room trace {path:?} is missing"
-                ));
+            match missing {
+                MissingOutput::Reject => {
+                    let error = io::Error::from_raw_os_error(libc::ENOENT);
+                    return Err(format!("cannot open declared output {path:?}: {error}"));
+                }
+                MissingOutput::Report => {
+                    let inspected = inspect_declared_outputs(source, &paths)?;
+                    if inspected.absent.is_empty() {
+                        return Err("declared outputs changed during collection".into());
+                    }
+                    return Err(format!(
+                        "declared outputs are missing from this completed STANDARD snapshot. Present paths {:?}. Missing paths {:?}.",
+                        inspected.present, inspected.absent,
+                    ));
+                }
+                MissingOutput::Seal if path == proof_room_dispatch::TRACE_PATH => {
+                    return Err(format!(
+                        "declared native proof-room trace {path:?} is missing"
+                    ));
+                }
+                MissingOutput::Seal => absent.push(path.clone()),
             }
-            absent.push(path);
             continue;
         };
-        if metadata.nlink() != 1 || !seen.insert((metadata.dev(), metadata.ino())) {
-            return Err(format!(
-                "declared output {path:?} is a hard link or aliases another output"
-            ));
-        }
+        check_output_link(path, &metadata, &mut seen)?;
         total = add_size(total, metadata.len())?;
         let mut destination = create_file(&incoming.join(payload(files.len())))?;
         let sha256 = read_file(source_file, &metadata, &mut buffer, &mut destination)
             .map_err(|error| format!("cannot seal declared output {path:?}: {error}"))?;
         seal_file(destination)?;
         files.push(Entry {
-            path,
+            path: path.clone(),
             size: metadata.len(),
             sha256,
             executable: executable(&metadata),
@@ -139,7 +213,7 @@ fn capture(
     }
     let manifest = OutputManifest {
         files,
-        absent: allow_absent.then_some(absent),
+        absent: (missing == MissingOutput::Seal).then_some(absent),
     };
     manifest.validate()?;
     let bytes = serde_json::to_vec(&manifest).map_err(|error| error.to_string())?;
@@ -243,8 +317,14 @@ fn seal(
             .mode(0o700)
             .create(&incoming)
             .map_err(err)?;
-        let allow_absent = verified_prover_timeout(receipt) || successful_proof_room(receipt);
-        let verified = match capture(&source, paths, &incoming, allow_absent) {
+        let missing = if verified_prover_timeout(receipt) || successful_proof_room(receipt) {
+            MissingOutput::Seal
+        } else if verified_standard_completion(receipt) {
+            MissingOutput::Report
+        } else {
+            MissingOutput::Reject
+        };
+        let verified = match capture(&source, paths, &incoming, missing) {
             Ok(verified) => verified,
             Err(error) => {
                 if let Err(cleanup) = remove_workspace(&incoming) {
@@ -728,6 +808,76 @@ fn discard_failed(
     Ok(result(receipt))
 }
 
+fn discard_incomplete(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    receipt: &mut Value,
+) -> Result<Value, String> {
+    let control = config.control(id);
+    if has_recorded_seal(receipt) || snapshot::exists(&control.join(SEALED))? {
+        return Err(
+            "snapshot seal or collection evidence requires voff collect followed by voff clean --digest"
+                .into(),
+        );
+    }
+    if receipt.get(DISCARDED_FAILED).is_some() || snapshot::discard_pending(config, submitter, id)?
+    {
+        return Err("snapshot has a different discard intent".into());
+    }
+    if !verified_standard_completion(receipt) {
+        return Err(
+            "incomplete discard requires a successful STANDARD snapshot with verified process shutdown"
+                .into(),
+        );
+    }
+    let lease_path = control.join("lease.lock");
+    if !snapshot::exists(&lease_path)? {
+        return Err("verified snapshot completion is missing its execution lease".into());
+    }
+    // Hold the idle lease probe through inspection and removal.
+    let lease = controlled_file(&lease_path, false)?;
+    if lease.metadata().map_err(err)?.nlink() != 1 {
+        return Err("unsafe execution lease".into());
+    }
+    if lease_is_live(&lease).map_err(err)? {
+        return Err(
+            "conflict: the controller still holds the execution lease; retry discard".into(),
+        );
+    }
+    match receipt["state"].as_str() {
+        Some("completed") if !has_incomplete_discard(receipt) && receipt["cleaned_ms"].is_null() => {
+            let paths = declared_paths(receipt)?;
+            let source = snapshot::open_inactive_workspace(config, submitter, id, receipt)?;
+            let inspected = inspect_declared_outputs(&source, &paths)?;
+            if inspected.absent.is_empty() {
+                return Err("incomplete discard requires at least one absent declared output".into());
+            }
+            receipt["state"] = json!("cleaning");
+            receipt[DISCARDED_INCOMPLETE] = json!(true);
+            receipt[INCOMPLETE_PRESENT] = json!(inspected.present);
+            receipt[INCOMPLETE_ABSENT] = json!(inspected.absent);
+            registry(config)?.publish(id, receipt)?;
+        }
+        Some("cleaning") if receipt[DISCARDED_INCOMPLETE] == true && receipt["cleaned_ms"].is_null() => {
+            incomplete_output_paths(receipt)?;
+        }
+        Some("cleaned") if receipt[DISCARDED_INCOMPLETE] == true && receipt["cleaned_ms"].is_u64() => {
+            incomplete_output_paths(receipt)?;
+            return Ok(result(receipt));
+        }
+        _ => return Err("incomplete discard requires a completed snapshot or its recorded incomplete discard intent".into()),
+    }
+    remove_workspace(&control.join(INCOMING))?;
+    snapshot::remove_owned_workspace(config, submitter, id)?;
+    // A retry may start after the workspace was removed but before its parent was synced.
+    sync_dir(&config.root.join("workspaces"))?;
+    receipt["state"] = json!("cleaned");
+    receipt["cleaned_ms"] = json!(millis());
+    registry(config)?.publish(id, receipt)?;
+    Ok(result(receipt))
+}
+
 pub(super) fn request(
     config: &Config,
     submitter: &str,
@@ -751,12 +901,18 @@ pub(super) fn request(
     if receipt["kind"] != "snapshot" {
         return Err("operation requires a snapshot job".into());
     }
+    if operation != "discard-incomplete-snapshot" && has_incomplete_discard(&receipt) {
+        return Err("incomplete snapshot discard requires voff discard JOB_ID --incomplete".into());
+    }
     if read_only {
         return retrieve(config, submitter, id, &receipt, request, operation);
     }
     match operation {
         "clean-snapshot" => return clean(config, submitter, id, &mut receipt, request),
         "discard-failed-snapshot" => return discard_failed(config, submitter, id, &mut receipt),
+        "discard-incomplete-snapshot" => {
+            return discard_incomplete(config, submitter, id, &mut receipt)
+        }
         _ => {}
     }
     match receipt["state"].as_str() {
@@ -936,6 +1092,187 @@ mod tests {
 
     fn failed_discard_request() -> Value {
         json!({"v":1,"op":"discard-failed-snapshot","id":ID})
+    }
+
+    fn incomplete_discard_request() -> Value {
+        json!({"v":1,"op":"discard-incomplete-snapshot","id":ID})
+    }
+
+    fn successful_standard_receipt(config: &Config) -> Value {
+        let mut receipt = owned_receipt(config, OWNER, ID).unwrap();
+        receipt["mode"] = json!("standard");
+        receipt["exit_code"] = json!(0);
+        receipt["signal"] = Value::Null;
+        receipt["accepted_ms"] = json!(100);
+        receipt["claimed"] = json!(true);
+        receipt["claimed_ms"] = json!(101);
+        receipt["started_ms"] = json!(102);
+        receipt["finished_ms"] = json!(103);
+        receipt[cancel::COMPLETION_VERIFIED_MS] = json!(103);
+        receipt["invocations"] = json!(1);
+        let control = config.control(ID);
+        write_receipt(&control, &receipt).unwrap();
+        controlled_file(&control.join("lease.lock"), true).unwrap();
+        receipt
+    }
+
+    #[test]
+    fn incomplete_discard_keeps_the_original_path_inventory_across_retries() {
+        let (fixture, config) = Fixture::completed(&["z", "missing-dir/report", "a", "missing"]);
+        successful_standard_receipt(&config);
+        let workspace = config.workspace(ID);
+        for path in ["a", "z"] {
+            fs::write(workspace.join(path), "partial result").unwrap();
+        }
+        let control = config.control(ID);
+        let incoming = control.join(INCOMING);
+        let diagnostic = dispatch(&config, &collect_request()).unwrap_err();
+        assert!(
+            diagnostic.contains("Present paths [\"a\", \"z\"]"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("Missing paths [\"missing\", \"missing-dir/report\"]"),
+            "{diagnostic}"
+        );
+        assert!(!incoming.exists());
+        assert!(!control.join(SEALED).exists());
+
+        symlink(&fixture.0, &incoming).unwrap();
+        let discard = incomplete_discard_request();
+        assert!(dispatch(&config, &discard).is_err());
+        let status = json!({"v":1,"op":"status","id":ID});
+        let cleaning = dispatch(&config, &status).unwrap();
+        assert_eq!(cleaning["state"], "cleaning");
+        assert_eq!(cleaning[DISCARDED_INCOMPLETE], true);
+        assert_eq!(cleaning[INCOMPLETE_PRESENT], json!(["a", "z"]));
+        assert_eq!(
+            cleaning[INCOMPLETE_ABSENT],
+            json!(["missing", "missing-dir/report"])
+        );
+        assert!(workspace.is_dir());
+        for alternative in [
+            json!({"v":1,"op":"discard-snapshot","id":ID}),
+            failed_discard_request(),
+            clean_request(&json!({"manifest_sha256":"0".repeat(64)})),
+            collect_request(),
+        ] {
+            assert!(dispatch(&config, &alternative)
+                .unwrap_err()
+                .contains("--incomplete"));
+        }
+
+        let mut damaged = owned_receipt(&config, OWNER, ID).unwrap();
+        let original_intent = damaged.clone();
+        damaged[INCOMPLETE_ABSENT] = json!(["a", "missing-dir/report"]);
+        write_receipt(&control, &damaged).unwrap();
+        assert!(dispatch(&config, &discard).is_err());
+        assert!(workspace.is_dir());
+        write_receipt(&control, &original_intent).unwrap();
+
+        fs::remove_file(&incoming).unwrap();
+        snapshot::remove_owned_workspace(&config, OWNER, ID).unwrap();
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned["state"], "cleaned");
+        for field in [
+            DISCARDED_INCOMPLETE,
+            INCOMPLETE_PRESENT,
+            INCOMPLETE_ABSENT,
+            "finished_ms",
+            "exit_code",
+            "signal",
+        ] {
+            assert_eq!(cleaned[field], cleaning[field]);
+        }
+        assert_eq!(dispatch(&config, &discard).unwrap(), cleaned);
+        assert_eq!(
+            dispatch(&config, &status).unwrap()[INCOMPLETE_ABSENT],
+            cleaned[INCOMPLETE_ABSENT]
+        );
+    }
+
+    #[test]
+    fn incomplete_discard_requires_verified_success_idle_lease_and_absent_outputs() {
+        let (_fixture, config) = Fixture::completed(&["sole-output"]);
+        let receipt = successful_standard_receipt(&config);
+        let workspace = config.workspace(ID);
+        let control = config.control(ID);
+        let output = workspace.join("sole-output");
+        let discard = incomplete_discard_request();
+        for (field, value) in [
+            (cancel::COMPLETION_VERIFIED_MS, Value::Null),
+            ("exit_code", json!(1)),
+            ("signal", json!(9)),
+            ("mode", json!("llm")),
+            ("cancel_requested_ms", json!(102)),
+            ("timeout_expired_ms", json!(102)),
+            ("state", json!("uncertain")),
+            (OUTPUT_SEALED_MS, json!(104)),
+        ] {
+            let mut ineligible = receipt.clone();
+            ineligible[field] = value;
+            write_receipt(&control, &ineligible).unwrap();
+            assert!(dispatch(&config, &discard).is_err(), "accepted {field}");
+            assert!(workspace.is_dir());
+        }
+        write_receipt(&control, &receipt).unwrap();
+
+        let lease_path = control.join("lease.lock");
+        fs::remove_file(&lease_path).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("missing its execution lease"));
+        let held = controlled_file(&lease_path, true).unwrap();
+        super::super::lock(&held, true).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("still holds"));
+        drop(held);
+
+        fs::write(&output, "all outputs present").unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("at least one absent"));
+        dispatch(&config, &collect_request()).unwrap();
+        // An interrupted receipt publication can leave only the seal.
+        write_receipt(&control, &receipt).unwrap();
+        fs::remove_file(&output).unwrap();
+        assert!(dispatch(&config, &discard).unwrap_err().contains("seal"));
+        assert!(workspace.is_dir());
+        remove_workspace(&control.join(SEALED)).unwrap();
+
+        let cleaned = dispatch(&config, &discard).unwrap();
+        assert_eq!(cleaned[INCOMPLETE_PRESENT], json!([]));
+        assert_eq!(cleaned[INCOMPLETE_ABSENT], json!(["sole-output"]));
+        assert!(!workspace.exists());
+    }
+
+    #[test]
+    fn incomplete_discard_refuses_unsafe_declared_paths_even_when_another_path_is_absent() {
+        let (_fixture, config) = Fixture::completed(&["a-missing", "z/unsafe"]);
+        let receipt = successful_standard_receipt(&config);
+        let workspace = config.workspace(ID);
+        let control = config.control(ID);
+        let parent = workspace.join("z");
+        let discard = incomplete_discard_request();
+        symlink(workspace.join("missing-target"), &parent).unwrap();
+        for operation in [&discard, &collect_request()] {
+            let error = dispatch(&config, operation).unwrap_err();
+            assert!(error.contains("z/unsafe"), "{error}");
+            assert!(!error.contains("Present paths"), "{error}");
+        }
+        fs::remove_file(&parent).unwrap();
+
+        fs::create_dir(&parent).unwrap();
+        let target = workspace.join("target");
+        fs::write(&target, "hard-linked content").unwrap();
+        fs::hard_link(&target, parent.join("unsafe")).unwrap();
+        assert!(dispatch(&config, &discard)
+            .unwrap_err()
+            .contains("hard link"));
+        assert_eq!(owned_receipt(&config, OWNER, ID).unwrap(), receipt);
+        assert!(!control.join(SEALED).exists());
+        assert!(workspace.is_dir());
     }
 
     fn not_started_receipt(config: &Config) -> Value {
@@ -1370,7 +1707,7 @@ mod tests {
                 &open_root(&workspace).unwrap(),
                 vec![proof.into()],
                 &incoming,
-                false,
+                MissingOutput::Reject,
             )
             .unwrap();
             let sealed = control.join(SEALED);

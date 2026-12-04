@@ -1475,6 +1475,15 @@ fn public_job(
     {
         view.insert("discarded_failed".into(), Value::Bool(true));
     }
+    if snapshot::incomplete_discard_evidence(value)? {
+        for field in [
+            crate::snapshot::DISCARDED_INCOMPLETE,
+            crate::snapshot::INCOMPLETE_PRESENT,
+            crate::snapshot::INCOMPLETE_ABSENT,
+        ] {
+            view.insert(field.into(), value[field].clone());
+        }
+    }
     if value["stop_reason"] == "timeout" {
         view.insert("stop_reason".into(), json!("timeout"));
         if let Some(expired_ms) = value["timeout_expired_ms"].as_u64() {

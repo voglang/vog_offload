@@ -22,6 +22,7 @@ mod macos_session;
 // may be asked to stop. A previous controller can still be running after
 // the worker entry point has been upgraded.
 pub(super) const CONTROLLER_CAPABILITY: &str = "controller_cancellation";
+pub(super) const COMPLETION_VERIFIED_MS: &str = "completion_verified_ms";
 pub(super) const STOP_REASON: &str = "stop_reason";
 const POLL: Duration = Duration::from_millis(100);
 const TERM_GRACE: Duration = Duration::from_millis(500);

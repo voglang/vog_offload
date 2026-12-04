@@ -288,6 +288,7 @@ fn request_fields(request: &Value) -> Result<&str, String> {
         | "cancel"
         | "discard-snapshot"
         | "discard-failed-snapshot"
+        | "discard-incomplete-snapshot"
         | "collect-snapshot"
         | "collect" => &["id"],
         "stage" => &["id", "topic", "reason", "requested_by", "input"],
@@ -877,6 +878,10 @@ mod tests {
             request_fields(&json!({"v":1,"op":"discard-failed-snapshot","id":job})).unwrap(),
             "discard-failed-snapshot"
         );
+        assert_eq!(
+            request_fields(&json!({"v":1,"op":"discard-incomplete-snapshot","id":job})).unwrap(),
+            "discard-incomplete-snapshot"
+        );
         for (host, request, diagnostic) in [
             ("other", json!({"v":1,"op":"check"}), "host mismatch"),
             (HOST, json!({"v":2,"op":"check"}), "version"),
@@ -896,6 +901,11 @@ mod tests {
                 HOST,
                 json!({"v":1,"op":"discard-snapshot","id":job,"failed":true}),
                 "failed",
+            ),
+            (
+                HOST,
+                json!({"v":1,"op":"discard-incomplete-snapshot","id":job,"incomplete_absent":["result"]}),
+                "incomplete_absent",
             ),
         ] {
             assert!(exchange(host, &request, None::<SendBody>, &route, command)

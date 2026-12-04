@@ -922,6 +922,7 @@ controller_status() {
                 "$installed_binary" __check-standard-native-toolchain >/dev/null 2>&1 &&
                 "$installed_binary" __check-job-lifecycle-recovery >/dev/null 2>&1 &&
                 "$installed_binary" __check-discard-failed-snapshot >/dev/null 2>&1 &&
+                "$installed_binary" __check-discard-incomplete-snapshot >/dev/null 2>&1 &&
                 "$installed_binary" __check-proof-room >/dev/null 2>&1 &&
                 "$installed_binary" __check-proof-runtime-extraction >/dev/null 2>&1 &&
                 "$installed_binary" __check-proof-tool-text-results >/dev/null 2>&1 &&
@@ -1584,6 +1585,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support the updated job lifecycle'
     "$stage/voff" __check-discard-failed-snapshot >/dev/null 2>&1 ||
         fail 'the supplied controller does not support discarding failed snapshots'
+    "$stage/voff" __check-discard-incomplete-snapshot >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support discarding incomplete snapshots'
     "$stage/voff" __check-proof-room >/dev/null 2>&1 ||
         fail 'the supplied controller does not support Claude proof rooms'
     "$stage/voff" __check-proof-runtime-extraction >/dev/null 2>&1 ||

@@ -1,10 +1,14 @@
 use super::{
-    check_identity, public_job, relay, request, resolve_config, result, rpc, ssh_command,
-    ssh_failure, valid_id, Configured, Route,
+    check_identity, job_command, public_job, relay, request, resolve_config, result, rpc,
+    ssh_command, ssh_failure, valid_id, Configured, Route,
 };
 use crate::{
     digest,
-    snapshot::{known_failed_outcome, prepare, write_files, Manifest, MAX_FILES, MAX_TOTAL_BYTES},
+    snapshot::{
+        incomplete_output_paths, known_failed_outcome, prepare, successful_standard_outcome,
+        write_files, Manifest, DISCARDED_INCOMPLETE, INCOMPLETE_ABSENT, INCOMPLETE_PRESENT,
+        MAX_FILES, MAX_TOTAL_BYTES,
+    },
 };
 use serde_json::{json, Value};
 use std::{
@@ -15,7 +19,27 @@ use std::{
 };
 
 const REPLY_LIMIT: usize = 16 * 1024;
+// The receipt carries the exec request's output paths and a second copy split
+// between the present and absent lists, plus job metadata.
+const INCOMPLETE_REPLY_LIMIT: usize = 2 * crate::WORKER_REQUEST_LIMIT + REPLY_LIMIT;
 const DIAGNOSTIC_LIMIT: usize = 2 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Discard {
+    Ordinary,
+    Failed,
+    Incomplete,
+}
+
+impl Discard {
+    fn arguments(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ordinary => ("discard-snapshot", ""),
+            Self::Failed => ("discard-failed-snapshot", " --failed"),
+            Self::Incomplete => ("discard-incomplete-snapshot", " --incomplete"),
+        }
+    }
+}
 
 pub(crate) struct StageRequest<'a> {
     pub(crate) id: &'a str,
@@ -340,12 +364,40 @@ fn stage_prepared(
     )
 }
 
+pub(super) fn incomplete_discard_evidence(value: &Value) -> Result<bool, String> {
+    let fields = [DISCARDED_INCOMPLETE, INCOMPLETE_PRESENT, INCOMPLETE_ABSENT];
+    if fields.iter().all(|field| value[*field].is_null()) {
+        return Ok(false);
+    }
+    let invalid = "worker acknowledgment has invalid incomplete snapshot discard evidence";
+    let clean_time = value["state"] == "cleaning" || value["cleaned_ms"].is_u64();
+    if value[DISCARDED_INCOMPLETE] != true
+        || !matches!(value["state"].as_str(), Some("cleaning" | "cleaned"))
+        || !clean_time
+        || !successful_standard_outcome(value)
+        || [
+            "discarded_failed",
+            "digest",
+            "output_manifest_sha256",
+            "collected_ms",
+            crate::snapshot::OUTPUT_SEALED_MS,
+            crate::snapshot::COLLECTION_VERIFIED_MS,
+        ]
+        .iter()
+        .any(|field| !value[*field].is_null())
+    {
+        return Err(invalid.into());
+    }
+    incomplete_output_paths(value).map_err(|error| format!("{invalid}: {error}"))?;
+    Ok(true)
+}
+
 fn discarded_view(
     value: &Value,
     route: &Route,
     submitter: &str,
     id: &str,
-    failed: bool,
+    mode: Discard,
 ) -> Result<Value, String> {
     let view = public_job(value, route, submitter, Some(id))?;
     let valid_sha256 = |text: &str| {
@@ -382,7 +434,17 @@ fn discarded_view(
     {
         return Err("worker acknowledgment does not describe a discarded snapshot".into());
     }
-    if failed {
+    if mode == Discard::Incomplete {
+        if view[DISCARDED_INCOMPLETE] != true {
+            return Err(
+                "worker acknowledgment does not describe an incomplete snapshot discard".into(),
+            );
+        }
+    } else if !value[DISCARDED_INCOMPLETE].is_null() {
+        return Err(
+            "worker acknowledged an incomplete snapshot discard without --incomplete".into(),
+        );
+    } else if mode == Discard::Failed {
         let known_outcome = if crate::prover_status::has_timeout_handback(value) {
             crate::prover_status::failed_unsealed_timeout(value)
         } else if crate::job_deadline::has_stop_evidence(value) {
@@ -419,21 +481,28 @@ pub(crate) fn discard(
     config: Option<&Path>,
     host: Option<&str>,
     id: &str,
-    failed: bool,
+    mode: Discard,
 ) -> Result<(), String> {
     validate_id(id)?;
-    let (route, submitter) = authenticated_route(config, host)?;
-    let operation = if failed {
-        "discard-failed-snapshot"
-    } else {
-        "discard-snapshot"
-    };
-    let value = result(rpc(
-        &mut request,
+    let Configured { route, host, .. } = resolve_config(config, host)?;
+    let submitter = authenticated_submitter(&route, &mut ssh_command)?;
+    let (operation, flag) = mode.arguments();
+    let response = rpc(
+        &mut |route, header| {
+            if mode == Discard::Incomplete {
+                control_request(route, header, INCOMPLETE_REPLY_LIMIT, &mut ssh_command)
+            } else {
+                request(route, header)
+            }
+        },
         &route,
         json!({"v":1, "op":operation, "id":id}),
-    )?)?;
-    let view = discarded_view(&value, &route, &submitter, id, failed)?;
+    )
+    .map_err(|error| {
+        let retry = job_command("discard", id, &host, config, &route);
+        format!("{error}. To retry the same discard, run {retry}{flag}")
+    })?;
+    let view = discarded_view(&result(response)?, &route, &submitter, id, mode)?;
     println!("{view}");
     Ok(())
 }
@@ -455,6 +524,58 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_discard_acknowledgment_requires_success_and_a_complete_partition() {
+        let route = Route {
+            ssh_alias: "fixture".into(),
+            ssh_config: None,
+            worker: "worker-fixture".into(),
+            account: "worker-account".into(),
+            relay: None,
+            nono: None,
+        };
+        let receipt = json!({
+            "worker":route.worker,"account":route.account,"submitter":SUBMITTER,
+            "id":ID,"kind":"snapshot","state":"cleaned","manifest_sha256":"a".repeat(64),
+            "file_count":1,"snapshot_bytes":8,"cleaned_ms":4,"topic":"fixture",
+            "reason":"declared output missing","mode":"standard","exit_code":0,"signal":null,
+            "invocations":1,"started_ms":1,"finished_ms":2,
+            "discarded_incomplete":true,"outputs":["present.txt","missing.txt","other.log"],
+            "incomplete_present":["other.log","present.txt"],"incomplete_absent":["missing.txt"],
+        });
+        let view =
+            |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, Discard::Incomplete);
+        let accepted = view(&receipt).unwrap();
+        for field in [DISCARDED_INCOMPLETE, INCOMPLETE_PRESENT, INCOMPLETE_ABSENT] {
+            assert_eq!(accepted[field], receipt[field]);
+        }
+        for mode in [Discard::Ordinary, Discard::Failed] {
+            assert!(discarded_view(&receipt, &route, SUBMITTER, ID, mode).is_err());
+        }
+        for (field, value) in [
+            ("state", json!("cleaning")),
+            ("mode", json!("llm")),
+            ("exit_code", json!(42)),
+            ("signal", json!(9)),
+            ("invocations", json!(2)),
+            ("finished_ms", Value::Null),
+            ("cancel_requested_ms", json!(2)),
+            ("output_manifest_sha256", json!("b".repeat(64))),
+            ("output_sealed_ms", json!(3)),
+            ("discarded_failed", json!(true)),
+            (DISCARDED_INCOMPLETE, json!("true")),
+            (INCOMPLETE_ABSENT, json!([])),
+            (INCOMPLETE_ABSENT, json!(["other.log"])),
+            (INCOMPLETE_ABSENT, json!(["missing.txt", "missing.txt"])),
+            (INCOMPLETE_PRESENT, json!(["present.txt", "other.log"])),
+            (INCOMPLETE_PRESENT, json!(["other.log", "../present.txt"])),
+        ] {
+            let mut corrupted = receipt.clone();
+            corrupted[field] = value;
+            assert!(view(&corrupted).is_err(), "{field}: {corrupted}");
+        }
+    }
+
+    #[test]
     fn failed_discard_acknowledgment_requires_explicit_uncollected_failure() {
         let route = Route {
             ssh_alias: "fixture".into(),
@@ -471,12 +592,13 @@ mod tests {
             "reason":"exit failure","exit_code":7,"signal":null,"discarded_failed":true,
             "diagnostic":"private failure detail"
         });
-        let view = |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, true);
+        let view =
+            |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, Discard::Failed);
         let accepted = view(&receipt).unwrap();
         assert_eq!(accepted["discarded_failed"], true);
         assert_eq!(accepted["exit_code"], 7);
         assert!(accepted.get("diagnostic").is_none());
-        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, Discard::Ordinary).is_err());
 
         for (field, replacement) in [
             ("discarded_failed", json!(false)),
@@ -526,11 +648,11 @@ mod tests {
             "discarded_failed":true,"finished_ms":1,"not_started_reason":"launcher_changed",
             "diagnostic":"synthetic-private path"
         });
-        let view = discarded_view(&receipt, &route, SUBMITTER, ID, true).unwrap();
+        let view = discarded_view(&receipt, &route, SUBMITTER, ID, Discard::Failed).unwrap();
         assert_eq!(view["not_started_reason"], "launcher_changed");
         assert_eq!(view["finished_ms"], 1);
         assert!(!view.to_string().contains("synthetic-private"));
-        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, Discard::Ordinary).is_err());
         for (field, replacement) in [
             ("not_started_reason", json!("synthetic-private code")),
             ("finished_ms", Value::Null),
@@ -540,7 +662,7 @@ mod tests {
             let mut invalid = receipt.clone();
             invalid[field] = replacement;
             assert!(
-                discarded_view(&invalid, &route, SUBMITTER, ID, true).is_err(),
+                discarded_view(&invalid, &route, SUBMITTER, ID, Discard::Failed).is_err(),
                 "{field}"
             );
         }
@@ -565,12 +687,13 @@ mod tests {
             "proof_room":true,"prover_timeout_seconds":1,"stop_reason":"prover_timeout",
             "prover_stop_verified_ms":2,"prover_outputs_seal_failed":true,
         });
-        let view = |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, true);
+        let view =
+            |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, Discard::Failed);
         let accepted = view(&receipt).unwrap();
         assert_eq!(accepted["stop_reason"], "prover_timeout");
         assert_eq!(accepted["prover_stop_verified_ms"], 2);
         assert_eq!(accepted["prover_outputs_seal_failed"], true);
-        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, Discard::Ordinary).is_err());
         for (field, replacement) in [
             ("stop_reason", json!("timeout")),
             ("prover_stop_verified_ms", Value::Null),
@@ -613,12 +736,13 @@ mod tests {
             "discarded_failed":true,"started_ms":1,"timeout_expired_ms":2,"finished_ms":3,
             "timeout_seconds":1,"stop_reason":"timeout","mode":"standard",
         });
-        let view = |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, true);
+        let view =
+            |receipt: &Value| discarded_view(receipt, &route, SUBMITTER, ID, Discard::Failed);
         let accepted = view(&receipt).unwrap();
         assert_eq!(accepted["stop_reason"], "timeout");
         assert_eq!(accepted["timeout_expired_ms"], 2);
         assert_eq!(accepted["exit_code"], 0);
-        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, false).is_err());
+        assert!(discarded_view(&receipt, &route, SUBMITTER, ID, Discard::Ordinary).is_err());
         for (field, replacement) in [
             ("stop_reason", json!("unexpected")),
             ("timeout_seconds", json!(0)),
@@ -643,7 +767,8 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("discarded_failed");
         assert!(view(&legacy).is_err());
         assert_eq!(
-            discarded_view(&legacy, &route, SUBMITTER, ID, false).unwrap()["stop_reason"],
+            discarded_view(&legacy, &route, SUBMITTER, ID, Discard::Ordinary).unwrap()
+                ["stop_reason"],
             "timeout"
         );
     }
@@ -772,7 +897,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            discarded_view(&cleaned, &route, SUBMITTER, ID, false).unwrap()["manifest_sha256"],
+            discarded_view(&cleaned, &route, SUBMITTER, ID, Discard::Ordinary).unwrap()
+                ["manifest_sha256"],
             hash
         );
         assert!(result(send()).unwrap_err().contains("discarded"));

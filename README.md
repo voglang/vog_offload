@@ -47,6 +47,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff cancel JOB_ID` | Stop your staged or running job and print the current receipt. |
 | Submitter | `voff discard JOB_ID` | Remove a staged or manually cancelled snapshot and retain its receipt. |
 | Submitter | `voff discard JOB_ID --failed` | Permanently remove a failed snapshot’s workspace and uncollected outputs. Keep its receipt and logs. |
+| Submitter | `voff discard JOB_ID --incomplete` | Release a successful STANDARD job’s workspace when a required output is missing. Permanently removes the files in that workspace. |
 | Submitter | `voff watch [--after CURSOR]` | Read one page of job events for the paired submitter. |
 | Submitter | `voff logs JOB_ID` | Read the job’s recent stdout and stderr through the paired worker connection. |
 | Submitter | `voff smoke` | Run the full smoke suite on the selected worker. |
@@ -243,9 +244,29 @@ administrator can locate its workspace and control directory with
 that a tool child stopped. Keep any inspection copy separate from a
 verified handback.
 
-If a STANDARD job exits zero with a missing declared output, retrieve
-the other declared files you need. The CLI currently retains that
-unsealed workspace even after retrieval.
+### Release a successful job with missing outputs
+
+For a STANDARD job that exits zero on a 0.2.3 or newer controller,
+`voff collect` reports which declared files exist if any are missing.
+Retrieve each file you want to keep into a fresh destination.
+
+Suppose the job produced `report.md` and omitted `result.json`. Save the report first.
+
+```sh
+voff retrieve "$JOB_ID" report.md --dest ./saved-report --host FGX
+```
+
+Once you have what you need, the submitting owner can release the
+workspace. This permanently deletes the files still in that workspace.
+
+```sh
+voff discard "$JOB_ID" --incomplete --host FGX
+```
+
+The receipt preserves exit code zero and lists the present and absent
+paths at disposal. After a lost reply, repeat the same discard command.
+Older completed jobs lack the shutdown evidence this operation requires.
+You can still retrieve their individual declared files.
 
 If handback reports an unsafe workspace directory, inspect it on the
 worker. voff can restore an inactive, identity-matched root to `0700`

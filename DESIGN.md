@@ -439,6 +439,12 @@ jobs before using this approach in a paid run.
   was interrupted. A discard of a failed job records its intent before
   removing files. Retrying that intent preserves the original outcome,
   receipt, logs and watch history.
+- When a STANDARD command exits zero but omits a required output, the
+  owner can retrieve individual files and explicitly abandon the
+  unsealed workspace with `voff discard JOB_ID --incomplete`. The
+  worker verifies the outcome and missing paths, records the disposition
+  before deletion, and preserves the exit status and both path lists.
+  A complete or sealed handback still requires verified collection.
 - The owner can use the same explicit discard after a cancelled proof
   room's verified prover timeout if the cutoff output seal failed, no
   seal was committed and the execution lease is idle. The owner can

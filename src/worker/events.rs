@@ -7,7 +7,7 @@ use crate::job_deadline;
 use crate::job_timing;
 use crate::not_started::Reason as NotStarted;
 use crate::prover_status::ProverStatus;
-use crate::snapshot::{COLLECTION_VERIFIED_MS, OUTPUT_SEALED_MS};
+use crate::snapshot::{COLLECTION_VERIFIED_MS, DISCARDED_INCOMPLETE, OUTPUT_SEALED_MS};
 use crate::uncertainty::Reason as Uncertainty;
 use crate::watch::MAX_EVENTS_PER_PAGE;
 use serde::{Deserialize, Serialize};
@@ -237,6 +237,7 @@ impl Stream {
             },
             not_started_reason,
             finished_ms: not_started_reason.and(receipt["finished_ms"].as_u64()),
+            discarded_incomplete: (receipt[DISCARDED_INCOMPLETE] == true).then_some(true),
             collected: reported_collection(receipt),
             output_sealed_ms: receipt[OUTPUT_SEALED_MS].as_u64(),
             collection_verified_ms: receipt[COLLECTION_VERIFIED_MS].as_u64(),
@@ -323,6 +324,8 @@ struct Event {
     not_started_reason: Option<NotStarted>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finished_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discarded_incomplete: Option<bool>,
     collected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sealed_ms: Option<u64>,
@@ -342,6 +345,7 @@ impl Event {
             && self.timing == timing::evidence(receipt)
             && self.stop_reason == cancel::StopReason::read(receipt)
             && self.not_started_reason == NotStarted::verified_receipt(receipt)
+            && (self.discarded_incomplete == Some(true)) == (receipt[DISCARDED_INCOMPLETE] == true)
             && (self.not_started_reason.is_none()
                 || self.finished_ms == receipt["finished_ms"].as_u64())
             && (self.state == State::Uncertain
@@ -372,6 +376,9 @@ impl Event {
         }
         if let Some(verified_ms) = self.collection_verified_ms {
             view[COLLECTION_VERIFIED_MS] = json!(verified_ms);
+        }
+        if self.discarded_incomplete == Some(true) {
+            view[DISCARDED_INCOMPLETE] = json!(true);
         }
         if let Some(started_ms) = self.started_ms {
             view["started_ms"] = json!(started_ms);
