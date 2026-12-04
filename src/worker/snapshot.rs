@@ -158,7 +158,11 @@ fn remove_promoted_workspace(path: &Path, reservation: &Reservation) -> Result<(
     Ok(())
 }
 
-fn open_inactive_promotion(path: &Path, reservation: &Reservation) -> Result<Option<File>, String> {
+fn open_promotion(
+    path: &Path,
+    reservation: &Reservation,
+    repair_permissions: bool,
+) -> Result<Option<File>, String> {
     let directory = match open_resolved_root(path) {
         Ok(directory) => directory,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -180,7 +184,7 @@ fn open_inactive_promotion(path: &Path, reservation: &Reservation) -> Result<Opt
     {
         return Err(format!("unsafe private directory: {}", path.display()));
     }
-    if shared_access {
+    if repair_permissions && shared_access {
         directory
             .set_permissions(Permissions::from_mode(0o700))
             .map_err(err)?;
@@ -189,7 +193,7 @@ fn open_inactive_promotion(path: &Path, reservation: &Reservation) -> Result<Opt
 }
 
 fn remove_inactive_promotion(path: &Path, reservation: &Reservation) -> Result<(), String> {
-    if let Some(_directory) = open_inactive_promotion(path, reservation)? {
+    if let Some(_directory) = open_promotion(path, reservation, true)? {
         remove_promoted_workspace(path, reservation)?;
     }
     Ok(())
@@ -236,7 +240,21 @@ pub(super) fn open_inactive_workspace(
     if reservation.discard_ms.is_some() && !job_deadline::verified_stop(receipt) {
         return Err("conflict: snapshot has been discarded".into());
     }
-    open_inactive_promotion(&config.workspace(id), &reservation)?
+    open_promotion(&config.workspace(id), &reservation, true)?
+        .ok_or_else(|| "snapshot workspace is missing".into())
+}
+
+// A surviving workload may still use this workspace, so keep its mode as found.
+pub(super) fn open_diagnostic_workspace(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+) -> Result<File, String> {
+    let reservation = checked_reservation(config, submitter, id)?;
+    if reservation.discard_ms.is_some() {
+        return Err("conflict: snapshot has been discarded".into());
+    }
+    open_promotion(&config.workspace(id), &reservation, false)?
         .ok_or_else(|| "snapshot workspace is missing".into())
 }
 

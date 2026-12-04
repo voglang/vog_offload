@@ -11,9 +11,9 @@ use crate::prover_status::{OUTPUTS_RECOVERY_STARTED_MS, OUTPUTS_SEALED_MS, OUTPU
 use crate::snapshot::{
     open_optional_regular, open_regular, open_root, prepare, validate_manifest, validate_paths,
     Entry, Manifest, OutputManifest, COLLECTION_ACK_REQUIRED, COLLECTION_VERIFIED_MS,
-    MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK,
+    MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK, OUTPUT_SEALED_MS,
 };
-use crate::WORKER_REQUEST_LIMIT;
+use crate::{uncertainty, WORKER_REQUEST_LIMIT};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1022,14 +1022,53 @@ pub(crate) fn retrieve(
     id: &str,
     path: &str,
     destination: &Path,
+    diagnostic: bool,
 ) -> Result<(), String> {
     validate_id(id)?;
     validate_paths(&[path.to_owned()])?;
     let destination = Destination::open(destination)?;
     let (route, submitter) = authenticated_route(config, host)?;
-    let view = retrieve_on(&route, &submitter, id, path, &destination, &mut ssh_command)?;
+    let view = retrieve_on(
+        &route,
+        &submitter,
+        id,
+        path,
+        &destination,
+        diagnostic,
+        &mut ssh_command,
+    )?;
     writeln!(io::stdout().lock(), "{view}")
         .map_err(|error| format!("write retrieval receipt: {error}"))
+}
+
+fn check_retrieval_provenance(value: &Value, diagnostic: bool) -> Result<(), String> {
+    if diagnostic {
+        if value["diagnostic_copy"] != true
+            || value["state"] != "uncertain"
+            || value[uncertainty::FIELD] != json!(uncertainty::Reason::ControllerLeaseLost)
+            || value.get("exit_code") != Some(&Value::Null)
+            || value.get("signal") != Some(&Value::Null)
+            || [
+                "stop_reason",
+                "manifest_sha256",
+                "output_manifest_sha256",
+                OUTPUT_SEALED_MS,
+                OUTPUTS_SEALED_MS,
+                "collected_ms",
+                COLLECTION_VERIFIED_MS,
+                COLLECTION_ACK_REQUIRED,
+            ]
+            .iter()
+            .any(|field| !value[*field].is_null())
+        {
+            return Err("worker returned invalid provenance for diagnostic retrieval".into());
+        }
+    } else if !value["diagnostic_copy"].is_null() || !value[uncertainty::FIELD].is_null() {
+        return Err(
+            "worker returned unexpected diagnostic provenance for ordinary retrieval".into(),
+        );
+    }
+    Ok(())
 }
 
 fn retrieved_file(
@@ -1038,26 +1077,30 @@ fn retrieved_file(
     submitter: &str,
     id: &str,
     path: &str,
+    diagnostic: bool,
 ) -> Result<Manifest, String> {
     check_identity(value, route, Some(submitter))?;
     if value["id"].as_str() != Some(id) {
         return Err("worker returned a different job ID".into());
     }
-    match (value["state"].as_str(), &value["stop_reason"]) {
-        (Some("completed" | "cancelled"), Value::Null) => {}
-        (Some("cancelled"), reason) if reason == "timeout" || reason == "prover_timeout" => {}
-        _ => return Err("worker returned an invalid terminal state for retrieval".into()),
-    }
-    let code = &value["exit_code"];
-    let signal = &value["signal"];
-    if !(code.is_null() || code.as_u64().is_some_and(|code| code <= 255))
-        || !(signal.is_null()
-            || signal
-                .as_u64()
-                .is_some_and(|signal| (1..=127).contains(&signal)))
-        || (!code.is_null() && !signal.is_null())
-    {
-        return Err("worker returned an invalid native outcome for retrieval".into());
+    check_retrieval_provenance(value, diagnostic)?;
+    if !diagnostic {
+        match (value["state"].as_str(), &value["stop_reason"]) {
+            (Some("completed" | "cancelled"), Value::Null) => {}
+            (Some("cancelled"), reason) if reason == "timeout" || reason == "prover_timeout" => {}
+            _ => return Err("worker returned an invalid terminal state for retrieval".into()),
+        }
+        let code = &value["exit_code"];
+        let signal = &value["signal"];
+        if !(code.is_null() || code.as_u64().is_some_and(|code| code <= 255))
+            || !(signal.is_null()
+                || signal
+                    .as_u64()
+                    .is_some_and(|signal| (1..=127).contains(&signal)))
+            || (!code.is_null() && !signal.is_null())
+        {
+            return Err("worker returned an invalid native outcome for retrieval".into());
+        }
     }
     let file = Entry::deserialize(&value["file"]).map_err(|_| "invalid retrieved file entry")?;
     if file.path != path {
@@ -1074,6 +1117,7 @@ fn retrieved_chunk(
     submitter: &str,
     request: &Value,
     length: usize,
+    diagnostic: bool,
 ) -> Result<Vec<u8>, String> {
     check_identity(value, route, Some(submitter))?;
     if value["id"] != request["id"]
@@ -1082,6 +1126,7 @@ fn retrieved_chunk(
     {
         return Err("worker output chunk does not match the requested job, file, or offset".into());
     }
+    check_retrieval_provenance(value, diagnostic)?;
     decode_output_chunk(value, length)
 }
 
@@ -1091,24 +1136,31 @@ pub(super) fn retrieve_on(
     id: &str,
     path: &str,
     destination: &Destination,
+    diagnostic: bool,
     command: &mut impl FnMut(&Route) -> Command,
 ) -> Result<Value, String> {
+    let (inspect, read) = if diagnostic {
+        ("inspect-diagnostic-output", "read-diagnostic-output-file")
+    } else {
+        ("inspect-output", "read-output-file")
+    };
     let value = control(
         route,
-        json!({"v":1,"op":"inspect-output","id":id,"path":path}),
+        json!({"v":1,"op":inspect,"id":id,"path":path}),
         VIEW_LIMIT,
         command,
     )?;
-    let manifest = retrieved_file(&value, route, submitter, id, path)?;
+    let manifest = retrieved_file(&value, route, submitter, id, path, diagnostic)?;
     verify_or_create(destination, &manifest, &[], |entry, offset, length| {
-        let request = json!({"v":1,"op":"read-output-file","id":id,"path":entry.path,"offset":offset,"limit":length});
+        let request =
+            json!({"v":1,"op":read,"id":id,"path":entry.path,"offset":offset,"limit":length});
         let value = control(
             route,
             request.clone(),
             MAX_OUTPUT_CHUNK * 2 + VIEW_LIMIT,
             command,
         )?;
-        retrieved_chunk(&value, route, submitter, &request, length)
+        retrieved_chunk(&value, route, submitter, &request, length, diagnostic)
     })?;
     let entry = &manifest.files[0];
     let mut view = json!({
@@ -1117,6 +1169,10 @@ pub(super) fn retrieve_on(
         "path":entry.path, "size":entry.size, "sha256":entry.sha256, "executable":entry.executable,
         "destination":destination.path,
     });
+    if diagnostic {
+        view["diagnostic_copy"] = value["diagnostic_copy"].clone();
+        view[uncertainty::FIELD] = value[uncertainty::FIELD].clone();
+    }
     if let Some(reason) = value["stop_reason"].as_str() {
         view["stop_reason"] = json!(reason);
     }
@@ -1151,6 +1207,23 @@ mod tests {
             relay: None,
             nono: None,
         }
+    }
+
+    fn worker_reply(op: &str, reply: Option<Value>) -> Command {
+        let wire = reply.map(|result| json!({"v":1,"ok":true,"result":result}).to_string());
+        let mut process = Command::new("/bin/sh");
+        process
+            .args([
+                "-c",
+                "read -r request && case \"$request\" in *\"$1\"*) printf '%s' \"$2\";; *) exit 81;; esac",
+                "fixture",
+                &format!("\"op\":\"{op}\""),
+                wire.as_deref().unwrap_or_default(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        process
     }
 
     #[test]
@@ -1192,20 +1265,7 @@ mod tests {
                     b"done"
                 );
             }
-            let wire = reply.map(|result| json!({"v":1,"ok":true,"result":result}).to_string());
-            let mut process = Command::new("/bin/sh");
-            process
-                .args([
-                    "-c",
-                    "read -r request && case \"$request\" in *\"$1\"*) printf '%s' \"$2\";; *) exit 81;; esac",
-                    "fixture",
-                    &format!("\"op\":\"{op}\""),
-                    wire.as_deref().unwrap_or_default(),
-                ])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            process
+            worker_reply(op, reply)
         };
         let lost = collect_on(&route, "submitter", ID, &destination, &mut command).unwrap_err();
         assert!(
@@ -1215,6 +1275,65 @@ mod tests {
         let recovered = collect_on(&route, "submitter", ID, &destination, &mut command).unwrap();
         assert_eq!(recovered[COLLECTION_VERIFIED_MS], 123);
         assert_eq!(recovered["manifest_sha256"], hash);
+        assert!(calls.next().is_none());
+    }
+
+    #[test]
+    fn diagnostic_retrieval_verifies_the_inspected_bytes_before_publishing() {
+        let temp = Temp::new();
+        let route = fixture_route();
+        let destination = Destination::open(&temp.0.join("diagnostic copy")).unwrap();
+        let source = manifest(b"done");
+        let file = &source.files[0];
+        let path = &file.path;
+        let provenance = json!({
+            "id":ID,"worker":"worker","account":"account","submitter":"submitter",
+            "diagnostic_copy":true,"state":"uncertain","uncertainty_reason":"controller_lease_lost",
+            "exit_code":null,"signal":null,
+        });
+        let mut inspected = provenance.clone();
+        inspected["file"] = json!(file);
+        let mut chunk = provenance.clone();
+        chunk["path"] = json!(path);
+        chunk["offset"] = json!(0);
+        chunk["data_hex"] = json!("646f6e65");
+        let mut changed = chunk.clone();
+        changed["data_hex"] = json!("6c617465");
+        let mut calls = [
+            ("inspect-diagnostic-output", inspected.clone()),
+            ("read-diagnostic-output-file", changed),
+            ("inspect-diagnostic-output", inspected.clone()),
+            ("read-diagnostic-output-file", chunk),
+            ("inspect-diagnostic-output", inspected),
+        ]
+        .into_iter();
+        let mut transfer = || {
+            retrieve_on(
+                &route,
+                "submitter",
+                ID,
+                path,
+                &destination,
+                true,
+                &mut |_| {
+                    let (operation, reply) = calls.next().expect("unexpected worker operation");
+                    worker_reply(operation, Some(reply))
+                },
+            )
+        };
+        let error = transfer().unwrap_err();
+        assert!(error.contains("collected output digest differs"), "{error}");
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
+        let receipt = transfer().unwrap();
+        let mut expected = provenance;
+        expected["path"] = json!(path);
+        expected["size"] = json!(4);
+        expected["sha256"] = json!(file.sha256);
+        expected["executable"] = json!(true);
+        expected["destination"] = json!(destination.path);
+        assert_eq!(receipt, expected);
+        assert_eq!(fs::read(destination.path.join(path)).unwrap(), b"done");
+        assert_eq!(transfer().unwrap(), receipt);
         assert!(calls.next().is_none());
     }
 
@@ -1533,7 +1652,7 @@ mod tests {
             "state":"cancelled", "exit_code":null, "signal":15, "stop_reason":"timeout",
             "file":source.files[0],
         });
-        let verify = |reply: &Value| retrieved_file(reply, &route, "submitter", ID, path);
+        let verify = |reply: &Value| retrieved_file(reply, &route, "submitter", ID, path, false);
         assert_eq!(verify(&reply).unwrap(), source);
         for (field, changed) in [
             ("id", json!("other")),
@@ -1563,7 +1682,7 @@ mod tests {
         reply["path"] = json!(path);
         reply["offset"] = json!(1);
         reply["data_hex"] = json!("ff");
-        let read = |reply: &Value| retrieved_chunk(reply, &route, "submitter", &request, 1);
+        let read = |reply: &Value| retrieved_chunk(reply, &route, "submitter", &request, 1, false);
         assert_eq!(read(&reply).unwrap(), [255]);
         for (field, changed) in [
             ("id", json!("other")),
@@ -1577,6 +1696,60 @@ mod tests {
             invalid[field] = changed;
             assert!(read(&invalid).is_err(), "accepted changed {field}");
         }
+    }
+
+    #[test]
+    fn diagnostic_retrieval_requires_provenance_on_inspection_and_each_chunk() {
+        let route = fixture_route();
+        let source = manifest(b"\xff");
+        let file = &source.files[0];
+        let request = json!({"id":ID,"path":file.path,"offset":0});
+        let reply = json!({
+            "id":ID, "worker":"worker", "account":"account", "submitter":"submitter",
+            "diagnostic_copy":true, "state":"uncertain", "uncertainty_reason":"controller_lease_lost",
+            "exit_code":null, "signal":null, "file":file,
+            "path":file.path, "offset":0, "data_hex":"ff",
+        });
+        let inspect =
+            |reply: &Value| retrieved_file(reply, &route, "submitter", ID, &file.path, true);
+        let read = |reply: &Value| retrieved_chunk(reply, &route, "submitter", &request, 1, true);
+        assert_eq!(inspect(&reply).unwrap(), source);
+        assert_eq!(read(&reply).unwrap(), [255]);
+        for (field, replacement) in [
+            ("worker", json!("another-worker")),
+            ("account", json!("another-account")),
+            ("submitter", json!("another-submitter")),
+            ("id", json!("another-job")),
+            ("diagnostic_copy", json!(false)),
+            ("diagnostic_copy", json!("true")),
+            ("state", json!("completed")),
+            ("uncertainty_reason", json!("controller_start_failed")),
+            ("exit_code", json!(0)),
+            ("signal", json!(15)),
+            ("stop_reason", json!("timeout")),
+            ("manifest_sha256", json!("a".repeat(64))),
+        ] {
+            let mut invalid = reply.clone();
+            invalid[field] = replacement;
+            assert!(inspect(&invalid).is_err(), "inspection accepted {field}");
+            assert!(read(&invalid).is_err(), "chunk accepted {field}");
+        }
+        for field in [
+            "diagnostic_copy",
+            "state",
+            "uncertainty_reason",
+            "exit_code",
+            "signal",
+        ] {
+            let mut invalid = reply.clone();
+            invalid.as_object_mut().unwrap().remove(field);
+            assert!(inspect(&invalid).is_err(), "inspection omitted {field}");
+            assert!(read(&invalid).is_err(), "chunk omitted {field}");
+        }
+        let mut ordinary = reply;
+        ordinary["state"] = json!("completed");
+        assert!(retrieved_file(&ordinary, &route, "submitter", ID, &file.path, false).is_err());
+        assert!(retrieved_chunk(&ordinary, &route, "submitter", &request, 1, false).is_err());
     }
 
     #[test]

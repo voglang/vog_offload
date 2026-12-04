@@ -930,6 +930,7 @@ controller_status() {
                 "$installed_binary" __check-prover-timeout >/dev/null 2>&1 &&
                 "$installed_binary" __check-proof-room-handback >/dev/null 2>&1 &&
                 "$installed_binary" __check-retrieve-output >/dev/null 2>&1 &&
+                "$installed_binary" __check-retrieve-diagnostic-output >/dev/null 2>&1 &&
                 "$installed_binary" __check-timing-sensitive >/dev/null 2>&1 &&
                 "$installed_binary" __check-not-started >/dev/null 2>&1 &&
                 "$installed_binary" __check-session-completion >/dev/null 2>&1; then
@@ -1601,6 +1602,8 @@ if [ "$binary_action" != retain ]; then
         fail 'the supplied controller does not support successful proof-room handback'
     "$stage/voff" __check-retrieve-output >/dev/null 2>&1 ||
         fail 'the supplied controller does not support individual output retrieval'
+    "$stage/voff" __check-retrieve-diagnostic-output >/dev/null 2>&1 ||
+        fail 'the supplied controller does not support diagnostic output retrieval'
     "$stage/voff" __check-timing-sensitive >/dev/null 2>&1 ||
         fail 'the supplied controller does not support timing-sensitive job receipts'
     "$stage/voff" __check-not-started >/dev/null 2>&1 ||

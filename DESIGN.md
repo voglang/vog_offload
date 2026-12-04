@@ -395,6 +395,14 @@ the worker reads the retained workspace. The submitter verifies the
 file's digest before publishing the local copy. Retrieval preserves the
 job outcome and collection history.
 
+For an uncertain snapshot whose controller lease was lost, its owner
+may explicitly request a diagnostic copy of one declared regular file.
+Read the identified workspace without repairing permissions. Verify the
+copied bytes against the inspected file digest before publishing them.
+The copy receipt identifies its provenance and preserves the unknown
+outcome. A later writer may change the source. Diagnostic retrieval
+grants no authority to clean or discard the workspace.
+
 During handback and removal, the worker restores its reserved workspace
 root to mode `0700` if the owner retains read, write and search permission
 and the root grants only extra read or search permission. The worker verifies

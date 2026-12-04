@@ -49,7 +49,7 @@ On the submitter
   voff exec JOB_ID [--host NAME] [--config CLIENT.json] --mode llm --provider claude --proof-room-qualification [--timeout-seconds N|none] --output RELPATH [--output RELPATH]...
   voff cancel JOB_ID [--host NAME] [--config CLIENT.json]
   voff collect JOB_ID --dest DIRECTORY [--host NAME] [--config CLIENT.json]
-  voff retrieve JOB_ID RELPATH --dest DIRECTORY [--host NAME] [--config CLIENT.json]
+  voff retrieve JOB_ID RELPATH [--diagnostic] --dest DIRECTORY [--host NAME] [--config CLIENT.json]
   voff clean JOB_ID --digest SHA256 [--host NAME] [--config CLIENT.json]
   voff smoke [lifecycle|isolation|watch|cancel|claude|glm|codex] [--host NAME] [--config CLIENT.json] [--resume RECEIPT]
   voff smoke cancel --provider claude|glm|codex [--host NAME] [--config CLIENT.json]
@@ -205,12 +205,15 @@ The destination parent must exist and be protected from other users' writes.
   voff collect 0123456789abcdef0123456789abcdef --dest ./outputs";
 
 const RETRIEVE_USAGE: &str = "\
-Usage: voff retrieve JOB_ID RELPATH --dest DIRECTORY [--host NAME] [--config CLIENT.json]
+Usage: voff retrieve JOB_ID RELPATH [--diagnostic] --dest DIRECTORY [--host NAME] [--config CLIENT.json]
 
 Verify one declared output from a completed or cancelled snapshot and save it
 at RELPATH under DIRECTORY. The destination parent must exist and be protected
 from other users' writes. An existing destination must match the requested file.
 The JSON receipt includes the native job outcome and the file SHA-256.
+Use --diagnostic when status reports uncertain with controller_lease_lost.
+The JSON receipt identifies the file as a diagnostic copy with an unknown job
+outcome. The workload may still be running.
 Use voff collect to obtain the manifest digest required for cleanup.
 
   voff retrieve 0123456789abcdef0123456789abcdef room/REPORT.md --dest ./report";
@@ -542,27 +545,48 @@ fn exec_job(id: &str, args: &[String]) -> Result<(), String> {
     client::execution::execute(config.map(Path::new), host, request)
 }
 
+struct OutputOptions<'a> {
+    config: Option<&'a Path>,
+    host: Option<&'a str>,
+    parameter: &'a str,
+    diagnostic: bool,
+}
+
 fn output_options<'a>(
     args: &'a [String],
     required: &str,
     usage: &str,
-) -> Result<(Option<&'a Path>, Option<&'a str>, &'a str), String> {
-    let (pairs, remainder) = args.as_chunks::<2>();
-    if let [flag] = remainder {
-        return Err(format!("{flag} needs a value\n{usage}"));
-    }
+    supports_diagnostic: bool,
+) -> Result<OutputOptions<'a>, String> {
     let (mut config, mut host, mut parameter) = (None, None, None);
-    for [flag, value] in pairs {
+    let mut diagnostic = false;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        if flag == "--diagnostic" && supports_diagnostic {
+            if diagnostic {
+                return Err("repeated --diagnostic".into());
+            }
+            diagnostic = true;
+            continue;
+        }
         let slot = match flag.as_str() {
             "--config" => &mut config,
             "--host" => &mut host,
             flag if flag == required => &mut parameter,
             _ => return Err(format!("unknown option {flag}\n{usage}")),
         };
+        let value = args
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value\n{usage}"))?;
         once(slot, value, flag)?;
     }
     let parameter = parameter.ok_or_else(|| format!("missing {required}\n{usage}"))?;
-    Ok((config.map(Path::new), host, parameter))
+    Ok(OutputOptions {
+        config: config.map(Path::new),
+        host,
+        parameter,
+        diagnostic,
+    })
 }
 
 fn submitter_serve(args: &[String]) -> Result<(), String> {
@@ -623,6 +647,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     | "__check-prover-timeout"
                     | "__check-proof-room-handback"
                     | "__check-retrieve-output"
+                    | "__check-retrieve-diagnostic-output"
                     | "__check-timing-sensitive"
                     | "__check-not-started"
                     | "__check-session-completion"
@@ -813,19 +838,36 @@ fn run(args: &[String]) -> Result<(), String> {
                 return match cmd.as_str() {
                     "exec" => exec_job(id, opts),
                     "collect" => {
-                        let (config, host, path) = output_options(opts, "--dest", usage)?;
-                        client::execution::collect(config, host, id, Path::new(path))
+                        let options = output_options(opts, "--dest", usage, false)?;
+                        client::execution::collect(
+                            options.config,
+                            options.host,
+                            id,
+                            Path::new(options.parameter),
+                        )
                     }
                     "retrieve" => {
                         let (path, opts) = opts
                             .split_first()
                             .ok_or_else(|| format!("missing RELPATH\n{usage}"))?;
-                        let (config, host, destination) = output_options(opts, "--dest", usage)?;
-                        client::execution::retrieve(config, host, id, path, Path::new(destination))
+                        let options = output_options(opts, "--dest", usage, true)?;
+                        client::execution::retrieve(
+                            options.config,
+                            options.host,
+                            id,
+                            path,
+                            Path::new(options.parameter),
+                            options.diagnostic,
+                        )
                     }
                     _ => {
-                        let (config, host, digest) = output_options(opts, "--digest", usage)?;
-                        client::execution::clean(config, host, id, digest)
+                        let options = output_options(opts, "--digest", usage, false)?;
+                        client::execution::clean(
+                            options.config,
+                            options.host,
+                            id,
+                            options.parameter,
+                        )
                     }
                 };
             }
@@ -906,9 +948,13 @@ mod tests {
 
     #[test]
     fn individual_output_retrieval_capability_probe_takes_no_arguments() {
-        let args = ["__check-retrieve-output".into()];
-        assert!(run(&args).is_ok());
-        assert!(run(&[args[0].clone(), "extra".into()]).is_err());
+        for probe in [
+            "__check-retrieve-output",
+            "__check-retrieve-diagnostic-output",
+        ] {
+            assert!(run(&[probe.into()]).is_ok());
+            assert!(run(&[probe.into(), "extra".into()]).is_err());
+        }
     }
 
     #[test]
@@ -1111,6 +1157,18 @@ mod tests {
             ),
             (vec!["retrieve", id], "missing RELPATH"),
             (vec!["retrieve", id, "result"], "missing --dest"),
+            (
+                vec!["retrieve", id, "result", "--diagnostic"],
+                "missing --dest",
+            ),
+            (
+                vec!["retrieve", id, "result", "--diagnostic", "--diagnostic"],
+                "repeated --diagnostic",
+            ),
+            (
+                vec!["collect", id, "--diagnostic", "--dest", "/missing"],
+                "unknown option --diagnostic",
+            ),
             (
                 vec!["retrieve", id, "../result", "--dest", "/missing"],
                 "invalid snapshot path",

@@ -878,6 +878,7 @@ impl Receipt {
             &target.id,
             PROGRESS,
             &destination,
+            false,
             command,
         )?;
         self.provider_progress = Some(retrieved);

@@ -314,8 +314,10 @@ fn request_fields(request: &Value) -> Result<&str, String> {
             crate::job_deadline::FIELD,
             crate::job_timing::FIELD,
         ],
-        "inspect-output" => &["id", "path"],
-        "read-output" | "read-output-file" => &["id", "path", "offset", "limit"],
+        "inspect-output" | "inspect-diagnostic-output" => &["id", "path"],
+        "read-output" | "read-output-file" | "read-diagnostic-output-file" => {
+            &["id", "path", "offset", "limit"]
+        }
         "clean-snapshot" | "verify-collection" => &["id", "manifest_sha256"],
         "clean" => &["id", "digest"],
         "release" => &["id", "primary"],
@@ -664,8 +666,10 @@ fn handle_request(
         .spawn()
         .map_err(|err| format!("start relay SSH: {err}"))?;
     let limit = match op {
-        "inspect-output" => super::execution::VIEW_LIMIT,
-        "read-output" | "read-output-file" => MAX_OUTPUT_CHUNK * 2 + 16 * 1024,
+        "inspect-output" | "inspect-diagnostic-output" => super::execution::VIEW_LIMIT,
+        "read-output" | "read-output-file" | "read-diagnostic-output-file" => {
+            MAX_OUTPUT_CHUNK * 2 + super::execution::VIEW_LIMIT
+        }
         _ => WORKER_REPLY_LIMIT,
     };
     let reply = ssh_reply(&mut child, stream, &header, upload, limit);
@@ -962,17 +966,22 @@ mod tests {
 
     #[test]
     fn relay_forwards_only_retrieval_request_fields() {
-        let mut request = json!({"v":1,"op":"inspect-output","id":"fixture","path":"one/output"});
-        assert_eq!(request_fields(&request).unwrap(), "inspect-output");
-        request["offset"] = json!(0);
-        assert!(request_fields(&request).unwrap_err().contains("offset"));
-        request["op"] = json!("read-output-file");
-        request["limit"] = json!(MAX_OUTPUT_CHUNK);
-        assert_eq!(request_fields(&request).unwrap(), "read-output-file");
-        request["manifest_sha256"] = json!("a".repeat(64));
-        assert!(request_fields(&request)
-            .unwrap_err()
-            .contains("manifest_sha256"));
+        for (inspect, read) in [
+            ("inspect-output", "read-output-file"),
+            ("inspect-diagnostic-output", "read-diagnostic-output-file"),
+        ] {
+            let mut request = json!({"v":1,"op":inspect,"id":"fixture","path":"one/output"});
+            assert_eq!(request_fields(&request).unwrap(), inspect);
+            request["offset"] = json!(0);
+            assert!(request_fields(&request).unwrap_err().contains("offset"));
+            request["op"] = json!(read);
+            request["limit"] = json!(MAX_OUTPUT_CHUNK);
+            assert_eq!(request_fields(&request).unwrap(), read);
+            request["manifest_sha256"] = json!("a".repeat(64));
+            assert!(request_fields(&request)
+                .unwrap_err()
+                .contains("manifest_sha256"));
+        }
     }
 
     #[test]

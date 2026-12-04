@@ -1,7 +1,7 @@
 use super::{
     cancel, collected, controlled_file, effective_uid, err, field, hex, lease_is_live, millis,
-    owned_receipt, private_dir, registry, remove_workspace, result, snapshot, stage_lock,
-    stage_lock_wait, stage_read_lock, sync_dir, Config,
+    owned_receipt, private_dir, probe_lease, registry, remove_workspace, result, snapshot,
+    stage_lock, stage_lock_wait, stage_read_lock, sync_dir, Config, LeaseStatus,
 };
 use crate::not_started;
 use crate::proof_room_dispatch::{self, ProofRoom};
@@ -18,6 +18,7 @@ use crate::snapshot::{
     OutputManifest, COLLECTION_ACK_REQUIRED, COLLECTION_VERIFIED_MS, DISCARDED_INCOMPLETE,
     INCOMPLETE_ABSENT, INCOMPLETE_PRESENT, MAX_MANIFEST_BYTES, MAX_OUTPUT_CHUNK, OUTPUT_SEALED_MS,
 };
+use crate::uncertainty::{self, Reason as Uncertainty};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
@@ -498,8 +499,8 @@ fn read_chunk(control: &Path, receipt: &Value, request: &Value) -> Result<Value,
     let path = field(request, "path")?;
     let index = sealed_output_index(&manifest, receipt, path)?;
     let entry = &manifest.files[index];
-    let mut view = file_chunk(receipt, request, path, entry.size, || {
-        sealed_payload(&root, index, entry)
+    let mut view = file_chunk(receipt, request, path, entry.size, |offset, bytes| {
+        read_file_chunk(&mut sealed_payload(&root, index, entry)?, offset, bytes)
     })?;
     view["manifest_sha256"] = json!(digest);
     Ok(view)
@@ -536,7 +537,7 @@ fn file_chunk(
     request: &Value,
     path: &str,
     size: u64,
-    open: impl FnOnce() -> Result<File, String>,
+    read: impl FnOnce(u64, &mut [u8]) -> Result<(), String>,
 ) -> Result<Value, String> {
     let offset = request["offset"]
         .as_u64()
@@ -549,12 +550,9 @@ fn file_chunk(
             .ok_or("invalid output chunk size limit")?,
         None => CHUNK_BYTES as u64,
     };
-    let mut file = open()?;
     let count = (size - offset).min(limit) as usize;
     let mut bytes = vec![0; count];
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| file.read_exact(&mut bytes))
-        .map_err(err)?;
+    read(offset, &mut bytes)?;
     let hex_digits = b"0123456789abcdef";
     let data_hex: String = bytes
         .into_iter()
@@ -570,6 +568,12 @@ fn file_chunk(
     view["offset"] = json!(offset);
     view["data_hex"] = json!(data_hex);
     Ok(view)
+}
+
+fn read_file_chunk(file: &mut File, offset: u64, bytes: &mut [u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(bytes))
+        .map_err(err)
 }
 
 fn retrieve(
@@ -594,6 +598,9 @@ fn retrieve(
         _ => false,
     };
     if !terminal || !receipt[crate::uncertainty::FIELD].is_null() {
+        if controller_lease_lost(receipt) {
+            return Err("job outcome is uncertain after controller lease loss. Use voff retrieve JOB_ID RELPATH --diagnostic --dest DIRECTORY to request a diagnostic copy".into());
+        }
         return Err("output retrieval requires a completed or cancelled snapshot with a known terminal state".into());
     }
     let path = field(request, "path")?;
@@ -609,8 +616,8 @@ fn retrieve(
         let index = sealed_output_index(&manifest, receipt, path)?;
         let entry = &manifest.files[index];
         if operation == "read-output-file" {
-            return file_chunk(receipt, request, path, entry.size, || {
-                sealed_payload(&root, index, entry)
+            return file_chunk(receipt, request, path, entry.size, |offset, bytes| {
+                read_file_chunk(&mut sealed_payload(&root, index, entry)?, offset, bytes)
             });
         }
         sealed_payload(&root, index, entry)?;
@@ -629,7 +636,7 @@ fn retrieve(
             return Err("output path is not declared for this job".into());
         }
         let source = snapshot::open_inactive_workspace(config, submitter, id, receipt)?;
-        let (file, metadata) = open_optional_regular(&source, path)
+        let (mut file, metadata) = open_optional_regular(&source, path)
             .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?
             .ok_or_else(|| format!("declared output {path:?} is absent"))?;
         if metadata.nlink() != 1 {
@@ -640,7 +647,9 @@ fn retrieve(
         let size = add_size(0, metadata.len())?;
         if operation == "read-output-file" {
             // The submitter verifies the assembled chunks against the inspected digest.
-            return file_chunk(receipt, request, path, size, || Ok(file));
+            return file_chunk(receipt, request, path, size, |offset, bytes| {
+                read_file_chunk(&mut file, offset, bytes)
+            });
         }
         let sha256 = read_file(file, &metadata, &mut [0; CHUNK_BYTES], &mut io::sink())
             .map_err(|error| format!("cannot inspect declared output {path:?}: {error}"))?;
@@ -659,6 +668,142 @@ fn retrieve(
         view[cancel::STOP_REASON] = reason.clone();
     }
     view["file"] = entry;
+    Ok(view)
+}
+
+fn controller_lease_lost(receipt: &Value) -> bool {
+    // Legacy classification uses the exact historical text. An explicit but
+    // unknown reason may be from a newer controller and must stay ineligible.
+    (receipt.get(uncertainty::FIELD).is_none()
+        || receipt[uncertainty::FIELD] == json!(Uncertainty::ControllerLeaseLost))
+        && Uncertainty::read(receipt) == Some(Uncertainty::ControllerLeaseLost)
+}
+
+fn check_diagnostic_evidence(config: &Config, id: &str, receipt: &Value) -> Result<(), String> {
+    if !controller_lease_lost(receipt) {
+        return Err(
+            "diagnostic copying requires an uncertain snapshot after controller lease loss".into(),
+        );
+    }
+    if [
+        "exit_code",
+        "signal",
+        "launcher_outcome",
+        "finished_ms",
+        "cleaned_ms",
+        DISCARDED_FAILED,
+        not_started::FIELD,
+        cancel::COMPLETION_VERIFIED_MS,
+        PROVER_STOP_VERIFIED_MS,
+        PROVER_OUTPUTS_SEAL_FAILED,
+        PROVER_OUTPUTS_RECOVERY_STARTED_MS,
+    ]
+    .into_iter()
+    .any(|field| !receipt[field].is_null())
+    {
+        return Err(
+            "diagnostic copying requires a snapshot with no recorded terminal outcome or disposal"
+                .into(),
+        );
+    }
+    let control = config.control(id);
+    if has_recorded_seal(receipt)
+        || snapshot::exists(&control.join(SEALED))?
+        || snapshot::exists(&control.join(INCOMING))?
+    {
+        return Err(
+            "diagnostic copying is unavailable when there is snapshot output seal evidence".into(),
+        );
+    }
+    if probe_lease(config, id)? == LeaseStatus::Live {
+        return Err("diagnostic copying is unavailable while the controller lease is live".into());
+    }
+    Ok(())
+}
+
+fn open_diagnostic_file(source: &File, path: &str) -> Result<(File, Metadata), String> {
+    let (file, metadata) = open_optional_regular(source, path)
+        .map_err(|error| format!("cannot open declared output {path:?}: {error}"))?
+        .ok_or_else(|| format!("declared output {path:?} is absent"))?;
+    if metadata.uid() != effective_uid() || metadata.nlink() != 1 {
+        return Err(format!(
+            "declared diagnostic output {path:?} has unsafe ownership or links"
+        ));
+    }
+    Ok((file, metadata))
+}
+
+fn same_diagnostic_file(before: &Metadata, after: &Metadata) -> bool {
+    after.is_file()
+        && before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.uid() == after.uid()
+        && before.gid() == after.gid()
+        && before.mode() == after.mode()
+        && before.nlink() == after.nlink()
+        && before.len() == after.len()
+        && (before.mtime(), before.mtime_nsec()) == (after.mtime(), after.mtime_nsec())
+        && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
+}
+
+fn retrieve_diagnostic(
+    config: &Config,
+    submitter: &str,
+    id: &str,
+    receipt: &Value,
+    request: &Value,
+    operation: &str,
+) -> Result<Value, String> {
+    check_diagnostic_evidence(config, id, receipt)?;
+    let path = field(request, "path")?;
+    if declared_paths(receipt)?
+        .binary_search_by(|entry| entry.as_str().cmp(path))
+        .is_err()
+    {
+        return Err("output path is not declared for this job".into());
+    }
+    let source = snapshot::open_diagnostic_workspace(config, submitter, id)?;
+    let source_mode = source.metadata().map_err(err)?.mode();
+    let (mut file, metadata) = open_diagnostic_file(&source, path)?;
+    let size = add_size(0, metadata.len())?;
+    let mut view = if operation == "read-diagnostic-output-file" {
+        file_chunk(receipt, request, path, size, |offset, bytes| {
+            read_file_chunk(&mut file, offset, bytes)
+        })?
+    } else {
+        let sha256 = read_file(
+            file.try_clone().map_err(err)?,
+            &metadata,
+            &mut [0; CHUNK_BYTES],
+            &mut io::sink(),
+        )
+        .map_err(|error| format!("cannot inspect declared output {path:?}: {error}"))?;
+        let mut view = identity(receipt);
+        view["file"] = json!(Entry {
+            path: path.into(),
+            size,
+            sha256,
+            executable: executable(&metadata),
+        });
+        view
+    };
+    // A workload may outlive its controller. Verify the descriptor and walk
+    // the path again before returning any bytes or a digest to the submitter.
+    let reopened = snapshot::open_diagnostic_workspace(config, submitter, id)?;
+    let (_, linked) = open_diagnostic_file(&reopened, path)?;
+    if reopened.metadata().map_err(err)?.mode() != source_mode
+        || !same_diagnostic_file(&metadata, &linked)
+        || !same_diagnostic_file(&metadata, &file.metadata().map_err(err)?)
+    {
+        return Err(format!(
+            "declared diagnostic output {path:?} changed while reading"
+        ));
+    }
+    view["diagnostic_copy"] = json!(true);
+    view["state"] = json!("uncertain");
+    view[uncertainty::FIELD] = json!(Uncertainty::ControllerLeaseLost);
+    view["exit_code"] = Value::Null;
+    view["signal"] = Value::Null;
     Ok(view)
 }
 
@@ -891,7 +1036,11 @@ pub(super) fn request(
     owned_receipt(config, submitter, id)?;
     let control = config.control(id);
     let operation = field(request, "op")?;
-    let read_only = matches!(operation, "inspect-output" | "read-output-file");
+    let diagnostic = matches!(
+        operation,
+        "inspect-diagnostic-output" | "read-diagnostic-output-file"
+    );
+    let read_only = diagnostic || matches!(operation, "inspect-output" | "read-output-file");
     let _job = if read_only {
         stage_read_lock(&control)?
     } else {
@@ -904,7 +1053,9 @@ pub(super) fn request(
     if operation != "discard-incomplete-snapshot" && has_incomplete_discard(&receipt) {
         return Err("incomplete snapshot discard requires voff discard JOB_ID --incomplete".into());
     }
-    if read_only {
+    if diagnostic {
+        return retrieve_diagnostic(config, submitter, id, &receipt, request, operation);
+    } else if read_only {
         return retrieve(config, submitter, id, &receipt, request, operation);
     }
     match operation {
@@ -1010,6 +1161,22 @@ mod tests {
 
     fn output_file_request(path: &str, offset: u64, limit: u64) -> Value {
         json!({"v":1,"op":"read-output-file","id":ID,"path":path,"offset":offset,"limit":limit})
+    }
+
+    fn diagnostic_requests(path: &str) -> [Value; 2] {
+        let mut inspect = inspect_request(path);
+        inspect["op"] = json!("inspect-diagnostic-output");
+        let mut chunk = output_file_request(path, 0, 8);
+        chunk["op"] = json!("read-diagnostic-output-file");
+        [inspect, chunk]
+    }
+
+    fn controller_loss_receipt(config: &Config) -> Value {
+        let mut receipt = owned_receipt(config, OWNER, ID).unwrap();
+        receipt["signal"] = Value::Null;
+        super::super::mark_uncertain(&mut receipt, Uncertainty::ControllerLeaseLost, None);
+        write_receipt(&config.control(ID), &receipt).unwrap();
+        receipt
     }
 
     fn clean_request(manifest: &Value) -> Value {
@@ -2842,6 +3009,163 @@ mod tests {
             .contains("terminal completed"));
         assert!(!config.control(ID).join(SEALED).exists());
         assert_eq!(workspace.metadata().unwrap().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn diagnostic_copy_accepts_only_recorded_controller_loss_and_preserves_permissions() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        let workspace = config.workspace(ID);
+        let output = workspace.join("output");
+        fs::write(&output, b"partial\0").unwrap();
+        fs::set_permissions(&workspace, Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&output, Permissions::from_mode(0o640)).unwrap();
+        let [inspect, chunk] = diagnostic_requests("output");
+
+        let mut receipt = owned_receipt(&config, OWNER, ID).unwrap();
+        receipt["state"] = json!("running");
+        receipt["signal"] = Value::Null;
+        write_receipt(&control, &receipt).unwrap();
+        let original = fs::read(control.join("receipt.json")).unwrap();
+        assert!(dispatch(&config, &inspect).is_err());
+        assert_eq!(fs::read(control.join("receipt.json")).unwrap(), original);
+
+        let status = dispatch(&config, &json!({"v":1,"op":"status","id":ID})).unwrap();
+        assert_eq!(status["state"], "uncertain");
+        assert_eq!(status[uncertainty::FIELD], "controller_lease_lost");
+        let original = fs::read(control.join("receipt.json")).unwrap();
+        let inspect_view = dispatch(&config, &inspect).unwrap();
+        let chunk_view = dispatch(&config, &chunk).unwrap();
+        for reply in [&inspect_view, &chunk_view] {
+            assert_eq!(reply["diagnostic_copy"], true);
+            assert_eq!(reply["state"], "uncertain");
+            assert_eq!(reply[uncertainty::FIELD], "controller_lease_lost");
+            assert_eq!(reply.get("exit_code"), Some(&Value::Null));
+            assert_eq!(reply.get("signal"), Some(&Value::Null));
+        }
+        assert_eq!(
+            inspect_view["file"]["sha256"],
+            crate::digest(b"partial\0").unwrap()
+        );
+        assert_eq!(chunk_view["data_hex"], "7061727469616c00");
+        assert_eq!(fs::read(control.join("receipt.json")).unwrap(), original);
+        assert_eq!(workspace.metadata().unwrap().mode() & 0o7777, 0o750);
+        assert_eq!(output.metadata().unwrap().mode() & 0o7777, 0o640);
+        assert!(dispatch(&config, &inspect_request("output"))
+            .unwrap_err()
+            .contains("--diagnostic"));
+    }
+
+    #[test]
+    fn diagnostic_copy_requires_unambiguous_receipt_and_no_seal_or_live_lease() {
+        let (_fixture, config) = Fixture::completed(&["output"]);
+        let control = config.control(ID);
+        fs::write(config.workspace(ID).join("output"), b"partial").unwrap();
+        let mut receipt = controller_loss_receipt(&config);
+        receipt.as_object_mut().unwrap().remove(uncertainty::FIELD);
+        receipt["diagnostic"] = json!("accepted execution has no live controller lease");
+        write_receipt(&control, &receipt).unwrap();
+        let [inspect, chunk] = diagnostic_requests("output");
+        for request in [&inspect, &chunk] {
+            assert!(dispatch(&config, request).is_ok());
+        }
+
+        for (field, value) in [
+            (uncertainty::FIELD, json!("unknown_later_reason")),
+            (uncertainty::FIELD, json!("cancellation_logs_open")),
+            (uncertainty::FIELD, Value::Null),
+            (
+                "diagnostic",
+                json!("accepted execution has no live controller lease: detail"),
+            ),
+            ("exit_code", json!(0)),
+            ("signal", json!(9)),
+            ("finished_ms", json!(123)),
+            (cancel::COMPLETION_VERIFIED_MS, json!(123)),
+            (not_started::FIELD, json!("launcher_start_failed")),
+            (OUTPUT_SEALED_MS, json!(123)),
+            ("output_manifest_sha256", json!("recorded-seal")),
+            (DISCARDED_FAILED, json!(true)),
+        ] {
+            let mut contradictory = receipt.clone();
+            contradictory[field] = value;
+            write_receipt(&control, &contradictory).unwrap();
+            for request in [&inspect, &chunk] {
+                assert!(dispatch(&config, request).is_err(), "{contradictory}");
+            }
+        }
+
+        write_receipt(&control, &receipt).unwrap();
+        for seal in [SEALED, INCOMING] {
+            fs::create_dir(control.join(seal)).unwrap();
+            assert!(dispatch(&config, &inspect)
+                .unwrap_err()
+                .contains("seal evidence"));
+            fs::remove_dir(control.join(seal)).unwrap();
+        }
+        let lease = controlled_file(&control.join("lease.lock"), true).unwrap();
+        super::super::lock(&lease, false).unwrap();
+        assert!(dispatch(&config, &chunk)
+            .unwrap_err()
+            .contains("lease is live"));
+        drop(lease);
+        assert!(dispatch(&config, &chunk).is_ok());
+    }
+
+    #[test]
+    fn diagnostic_copy_refuses_unsafe_paths_and_unverified_workspaces() {
+        let (_fixture, config) = Fixture::completed(&["nested/output", "oversized"]);
+        controller_loss_receipt(&config);
+        let workspace = config.workspace(ID);
+        let nested = workspace.join("nested");
+        let output = nested.join("output");
+        let other = config.control(ID).join("output");
+        fs::write(&other, b"synthetic private marker").unwrap();
+        let denied = |path| {
+            for request in diagnostic_requests(path) {
+                assert!(dispatch(&config, &request).is_err(), "{request}");
+            }
+        };
+        denied("nested/output");
+        symlink(config.control(ID), &nested).unwrap();
+        denied("nested/output");
+        fs::remove_file(&nested).unwrap();
+        fs::create_dir(&nested).unwrap();
+        symlink(&other, &output).unwrap();
+        denied("nested/output");
+        fs::remove_file(&output).unwrap();
+        fs::hard_link(&other, &output).unwrap();
+        denied("nested/output");
+        fs::remove_file(&output).unwrap();
+        fs::create_dir(&output).unwrap();
+        denied("nested/output");
+        fs::remove_dir(&output).unwrap();
+
+        let oversized = File::create(workspace.join("oversized")).unwrap();
+        oversized
+            .set_len(crate::snapshot::MAX_TOTAL_BYTES + 1)
+            .unwrap();
+        denied("oversized");
+        fs::write(&output, b"partial").unwrap();
+        fs::write(workspace.join("undeclared"), b"scratch").unwrap();
+        denied("undeclared");
+        denied("../control");
+
+        fs::set_permissions(&workspace, Permissions::from_mode(0o770)).unwrap();
+        denied("nested/output");
+        assert_eq!(workspace.metadata().unwrap().mode() & 0o7777, 0o770);
+        fs::set_permissions(&workspace, Permissions::from_mode(0o700)).unwrap();
+        assert!(dispatch(&config, &diagnostic_requests("nested/output")[0]).is_ok());
+
+        let original = workspace.with_extension("original");
+        fs::rename(&workspace, &original).unwrap();
+        symlink(&original, &workspace).unwrap();
+        denied("nested/output");
+        fs::remove_file(&workspace).unwrap();
+        private_dir(&workspace, true).unwrap();
+        fs::create_dir(&nested).unwrap();
+        fs::write(&output, b"replacement workspace").unwrap();
+        denied("nested/output");
     }
 
     #[test]

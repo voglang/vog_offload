@@ -2705,6 +2705,14 @@ fn worker_upgrades_a_0_1_45_controller_without_individual_output_retrieval() {
 }
 
 #[test]
+fn worker_upgrades_a_0_2_3_controller_without_diagnostic_output_retrieval() {
+    assert_controller_upgrade(
+        "__check-retrieve-diagnostic-output",
+        "diagnostic output retrieval",
+    );
+}
+
+#[test]
 fn worker_upgrades_a_0_1_46_controller_without_contention_measurements() {
     assert_controller_upgrade("__check-timing-sensitive", "timing-sensitive job receipts");
 }

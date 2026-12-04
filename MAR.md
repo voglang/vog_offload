@@ -362,8 +362,9 @@ binding. The worker on FGX still runs the original 0.2.1 build.
 ### Remaining priorities
 
 The 0.2.3 follow-up adds owner-directed discard for an exit-zero STANDARD
-job with missing outputs. Diagnostic copying or retirement of an uncertain
-job remains open when its writer may still be alive. Local recovery from
+job with missing outputs. The 0.2.4 follow-up adds read-only diagnostic
+copying after controller loss. Retirement of an uncertain job remains
+open when its writer may still be alive. Local recovery from
 a malformed stored receipt that blocks a watch page or listing also
 remains open from the prior review.
 

@@ -43,6 +43,7 @@ needs nono and the macOS system text utilities. Cargo is a build-time dependency
 | Submitter | `voff exec JOB_ID --output PATH -- PROGRAM ARG...` | Start a standard job and print its worker receipt. Repeat `--output` for additional files. |
 | Submitter | `voff collect JOB_ID --dest DIRECTORY` | Save and verify the declared output files. |
 | Submitter | `voff retrieve JOB_ID RELPATH --dest DIRECTORY` | Save one declared file from a completed or cancelled snapshot and verify its SHA-256. |
+| Submitter | `voff retrieve JOB_ID RELPATH --diagnostic --dest DIRECTORY` | Copy one declared file for inspection after controller loss. The job outcome stays uncertain. |
 | Submitter | `voff clean JOB_ID --digest SHA256` | Remove the worker's workspace and sealed outputs after verified collection. |
 | Submitter | `voff cancel JOB_ID` | Stop your staged or running job and print the current receipt. |
 | Submitter | `voff discard JOB_ID` | Remove a staged or manually cancelled snapshot and retain its receipt. |
@@ -243,6 +244,26 @@ administrator can locate its workspace and control directory with
 `sudo voff worker status`. A dead controller lease alone gives no proof
 that a tool child stopped. Keep any inspection copy separate from a
 verified handback.
+
+### Inspect a file after controller loss
+
+If `voff status` reports `uncertain` with reason `controller_lease_lost`,
+the submitting owner can copy one declared output with voff 0.2.4 or
+later on both ends. This example saves the report and its JSON receipt
+together in a new private directory.
+
+```sh
+evidence=$(mktemp -d)
+voff retrieve "$JOB_ID" report.txt --diagnostic --host FGX \
+  --dest "$evidence/files" > "$evidence/receipt.json"
+```
+
+On success, the receipt names the job, worker and path, records the
+SHA-256 of the copied bytes, and carries `diagnostic_copy: true` and
+`uncertainty_reason: controller_lease_lost`. A surviving writer may
+change the file afterward. If a concurrent write prevents verification,
+retry when the file is quiet. Use a fresh destination to capture a later
+version. The worker retains the workspace and the original job state.
 
 ### Release a successful job with missing outputs
 

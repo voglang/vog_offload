@@ -1202,6 +1202,8 @@ fn dispatch(config: &Config, request: &Value) -> Result<Value, String> {
             | "read-output"
             | "inspect-output"
             | "read-output-file"
+            | "inspect-diagnostic-output"
+            | "read-diagnostic-output-file"
             | "clean-snapshot"
             | "discard-failed-snapshot"
             | "discard-incomplete-snapshot"

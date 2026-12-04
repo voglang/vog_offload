@@ -932,27 +932,39 @@ fn verified_spawn_failure_can_be_discarded_and_a_fresh_id_runs_once() {
 }
 
 #[test]
-fn controller_death_after_spawn_keeps_the_outcome_uncertain_and_workspace_intact() {
+fn controller_death_preserves_uncertainty_and_allows_explicit_diagnostic_reads() {
     let fixture = Fixture::new();
-    let (state, owner, _) = cancellation_worker(&fixture);
+    let (state, owner, foreign) = cancellation_worker(&fixture);
     fixture.write(
         "launch-standard",
         r#"#!/bin/sh
 set -eu
 test "$1" = "$PWD"
 shift 2
-"$@"
-# The fixture worker starts this fake launcher directly, with its controller
-# as the immediate parent. Read the parent PID after the workload via exec,
-# which keeps this process's original parent.
-exec /bin/sh -c 'test "$PPID" -gt 1 && test "$PPID" = "$1" && kill -KILL "$PPID"' sh "$PPID"
+# This fake launcher is the controller's direct child. Exec preserves the
+# parent relationship so the task can verify it and kill only its controller.
+exec "$@" "$PPID"
 "#,
         0o700,
     );
     stage_task(
         &owner,
         FIRST,
-        b"printf 'one execution\\n' >> invocation.txt\n",
+        br#"set -eu
+test "$PPID" -gt 1
+test "$PPID" = "$1"
+printf 'one execution\n' >> invocation.txt
+kill -KILL "$1"
+# Stay alive until the fixture has retrieved the partial output. Bound the
+# wait so a failed test leaves no persistent workload.
+remaining=200
+while [ ! -f continue-writing ] && [ "$remaining" -gt 0 ]; do
+    /bin/sleep 0.05
+    remaining=$((remaining - 1))
+done
+test -f continue-writing
+printf 'continued writing\n' >> invocation.txt
+"#,
     );
     let execute = json!({"v":1,"op":"exec-snapshot","id":FIRST,
         "mode":"standard","profile":STANDARD_PROFILE,"argv":["/bin/sh","task"],
@@ -979,10 +991,73 @@ exec /bin/sh -c 'test "$PPID" -gt 1 && test "$PPID" = "$1" && kill -KILL "$PPID"
         replay["uncertainty_reason"],
         uncertain["uncertainty_reason"]
     );
-    let discard = json!({"v":1,"op":"discard-failed-snapshot","id":FIRST});
-    assert_eq!(endpoint(&owner, &discard, false).unwrap()["ok"], false);
-    let marker = state.join("workspaces").join(FIRST).join("invocation.txt");
-    assert_eq!(fs::read(marker).unwrap(), b"one execution\n");
+    let watch = json!({"v":1,"op":"watch"});
+    let before_watch = rpc(&owner, watch.clone());
+    let events = before_watch["events"].as_array().unwrap();
+    let last_event = events.last().unwrap();
+    assert_eq!(last_event["state"], "uncertain");
+    assert_eq!(last_event["uncertainty_reason"], "controller_lease_lost");
+    let receipt_path = state.join("control").join(FIRST).join("receipt.json");
+    let before_receipt = fs::read(&receipt_path).unwrap();
+    let initial_output = b"one execution\n";
+    let inspect =
+        json!({"v":1,"op":"inspect-diagnostic-output","id":FIRST,"path":"invocation.txt"});
+    let read = json!({"v":1,"op":"read-diagnostic-output-file","id":FIRST,"path":"invocation.txt",
+        "offset":0,"limit":initial_output.len()});
+    for request in [&inspect, &read] {
+        let refused = endpoint(&foreign, request, false).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(
+            refused["error"],
+            "job is unavailable to this submitter and worker"
+        );
+    }
+    let metadata = rpc(&owner, inspect);
+    assert_eq!(
+        metadata["file"],
+        json!({"path":"invocation.txt","size":initial_output.len(),
+            "sha256":format!("{:x}", Sha256::digest(initial_output)),"executable":false})
+    );
+    let chunk = rpc(&owner, read);
+    assert_eq!(chunk["data_hex"], "6f6e6520657865637574696f6e0a");
+    for reply in [metadata, chunk] {
+        assert_eq!(reply["id"], FIRST);
+        assert_eq!(reply["diagnostic_copy"], true);
+        assert_eq!(reply["state"], "uncertain");
+        assert_eq!(reply["uncertainty_reason"], "controller_lease_lost");
+        assert_eq!(reply.get("exit_code"), Some(&Value::Null));
+        assert_eq!(reply.get("signal"), Some(&Value::Null));
+        assert!(reply.get("manifest_sha256").is_none(), "{reply}");
+    }
+    assert_eq!(fs::read(&receipt_path).unwrap(), before_receipt);
+    assert_eq!(rpc(&owner, watch), before_watch);
+
+    for request in [
+        json!({"v":1,"op":"inspect-output","id":FIRST,"path":"invocation.txt"}),
+        json!({"v":1,"op":"read-output-file","id":FIRST,"path":"invocation.txt",
+            "offset":0,"limit":initial_output.len()}),
+        json!({"v":1,"op":"collect-snapshot","id":FIRST}),
+        json!({"v":1,"op":"discard-snapshot","id":FIRST}),
+        json!({"v":1,"op":"discard-failed-snapshot","id":FIRST}),
+        json!({"v":1,"op":"discard-incomplete-snapshot","id":FIRST}),
+    ] {
+        let refused = endpoint(&owner, &request, false).unwrap();
+        assert_eq!(refused["ok"], false, "{request}: {refused}");
+    }
+
+    let workspace = state.join("workspaces").join(FIRST);
+    let marker = workspace.join("invocation.txt");
+    assert_eq!(fs::read(&marker).unwrap(), initial_output);
+    fs::write(workspace.join("continue-writing"), b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read(&marker).unwrap() != b"one execution\ncontinued writing\n" {
+        assert!(
+            Instant::now() < deadline,
+            "the surviving task did not write"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(receipt_path).unwrap(), before_receipt);
 }
 
 #[test]
